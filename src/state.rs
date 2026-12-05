@@ -305,6 +305,10 @@ pub struct AppState {
     pub status_message: String,
     /// Last known viewport dimensions `(width, height)` in pixels.
     pub viewport_size: (u32, u32),
+    /// Monotonic counter incremented only when PIG geometry, nodes, or transforms change.
+    pub geometry_revision: u64,
+    /// Monotonic counter incremented when selection, verification, clash, or diff overlays change.
+    pub overlay_revision: u64,
     /// Monotonic counter incremented whenever the 3D scene or viewport parameters change.
     pub scene_revision: u64,
     next_timestamp_ns: u64,
@@ -758,6 +762,8 @@ impl AppState {
             command_palette_open: false,
             status_message: status_message.into(),
             viewport_size: (DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H),
+            geometry_revision: 1,
+            overlay_revision: 1,
             scene_revision: 1,
             next_timestamp_ns: next_ts,
         };
@@ -926,7 +932,7 @@ impl AppState {
             report.persisting_clashes,
             report.resolved_clashes,
         );
-        self.bump_scene_revision();
+        self.bump_overlay_revision();
         report
     }
 
@@ -945,7 +951,7 @@ impl AppState {
         self.clash_session
             .set_decision(id, status, assignee, comment)?;
         self.status_message = format!("Clash {id} marked {status}");
-        self.bump_scene_revision();
+        self.bump_overlay_revision();
         Ok(())
     }
 
@@ -1247,7 +1253,7 @@ impl AppState {
         let verdict = if report.is_passed() { "PASS" } else { "FAIL" };
         self.last_tier2_report = Some(report.clone());
         self.recompute_overlay_states();
-        self.bump_scene_revision();
+        self.bump_overlay_revision();
         self.status_message = format!(
             "Tier 2 physics ({verdict}): {active_count} active discipline(s), {diag_count} diagnostic(s)"
         );
@@ -1347,7 +1353,7 @@ impl AppState {
         self.bvh = bvh;
         self.recompute_overlay_states();
         self.recompile_boq()?;
-        self.bump_scene_revision();
+        self.bump_geometry_revision();
         Ok(())
     }
 
@@ -1400,7 +1406,7 @@ impl AppState {
             self.status_message = "Selection cleared".to_owned();
         }
         self.recompute_overlay_states();
-        self.bump_scene_revision();
+        self.bump_overlay_revision();
     }
 
     /// Toggles membership of `id` in the active selection set.
@@ -1409,7 +1415,7 @@ impl AppState {
             self.selected.insert(id);
         }
         self.recompute_overlay_states();
-        self.bump_scene_revision();
+        self.bump_overlay_revision();
     }
 
     /// Returns the primary selected [`NodeId`], if any.
@@ -1650,6 +1656,16 @@ impl AppState {
 
     fn bump_scene_revision(&mut self) {
         self.scene_revision = self.scene_revision.saturating_add(1);
+    }
+
+    fn bump_overlay_revision(&mut self) {
+        self.overlay_revision = self.overlay_revision.saturating_add(1);
+        self.bump_scene_revision();
+    }
+
+    fn bump_geometry_revision(&mut self) {
+        self.geometry_revision = self.geometry_revision.saturating_add(1);
+        self.bump_overlay_revision();
     }
 
     fn after_graph_mutation(&mut self, affected_nodes: &[NodeId]) -> Result<(), AppError> {
@@ -2138,6 +2154,67 @@ mod tests {
             state.clash_session.get(&first_id).map(|c| c.status),
             Some(ClashStatus::Reviewed)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn camera_overlay_and_geometry_revisions_track_independently() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+
+        // 1. Orbit/pan/zoom/theme/render-mode/section-box bump ONLY scene_revision.
+        let (geo0, ovl0, scn0) = (
+            state.geometry_revision,
+            state.overlay_revision,
+            state.scene_revision,
+        );
+        state.orbit_by(24.0, -12.0)?;
+        state.pan_by(10.0, 5.0)?;
+        state.zoom_by(-1.0)?;
+        state.set_render_mode(RenderMode::Clay);
+        state.toggle_section_box();
+        state.set_theme(super::ThemeMode::Light);
+        assert_eq!(state.geometry_revision, geo0);
+        assert_eq!(state.overlay_revision, ovl0);
+        assert!(state.scene_revision > scn0);
+
+        // 2. Selecting/deselecting bumps overlay_revision and scene_revision, NOT geometry_revision.
+        let (geo1, ovl1, scn1) = (
+            state.geometry_revision,
+            state.overlay_revision,
+            state.scene_revision,
+        );
+        state.select_node(Some(NodeId(2)));
+        assert_eq!(state.geometry_revision, geo1);
+        assert_eq!(state.overlay_revision, ovl1 + 1);
+        assert_eq!(state.scene_revision, scn1 + 1);
+
+        state.toggle_select_node(NodeId(2));
+        assert_eq!(state.geometry_revision, geo1);
+        assert_eq!(state.overlay_revision, ovl1 + 2);
+        assert_eq!(state.scene_revision, scn1 + 2);
+
+        // 3. Adding and deleting a wall bumps geometry_revision, overlay_revision, and scene_revision.
+        let (geo2, ovl2, scn2) = (
+            state.geometry_revision,
+            state.overlay_revision,
+            state.scene_revision,
+        );
+        let wall_id = state.create_wall("Test Partition", [1.0, 1.0], [5.0, 1.0], 3.0, 0.2)?;
+        assert!(state.geometry_revision > geo2);
+        assert!(state.overlay_revision > ovl2);
+        assert!(state.scene_revision > scn2);
+
+        state.select_node(Some(wall_id));
+        let (geo3, ovl3, scn3) = (
+            state.geometry_revision,
+            state.overlay_revision,
+            state.scene_revision,
+        );
+        let deleted = state.delete_selected()?;
+        assert_eq!(deleted, 1);
+        assert!(state.geometry_revision > geo3);
+        assert!(state.overlay_revision > ovl3);
+        assert!(state.scene_revision > scn3);
         Ok(())
     }
 }

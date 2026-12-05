@@ -1,11 +1,14 @@
 //! Pure-Rust Dioxus Native desktop AEC/BIM studio (`AEC Studio`) built on `aecr`.
 
+#![forbid(unsafe_code)]
+
 pub mod ai_bridge;
 pub mod ai_client;
 pub mod cde;
 pub mod command_bar;
 pub mod components;
 pub mod error;
+pub mod gpu_compositor;
 pub mod io;
 pub mod live_mcp;
 pub mod screenshots;
@@ -25,6 +28,7 @@ pub use cde::{CdeSession, PromotionDecision};
 pub use command_bar::{ParsedCommand, execute_command_line, parse_command_line};
 pub use components::{RootApp, StudioRoot, StudioRootProps};
 pub use error::AppError;
+pub use gpu_compositor::{FrameUniforms, GpuCompositor};
 pub use io::{
     PavilionDuctSummary, SheetExportFormat, autosave_project_draft, compile_plan_sheet_bytes,
     export_boq_csv, export_ifc_file, export_sheet_file, export_sld_svg_file, import_ifc_file,

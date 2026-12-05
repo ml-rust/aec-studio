@@ -27,10 +27,12 @@ aecr-sync = "0.5"
 aecr-view = { version = "0.5", features = ["wgpu"] }
 anyrender = "0.15"
 anyrender_vello_cpu = "0.19"
+anyrender_vello_gpu = "0.12"
 axum = { version = "0.8", features = ["ws", "json"] }
 blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = ["custom-widget"] }
 blitz-paint = { version = "=0.3.0-beta.6", features = ["custom-widget"] }
 blitz-traits = "=0.3.0-beta.6"
+bytemuck = { version = "1.25", features = ["derive"] }
 cadr = { version = "0.2", default-features = false }
 dioxus-native = { version = "0.8.0-alpha.4", features = ["prelude"] }
 electr = { version = "0.2", default-features = false }
@@ -45,6 +47,7 @@ serde_json = "1"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 wgpu = "30.0"
+wgpu_context = "0.11"
 
 [dev-dependencies]
 aecr-sync = { version = "0.5", features = ["server"] }

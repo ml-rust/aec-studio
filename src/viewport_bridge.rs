@@ -1,30 +1,24 @@
-//! Bridge connecting reactive [`AppState`] to the `dioxus-native` custom 3D viewport widget,
-//! with a hardware `wgpu` backend and a depth-buffered pure-Rust CPU BIM rasterizer fallback.
+//! Bridge connecting [`AppState`] to the `dioxus-native` 3D viewport widget with zero-readback GPU compositing and a CPU fallback.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use aecr_ai::SpatialDiffSession;
 use aecr_pig::{CadrGeometryCache, NodeId, NodePayload, PigSnapshot, VerificationPipeline};
-use aecr_view::{
-    OrbitCamera, OverlayState, RenderMode, RendererConfig, SceneBuilder, SceneMesh, SectionBox,
-    WgpuScenePipeline,
-};
-use anyrender::{AntiAliasing, Paint, PaintScene, RenderContext, Scene};
+use aecr_view::{OrbitCamera, OverlayState, RenderMode, SceneBuilder, SectionBox};
+use anyrender::{AntiAliasing, Paint, PaintScene, RenderContext, ResourceId, Scene};
 use blitz_dom::node::ComputedStyles;
 use dioxus_native::Widget;
 use kurbo::{Affine, Rect};
 use numr::runtime::cpu::{CpuDevice, CpuRuntime};
-use numr::runtime::wgpu::{WgpuClient, WgpuDevice, WgpuRuntime};
-use peniko::{Blob, Color, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
+use peniko::{Blob, Color, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler};
+use wgpu_context::DeviceHandle;
 
+use crate::gpu_compositor::GpuCompositor;
 use crate::state::{AppState, ThemeMode};
 
 const DARK_CLEAR_RGBA_U8: [u8; 4] = [13, 17, 23, 255];
 const LIGHT_CLEAR_RGBA_U8: [u8; 4] = [241, 245, 249, 255];
-
-const DARK_CLEAR_RGBA_F64: [f64; 4] = [13.0 / 255.0, 17.0 / 255.0, 23.0 / 255.0, 1.0];
-const LIGHT_CLEAR_RGBA_F64: [f64; 4] = [241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0, 1.0];
 
 /// Immutable frame snapshot synchronized from [`AppState`] into [`AecrViewportWidget`].
 #[derive(Debug, Clone)]
@@ -39,6 +33,8 @@ pub struct ViewportSnapshot {
     pub verification: VerificationPipeline,
     /// Currently selected PIG node identifiers.
     pub selected: BTreeSet<NodeId>,
+    /// Per-node resolved visual [`OverlayState`] matching `aecr-view` priority order.
+    pub overlay_states: BTreeMap<NodeId, OverlayState>,
     /// Active Z-up orbit camera.
     pub camera: OrbitCamera,
     /// Active viewport shading/overlay mode.
@@ -49,12 +45,17 @@ pub struct ViewportSnapshot {
     pub section_enabled: bool,
     /// Active UI color theme driving viewport backdrop and grid palette.
     pub theme: ThemeMode,
-    /// Monotonic revision counter driving lazy scene rebuilds.
+    /// Monotonic counter bumped only when PIG geometry, nodes, or transforms change.
+    pub geometry_revision: u64,
+    /// Monotonic counter bumped when selection, verification, clash, or diff overlays change.
+    pub overlay_revision: u64,
+    /// Monotonic revision counter bumped on every visual change.
     pub scene_revision: u64,
 }
 
 impl ViewportSnapshot {
     /// Captures a [`ViewportSnapshot`] from `state`.
+    #[must_use]
     pub fn from_state(state: &AppState) -> Self {
         Self {
             snapshot: state.bus.snapshot(),
@@ -62,11 +63,14 @@ impl ViewportSnapshot {
             diff_session: state.diff_session.clone(),
             verification: state.verification.clone(),
             selected: state.selected.clone(),
+            overlay_states: state.overlay_states.clone(),
             camera: state.camera,
             render_mode: state.render_mode,
             section_box: state.section_box,
             section_enabled: state.section_enabled,
             theme: state.theme,
+            geometry_revision: state.geometry_revision,
+            overlay_revision: state.overlay_revision,
             scene_revision: state.scene_revision,
         }
     }
@@ -87,6 +91,7 @@ pub struct ViewportBridgeState {
 pub type SharedViewportBridge = Arc<Mutex<ViewportBridgeState>>;
 
 /// Creates a [`SharedViewportBridge`] initialized from `state`.
+#[must_use]
 pub fn new_shared_bridge(state: &AppState) -> SharedViewportBridge {
     Arc::new(Mutex::new(ViewportBridgeState {
         latest: ViewportSnapshot::from_state(state),
@@ -99,6 +104,8 @@ pub fn new_shared_bridge(state: &AppState) -> SharedViewportBridge {
 pub fn sync_bridge(bridge: &SharedViewportBridge, state: &AppState) {
     if let Ok(mut guard) = bridge.lock()
         && (guard.latest.scene_revision != state.scene_revision
+            || guard.latest.geometry_revision != state.geometry_revision
+            || guard.latest.overlay_revision != state.overlay_revision
             || guard.latest.theme != state.theme)
     {
         guard.latest = ViewportSnapshot::from_state(state);
@@ -107,23 +114,67 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &AppState) {
 }
 
 /// Reads the last painted viewport dimensions from `bridge`.
+#[must_use]
 pub fn bridge_size(bridge: &SharedViewportBridge) -> Option<(u32, u32)> {
     bridge.lock().ok().map(|guard| guard.last_size)
 }
 
-struct GpuViewportResources {
-    device: WgpuDevice,
-    pipeline: WgpuScenePipeline,
-    scene: Option<SceneMesh<WgpuRuntime>>,
-    uploaded_revision: u64,
+/// Tessellated CPU scene buffers cached across camera and overlay updates keyed on
+/// `geometry_revision`.
+struct CachedCpuScene {
+    geometry_revision: u64,
+    positions: Vec<f32>,
+    normals: Vec<f32>,
+    indices: Vec<i32>,
+    vertex_instance: Vec<i32>,
+    instance_transforms: Vec<f32>,
+    instance_nodes: Vec<NodeId>,
 }
 
-/// Custom `dioxus-native` [`Widget`] rendering `aecr-view::WgpuScenePipeline` into the workbench,
-/// with an automatic depth-buffered CPU software rasterizer fallback when no GPU adapter exists.
+impl CachedCpuScene {
+    fn build(snap: &ViewportSnapshot) -> Option<Self> {
+        let mesh = SceneBuilder::new(&snap.snapshot, &snap.cadr_cache)
+            .with_diff_session(&snap.diff_session)
+            .with_verification(&snap.verification)
+            .with_selected(&snap.selected)
+            .build::<CpuRuntime>(&CpuDevice::new())
+            .ok()?;
+
+        if mesh.is_empty() {
+            return Some(Self {
+                geometry_revision: snap.geometry_revision,
+                positions: Vec::new(),
+                normals: Vec::new(),
+                indices: Vec::new(),
+                vertex_instance: Vec::new(),
+                instance_transforms: Vec::new(),
+                instance_nodes: Vec::new(),
+            });
+        }
+
+        Some(Self {
+            geometry_revision: snap.geometry_revision,
+            positions: mesh.positions.try_to_vec().ok()?,
+            normals: mesh.normals.try_to_vec().ok()?,
+            indices: mesh.indices.try_to_vec().ok()?,
+            vertex_instance: mesh.vertex_instance.try_to_vec().ok()?,
+            instance_transforms: mesh.instance_transforms.try_to_vec().ok()?,
+            instance_nodes: mesh.instance_nodes,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+}
+
+/// Custom `dioxus-native` [`Widget`] using [`GpuCompositor`] with a depth-buffered CPU rasterizer fallback.
 pub struct AecrViewportWidget {
     bridge: SharedViewportBridge,
-    gpu: Option<GpuViewportResources>,
-    gpu_init_attempted: bool,
+    gpu: Option<GpuCompositor>,
+    pending_unregister: Vec<ResourceId>,
+    cached_cpu_scene: Option<CachedCpuScene>,
+    cpu_tessellation_count: u64,
     last_frame_revision: u64,
     last_frame_size: (u32, u32),
     last_frame_theme: ThemeMode,
@@ -132,11 +183,14 @@ pub struct AecrViewportWidget {
 
 impl AecrViewportWidget {
     /// Creates an [`AecrViewportWidget`] bound to `bridge`.
+    #[must_use]
     pub fn new(bridge: SharedViewportBridge) -> Self {
         Self {
             bridge,
             gpu: None,
-            gpu_init_attempted: false,
+            pending_unregister: Vec::new(),
+            cached_cpu_scene: None,
+            cpu_tessellation_count: 0,
             last_frame_revision: 0,
             last_frame_size: (0, 0),
             last_frame_theme: ThemeMode::Dark,
@@ -144,26 +198,10 @@ impl AecrViewportWidget {
         }
     }
 
-    fn ensure_gpu(&mut self, theme: ThemeMode) {
-        if self.gpu_init_attempted {
-            return;
-        }
-        self.gpu_init_attempted = true;
-
-        let device = WgpuDevice::new(0);
-        let Ok(client) = WgpuClient::new(device.clone()) else {
-            return;
-        };
-        let pipeline = WgpuScenePipeline::new(
-            &client,
-            viewport_renderer_config(RenderMode::PbrLite, theme),
-        );
-        self.gpu = Some(GpuViewportResources {
-            device,
-            pipeline,
-            scene: None,
-            uploaded_revision: 0,
-        });
+    /// Returns the number of CPU scene tessellations executed by this widget.
+    #[must_use]
+    pub const fn cpu_tessellation_count(&self) -> u64 {
+        self.cpu_tessellation_count
     }
 
     fn is_cache_valid(&self, snap: &ViewportSnapshot, width: u32, height: u32) -> bool {
@@ -188,53 +226,42 @@ impl AecrViewportWidget {
         blob
     }
 
-    fn render_gpu_frame(
+    fn ensure_cpu_scene(&mut self, snap: &ViewportSnapshot) -> Option<&CachedCpuScene> {
+        let needs_rebuild = self
+            .cached_cpu_scene
+            .as_ref()
+            .is_none_or(|cached| cached.geometry_revision != snap.geometry_revision);
+        if needs_rebuild {
+            let built = CachedCpuScene::build(snap)?;
+            self.cached_cpu_scene = Some(built);
+            self.cpu_tessellation_count = self.cpu_tessellation_count.saturating_add(1);
+        }
+        self.cached_cpu_scene.as_ref()
+    }
+
+    fn render_gpu_resource(
         &mut self,
+        render_ctx: &mut dyn RenderContext,
         snap: &ViewportSnapshot,
         width: u32,
         height: u32,
-    ) -> Option<Blob<u8>> {
-        self.ensure_gpu(snap.theme);
-        self.gpu.as_ref()?;
-        if self.is_cache_valid(snap, width, height) {
-            return self.cached_blob.clone();
+    ) -> Option<ResourceId> {
+        if self.gpu.is_none() {
+            let ctx_any = render_ctx.renderer_specific_context()?;
+            let device_handle = ctx_any.downcast::<DeviceHandle>().ok()?;
+            self.gpu = Some(GpuCompositor::new(*device_handle));
         }
 
         let gpu = self.gpu.as_mut()?;
-        if gpu.uploaded_revision != snap.scene_revision || gpu.scene.is_none() {
-            let built = SceneBuilder::new(&snap.snapshot, &snap.cadr_cache)
-                .with_diff_session(&snap.diff_session)
-                .with_verification(&snap.verification)
-                .with_selected(&snap.selected)
-                .build::<WgpuRuntime>(&gpu.device);
-            match built {
-                Ok(mesh) => {
-                    gpu.scene = Some(mesh);
-                    gpu.uploaded_revision = snap.scene_revision;
-                }
-                Err(_) => return None,
-            }
-        }
-
-        let desired_cfg = viewport_renderer_config(snap.render_mode, snap.theme);
-        if gpu.pipeline.config().mode != desired_cfg.mode
-            || gpu.pipeline.config().clear_color != desired_cfg.clear_color
-        {
-            gpu.pipeline.set_config(desired_cfg).ok()?;
-        }
-
-        let scene = gpu.scene.as_ref()?;
-        let section = snap.section_enabled.then_some(&snap.section_box);
-        let rgba = gpu
-            .pipeline
-            .render_to_rgba8(scene, &snap.camera, section, width, height)
-            .ok()?;
-
-        Some(self.store_cached_frame(snap, width, height, rgba))
+        let resource_id = gpu.render_frame(render_ctx, snap, width, height)?;
+        self.last_frame_revision = snap.scene_revision;
+        self.last_frame_size = (width, height);
+        self.last_frame_theme = snap.theme;
+        Some(resource_id)
     }
 
-    /// Renders `snap` via the pure-Rust depth-buffered CPU BIM rasterizer and caches the result
-    /// keyed on `(scene_revision, width, height, theme)`.
+    /// Renders `snap` via the CPU BIM rasterizer, caching tessellated geometry and output pixels.
+    #[must_use]
     pub fn render_cpu_frame(
         &mut self,
         snap: &ViewportSnapshot,
@@ -247,7 +274,10 @@ impl AecrViewportWidget {
         if self.is_cache_valid(snap, width, height) {
             return self.cached_blob.clone();
         }
-        let rgba = render_cpu_rgba8(snap, width, height)?;
+        let rgba = {
+            let scene = self.ensure_cpu_scene(snap)?;
+            rasterize_cpu_scene(scene, snap, width, height)?
+        };
         Some(self.store_cached_frame(snap, width, height, rgba))
     }
 }
@@ -255,6 +285,11 @@ impl AecrViewportWidget {
 impl Widget for AecrViewportWidget {
     fn destroy_surfaces(&mut self) {
         self.cached_blob = None;
+        if let Some(gpu) = self.gpu.as_mut()
+            && let Some(old_id) = gpu.release_targets()
+        {
+            self.pending_unregister.push(old_id);
+        }
     }
 
     fn requires_redraw(&self) -> bool {
@@ -267,12 +302,16 @@ impl Widget for AecrViewportWidget {
 
     fn paint(
         &mut self,
-        _render_ctx: &mut dyn RenderContext,
+        render_ctx: &mut dyn RenderContext,
         _styles: &ComputedStyles,
         width: u32,
         height: u32,
         _scale: f64,
     ) -> Scene {
+        for old_id in self.pending_unregister.drain(..) {
+            render_ctx.unregister_resource(old_id);
+        }
+
         let mut out = Scene::new();
         if width == 0 || height == 0 {
             return out;
@@ -288,11 +327,23 @@ impl Widget for AecrViewportWidget {
         };
 
         let bounds = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
-        let frame_blob = self
-            .render_cpu_frame(&snap, width, height)
-            .or_else(|| self.render_gpu_frame(&snap, width, height));
 
-        if let Some(data) = frame_blob {
+        if let Some(resource_id) = self.render_gpu_resource(render_ctx, &snap, width, height) {
+            out.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Paint::Resource(ImageBrush {
+                    image: resource_id,
+                    sampler: ImageSampler::default(),
+                }),
+                None,
+                &bounds,
+                AntiAliasing::Disabled,
+            );
+            return out;
+        }
+
+        if let Some(data) = self.render_cpu_frame(&snap, width, height) {
             let image = ImageData {
                 data,
                 format: ImageFormat::Rgba8,
@@ -327,26 +378,25 @@ impl Widget for AecrViewportWidget {
     }
 }
 
-fn viewport_renderer_config(mode: RenderMode, theme: ThemeMode) -> RendererConfig {
-    let clear_color = match theme {
-        ThemeMode::Dark => DARK_CLEAR_RGBA_F64,
-        ThemeMode::Light => LIGHT_CLEAR_RGBA_F64,
-    };
-    RendererConfig {
-        mode,
-        clear_color,
-        color_format: wgpu::TextureFormat::Rgba8Unorm,
-        ..RendererConfig::default()
-    }
-}
-
-/// Renders `snap` into an `RGBA8` pixel buffer of dimensions `width x height` using a pure-Rust
-/// depth-buffered 3D software rasterizer matching the `aecr.wgsl` lighting and overlay model.
+/// Renders `snap` to an `RGBA8` buffer using the depth-buffered CPU BIM rasterizer.
+#[must_use]
 pub fn render_cpu_rgba8(snap: &ViewportSnapshot, width: u32, height: u32) -> Option<Vec<u8>> {
     if width == 0 || height == 0 {
         return None;
     }
+    let scene = CachedCpuScene::build(snap)?;
+    rasterize_cpu_scene(&scene, snap, width, height)
+}
 
+fn rasterize_cpu_scene(
+    scene: &CachedCpuScene,
+    snap: &ViewportSnapshot,
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
     let w_usize = usize::try_from(width).ok()?;
     let h_usize = usize::try_from(height).ok()?;
     let pixel_count = w_usize.checked_mul(h_usize)?;
@@ -371,15 +421,7 @@ pub fn render_cpu_rgba8(snap: &ViewportSnapshot, width: u32, height: u32) -> Opt
         vp_f64[3].map(|v| v as f32),
     ];
 
-    let mut builder = SceneBuilder::new(&snap.snapshot, &snap.cadr_cache)
-        .with_verification(&snap.verification)
-        .with_selected(&snap.selected);
-    if snap.render_mode == RenderMode::DiffOverlay {
-        builder = builder.with_diff_session(&snap.diff_session);
-    }
-    let mesh = builder.build::<CpuRuntime>(&CpuDevice::new()).ok()?;
-
-    if mesh.is_empty() {
+    if scene.is_empty() {
         draw_floor_grid(
             &mut color_buf,
             &mut depth_buf,
@@ -391,13 +433,9 @@ pub fn render_cpu_rgba8(snap: &ViewportSnapshot, width: u32, height: u32) -> Opt
         return Some(color_buf);
     }
 
-    let positions: Vec<f32> = mesh.positions.try_to_vec().ok()?;
-    let normals: Vec<f32> = mesh.normals.try_to_vec().ok()?;
-    let indices: Vec<i32> = mesh.indices.try_to_vec().ok()?;
-    let vertex_instance: Vec<i32> = mesh.vertex_instance.try_to_vec().ok()?;
-    let instance_transforms: Vec<f32> = mesh.instance_transforms.try_to_vec().ok()?;
-    let instance_states: Vec<i32> = mesh.instance_states.try_to_vec().ok()?;
-    let instance_colors: Vec<[f32; 3]> = mesh
+    let instance_states =
+        GpuCompositor::pack_instance_states(&scene.instance_nodes, &snap.overlay_states);
+    let instance_colors: Vec<[f32; 3]> = scene
         .instance_nodes
         .iter()
         .enumerate()
@@ -425,7 +463,7 @@ pub fn render_cpu_rgba8(snap: &ViewportSnapshot, width: u32, height: u32) -> Opt
         instance_colors: &instance_colors,
     };
 
-    for tri in indices.as_chunks::<3>().0 {
+    for tri in scene.indices.as_chunks::<3>().0 {
         let (Ok(i0), Ok(i1), Ok(i2)) = (
             usize::try_from(tri[0]),
             usize::try_from(tri[1]),
@@ -436,10 +474,10 @@ pub fn render_cpu_rgba8(snap: &ViewportSnapshot, width: u32, height: u32) -> Opt
 
         let Some(v0) = load_vertex(
             i0,
-            &positions,
-            &normals,
-            &vertex_instance,
-            &instance_transforms,
+            &scene.positions,
+            &scene.normals,
+            &scene.vertex_instance,
+            &scene.instance_transforms,
             &instance_states,
             &ctx.vp,
         ) else {
@@ -447,10 +485,10 @@ pub fn render_cpu_rgba8(snap: &ViewportSnapshot, width: u32, height: u32) -> Opt
         };
         let Some(v1) = load_vertex(
             i1,
-            &positions,
-            &normals,
-            &vertex_instance,
-            &instance_transforms,
+            &scene.positions,
+            &scene.normals,
+            &scene.vertex_instance,
+            &scene.instance_transforms,
             &instance_states,
             &ctx.vp,
         ) else {
@@ -458,10 +496,10 @@ pub fn render_cpu_rgba8(snap: &ViewportSnapshot, width: u32, height: u32) -> Opt
         };
         let Some(v2) = load_vertex(
             i2,
-            &positions,
-            &normals,
-            &vertex_instance,
-            &instance_transforms,
+            &scene.positions,
+            &scene.normals,
+            &scene.vertex_instance,
+            &scene.instance_transforms,
             &instance_states,
             &ctx.vp,
         ) else {
@@ -661,7 +699,12 @@ fn rasterize_triangle(
     color_buf: &mut [u8],
     depth_buf: &mut [f32],
 ) {
-    if v0.clip[3] <= 1e-5 || v1.clip[3] <= 1e-5 || v2.clip[3] <= 1e-5 {
+    if ctx.width == 0
+        || ctx.height == 0
+        || v0.clip[3] <= 1e-5
+        || v1.clip[3] <= 1e-5
+        || v2.clip[3] <= 1e-5
+    {
         return;
     }
 
@@ -807,7 +850,9 @@ fn rasterize_triangle(
                         fill[1] * (0.8 + 0.2 * hemi),
                         fill[2] * (0.8 + 0.2 * hemi),
                     ];
-                    let line_col = if v0.state != OverlayState::Unchanged as u32 {
+                    let line_col = if v0.state == OverlayState::Selected as u32
+                        || v0.state == OverlayState::FailingCheck as u32
+                    {
                         state_rgb
                     } else {
                         match ctx.theme {
@@ -831,6 +876,13 @@ fn rasterize_triangle(
                     scale3(col, diffuse_term)
                 }
                 RenderMode::PbrLite => {
+                    let surface_rgb = if v0.state == OverlayState::Selected as u32
+                        || v0.state == OverlayState::FailingCheck as u32
+                    {
+                        state_rgb
+                    } else {
+                        base_rgb
+                    };
                     let view_dir = normalize3_f32([
                         ctx.eye[0] - world_pos[0],
                         ctx.eye[1] - world_pos[1],
@@ -843,9 +895,9 @@ fn rasterize_triangle(
                     ]);
                     let spec = dot3_f32(nrm, half_vec).max(0.0).powf(28.0) * 0.16;
                     [
-                        state_rgb[0] * diffuse_term + spec,
-                        state_rgb[1] * diffuse_term + spec,
-                        state_rgb[2] * diffuse_term + spec,
+                        surface_rgb[0] * diffuse_term + spec,
+                        surface_rgb[1] * diffuse_term + spec,
+                        surface_rgb[2] * diffuse_term + spec,
                     ]
                 }
             };
@@ -1164,6 +1216,55 @@ mod tests {
         let blob2 = widget.render_cpu_frame(&snap_light, 160, 100);
         assert!(blob1.is_some());
         assert!(blob2.is_some());
+        assert_eq!(widget.cpu_tessellation_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn headless_cpu_widget_caches_tessellation_across_orbit_and_selection() -> Result<(), AppError>
+    {
+        use aecr_pig::NodeId;
+
+        use crate::screenshots::{ScreenshotSpec, render_shot_rgba8};
+        use crate::state::StudioView;
+
+        let mut state = AppState::with_demo_scene()?;
+        let bridge = new_shared_bridge(&state);
+        let mut widget = AecrViewportWidget::new(bridge.clone());
+
+        // Initial CPU render tessellates once.
+        let snap0 = ViewportSnapshot::from_state(&state);
+        let blob0 = widget.render_cpu_frame(&snap0, 160, 100);
+        assert!(blob0.is_some());
+        assert_eq!(widget.cpu_tessellation_count(), 1);
+
+        // Orbit + selection must NOT re-tessellate geometry.
+        state.orbit_by(30.0, -10.0)?;
+        state.select_node(Some(NodeId(2)));
+        super::sync_bridge(&bridge, &state);
+        let snap = ViewportSnapshot::from_state(&state);
+        let orbited_blob = widget.render_cpu_frame(&snap, 160, 100);
+        assert!(orbited_blob.is_some());
+        assert_eq!(widget.cpu_tessellation_count(), 1);
+
+        // Adding a wall bumps geometry_revision and triggers exactly one re-tessellation.
+        let _ = state.create_wall("Cache Test Wall", [0.0, 2.0], [4.0, 2.0], 3.0, 0.2)?;
+        super::sync_bridge(&bridge, &state);
+        let snap_after_wall = ViewportSnapshot::from_state(&state);
+        let wall_blob = widget.render_cpu_frame(&snap_after_wall, 160, 100);
+        assert!(wall_blob.is_some());
+        assert_eq!(widget.cpu_tessellation_count(), 2);
+
+        // End-to-end headless paint via VelloCpuImageRenderer (renderer_specific_context == None).
+        let rgba = render_shot_rgba8(&ScreenshotSpec {
+            slug: "headless-viewport-paint",
+            view: StudioView::Model3D,
+            theme: ThemeMode::Dark,
+            width: 320,
+            height: 200,
+            open_command_palette: false,
+        })?;
+        assert_eq!(rgba.len(), 320 * 200 * 4);
         Ok(())
     }
 }

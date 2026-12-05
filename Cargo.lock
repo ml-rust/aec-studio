@@ -113,10 +113,12 @@ dependencies = [
  "aecr-view",
  "anyrender",
  "anyrender_vello_cpu",
+ "anyrender_vello_gpu",
  "axum",
  "blitz-dom",
  "blitz-paint",
  "blitz-traits",
+ "bytemuck",
  "cadr",
  "dioxus-native",
  "electr",
@@ -131,6 +133,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "wgpu 30.0.2",
+ "wgpu_context",
 ]
 
 [[package]]

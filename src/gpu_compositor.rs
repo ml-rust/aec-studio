@@ -1,0 +1,821 @@
+//! Zero-readback GPU viewport compositor on `anyrender_vello_gpu`'s shared `wgpu` device.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::num::NonZeroU64;
+
+use aecr_pig::NodeId;
+use aecr_view::{OverlayState, RenderMode, SceneBuilder};
+use anyrender::{RenderContext, ResourceId};
+use anyrender_vello_gpu::wgpu;
+use bytemuck::{Pod, Zeroable};
+use numr::runtime::cpu::{CpuDevice, CpuRuntime};
+use wgpu_context::DeviceHandle;
+
+use crate::state::ThemeMode;
+use crate::viewport_bridge::ViewportSnapshot;
+
+const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+const DARK_CLEAR_COLOR: wgpu::Color = wgpu::Color {
+    r: 13.0 / 255.0,
+    g: 17.0 / 255.0,
+    b: 23.0 / 255.0,
+    a: 1.0,
+};
+const LIGHT_CLEAR_COLOR: wgpu::Color = wgpu::Color {
+    r: 241.0 / 255.0,
+    g: 245.0 / 255.0,
+    b: 249.0 / 255.0,
+    a: 1.0,
+};
+
+const DARK_BASE_COLOR: [f32; 4] = [0.76, 0.75, 0.72, 1.0];
+const LIGHT_BASE_COLOR: [f32; 4] = [0.72, 0.71, 0.68, 1.0];
+
+const DARK_WIRE_COLOR: [f32; 4] = [0.48, 0.68, 0.94, 1.0];
+const LIGHT_WIRE_COLOR: [f32; 4] = [0.15, 0.28, 0.48, 1.0];
+
+const DEFAULT_LIGHT_DIR: [f32; 3] = [0.42, -0.52, 0.74];
+const DEFAULT_AMBIENT: f32 = 0.40;
+const DEFAULT_WIRE_WIDTH_PX: f32 = 1.25;
+
+/// Vertex-pulling WGSL shader with 6 section planes, 4 render modes, and selection highlights.
+const AECR_WGSL_SHADER: &str = r"
+struct FrameUniforms {
+    view_proj: mat4x4<f32>,
+    section_planes: array<vec4<f32>, 6>,
+    light_dir_ambient: vec4<f32>,
+    base_color: vec4<f32>,
+    wire_color: vec4<f32>,
+    render_mode: u32,
+    wire_width_px: f32,
+    pad0: u32,
+    pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> frame: FrameUniforms;
+@group(0) @binding(1) var<storage, read> positions: array<f32>;
+@group(0) @binding(2) var<storage, read> normals: array<f32>;
+@group(0) @binding(3) var<storage, read> indices: array<i32>;
+@group(0) @binding(4) var<storage, read> vertex_instance: array<i32>;
+@group(0) @binding(5) var<storage, read> instance_transforms: array<mat4x4<f32>>;
+@group(0) @binding(6) var<storage, read> instance_states: array<i32>;
+
+struct VertexOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_nrm: vec3<f32>,
+    @location(2) bary: vec3<f32>,
+    @location(3) @interpolate(flat) state: u32,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vidx: u32) -> VertexOut {
+    let vert_idx = u32(indices[vidx]);
+    let p_off = vert_idx * 3u;
+
+    let local_pos = vec3<f32>(
+        positions[p_off],
+        positions[p_off + 1u],
+        positions[p_off + 2u],
+    );
+    let local_nrm = vec3<f32>(
+        normals[p_off],
+        normals[p_off + 1u],
+        normals[p_off + 2u],
+    );
+
+    let inst_idx = u32(vertex_instance[vert_idx]);
+    let model_mat = instance_transforms[inst_idx];
+    let state = u32(instance_states[inst_idx]);
+
+    let world_pos4 = model_mat * vec4<f32>(local_pos, 1.0);
+    let clip_pos = frame.view_proj * world_pos4;
+
+    let c0 = model_mat[0].xyz;
+    let c1 = model_mat[1].xyz;
+    let c2 = model_mat[2].xyz;
+    let cof0 = cross(c1, c2);
+    let cof1 = cross(c2, c0);
+    let cof2 = cross(c0, c1);
+    let det_sign = select(-1.0, 1.0, dot(c0, cof0) >= 0.0);
+    let world_nrm_raw = (cof0 * local_nrm.x + cof1 * local_nrm.y + cof2 * local_nrm.z) * det_sign;
+    let nrm_len = length(world_nrm_raw);
+    let world_nrm = select(vec3<f32>(0.0, 0.0, 1.0), world_nrm_raw / nrm_len, nrm_len > 1e-6);
+
+    let corner = vidx % 3u;
+    var bary = vec3<f32>(0.0, 0.0, 1.0);
+    if (corner == 0u) {
+        bary = vec3<f32>(1.0, 0.0, 0.0);
+    } else if (corner == 1u) {
+        bary = vec3<f32>(0.0, 1.0, 0.0);
+    }
+
+    var out: VertexOut;
+    out.clip_pos = clip_pos;
+    out.world_pos = world_pos4.xyz;
+    out.world_nrm = world_nrm;
+    out.bary = bary;
+    out.state = state;
+    return out;
+}
+
+fn overlay_state_color(state: u32, base_rgb: vec3<f32>) -> vec3<f32> {
+    switch state {
+        case 1u: {
+            return vec3<f32>(0.063, 0.725, 0.506); // Added (#10b981)
+        }
+        case 2u: {
+            return vec3<f32>(0.961, 0.620, 0.043); // Modified (#f59e0b)
+        }
+        case 3u: {
+            return vec3<f32>(0.937, 0.267, 0.267); // Deleted (#ef4444)
+        }
+        case 4u: {
+            return vec3<f32>(0.231, 0.510, 0.965); // Selected (#3b82f6)
+        }
+        case 5u: {
+            return vec3<f32>(0.925, 0.282, 0.600); // FailingCheck (#ec4899)
+        }
+        default: {
+            return base_rgb; // Unchanged
+        }
+    }
+}
+
+@fragment
+fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    let bary_fw = fwidth(in.bary);
+
+    for (var i: u32 = 0u; i < 6u; i = i + 1u) {
+        let plane = frame.section_planes[i];
+        if (dot(plane.xyz, in.world_pos) + plane.w < 0.0) {
+            discard;
+        }
+    }
+
+    let n_len = length(in.world_nrm);
+    var nrm = select(vec3<f32>(0.0, 0.0, 1.0), in.world_nrm / n_len, n_len > 1e-6);
+    if (!is_front) {
+        nrm = -nrm;
+    }
+
+    let l_raw = frame.light_dir_ambient.xyz;
+    let l_len = length(l_raw);
+    let l_dir = select(vec3<f32>(0.42, -0.52, 0.74), l_raw / l_len, l_len > 1e-6);
+    let ambient = clamp(frame.light_dir_ambient.w, 0.0, 1.0);
+
+    let ndotl = max(dot(nrm, l_dir), 0.0);
+    let hemi = 0.5 + 0.5 * nrm.z;
+    let diffuse_term = ambient * (0.65 + 0.35 * hemi) + (1.0 - ambient) * ndotl;
+
+    let edge_width = max(bary_fw * max(frame.wire_width_px, 0.5), vec3<f32>(1e-5));
+    let a3 = smoothstep(vec3<f32>(0.0), edge_width, in.bary);
+    let edge_factor = 1.0 - min(min(a3.x, a3.y), a3.z);
+
+    if (frame.render_mode == 2u) {
+        let surface_tint = frame.base_color.rgb * (0.28 + 0.14 * hemi);
+        let wire_col = select(
+            frame.wire_color.rgb,
+            overlay_state_color(in.state, frame.wire_color.rgb),
+            in.state == 4u || in.state == 5u,
+        );
+        let wire_rgb = mix(surface_tint, wire_col, edge_factor);
+        return vec4<f32>(wire_rgb, 1.0);
+    }
+
+    if (frame.render_mode == 3u) {
+        let state_rgb = overlay_state_color(in.state, frame.base_color.rgb);
+        let shaded = state_rgb * diffuse_term;
+        let outlined = mix(shaded, frame.wire_color.rgb, edge_factor * 0.25);
+        return vec4<f32>(outlined, 1.0);
+    }
+
+    if (frame.render_mode == 1u) {
+        let surface_rgb = select(
+            frame.base_color.rgb,
+            overlay_state_color(in.state, frame.base_color.rgb),
+            in.state == 4u || in.state == 5u,
+        );
+        let half_vec = normalize(l_dir + vec3<f32>(0.0, 0.0, 1.0));
+        let spec = pow(max(dot(nrm, half_vec), 0.0), 28.0) * 0.18;
+        let lit = surface_rgb * diffuse_term + vec3<f32>(spec);
+        let pbr_rgb = mix(lit, frame.wire_color.rgb, edge_factor * 0.12);
+        return vec4<f32>(pbr_rgb, frame.base_color.a);
+    }
+
+    // Clay (0u)
+    let clay_base = select(
+        frame.base_color.rgb,
+        overlay_state_color(in.state, frame.base_color.rgb),
+        in.state == 4u,
+    );
+    let clay_rgb = clay_base * diffuse_term;
+    return vec4<f32>(clay_rgb, frame.base_color.a);
+}
+";
+
+/// Uniform block uploaded per frame matching the embedded `aecr.wgsl` shader.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct FrameUniforms {
+    /// Column-major shifted view-projection matrix (`proj * view_shifted`).
+    pub view_proj: [[f32; 4]; 4],
+    /// Six section box clipping planes `(nx, ny, nz, d)` in shifted coordinates.
+    pub section_planes: [[f32; 4]; 6],
+    /// Key light direction (`xyz`) and ambient factor (`w`).
+    pub light_dir_ambient: [f32; 4],
+    /// Base clay/material RGBA color.
+    pub base_color: [f32; 4],
+    /// Wireframe edge RGBA color.
+    pub wire_color: [f32; 4],
+    /// Active [`RenderMode`] discriminant (`0..=3`).
+    pub render_mode: u32,
+    /// Wireframe edge thickness in pixels.
+    pub wire_width_px: f32,
+    /// Reserved alignment field.
+    pub pad0: u32,
+    /// Reserved alignment field.
+    pub pad1: u32,
+}
+
+impl FrameUniforms {
+    /// Packs per-frame uniforms from `snap`, viewport `aspect`, and `origin_shift_m`.
+    #[must_use]
+    pub fn from_snapshot(
+        snap: &ViewportSnapshot,
+        aspect: f64,
+        origin_shift_m: [f64; 3],
+    ) -> Option<Self> {
+        let view_proj = snap.camera.view_proj_f32(aspect, origin_shift_m).ok()?;
+        let section_planes = if snap.section_enabled {
+            snap.section_box.to_gpu_planes(origin_shift_m)
+        } else {
+            [[0.0, 0.0, 0.0, 1.0]; 6]
+        };
+        let (base_color, wire_color) = match snap.theme {
+            ThemeMode::Dark => (DARK_BASE_COLOR, DARK_WIRE_COLOR),
+            ThemeMode::Light => (LIGHT_BASE_COLOR, LIGHT_WIRE_COLOR),
+        };
+        Some(Self {
+            view_proj,
+            section_planes,
+            light_dir_ambient: [
+                DEFAULT_LIGHT_DIR[0],
+                DEFAULT_LIGHT_DIR[1],
+                DEFAULT_LIGHT_DIR[2],
+                DEFAULT_AMBIENT,
+            ],
+            base_color,
+            wire_color,
+            render_mode: render_mode_discriminant(snap.render_mode),
+            wire_width_px: DEFAULT_WIRE_WIDTH_PX,
+            pad0: 0,
+            pad1: 0,
+        })
+    }
+}
+
+#[inline]
+const fn render_mode_discriminant(mode: RenderMode) -> u32 {
+    match mode {
+        RenderMode::Clay => 0,
+        RenderMode::PbrLite => 1,
+        RenderMode::Wireframe => 2,
+        RenderMode::DiffOverlay => 3,
+    }
+}
+
+struct GpuTargets {
+    width: u32,
+    height: u32,
+    _color_texture: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    _depth_texture: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    resource_id: ResourceId,
+}
+
+struct GpuSceneBuffers {
+    _positions: wgpu::Buffer,
+    _normals: wgpu::Buffer,
+    _indices: wgpu::Buffer,
+    _vertex_instance: wgpu::Buffer,
+    _instance_transforms: wgpu::Buffer,
+    instance_states: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    index_count: u32,
+    instance_nodes: Vec<NodeId>,
+    origin_shift_m: [f64; 3],
+}
+
+/// Zero-readback GPU viewport compositor on `anyrender_vello_gpu`'s shared `wgpu` device.
+pub struct GpuCompositor {
+    handle: DeviceHandle,
+    bind_group_layout: wgpu::BindGroupLayout,
+    render_pipeline: wgpu::RenderPipeline,
+    uniform_buffer: wgpu::Buffer,
+    targets: Option<GpuTargets>,
+    scene_buffers: Option<GpuSceneBuffers>,
+    uploaded_geometry_revision: u64,
+    uploaded_overlay_revision: u64,
+    last_frame_revision: u64,
+    last_frame_size: (u32, u32),
+    last_frame_theme: ThemeMode,
+}
+
+impl GpuCompositor {
+    /// Creates a [`GpuCompositor`] on `handle`'s shared `wgpu` device and queue.
+    #[must_use]
+    pub fn new(handle: DeviceHandle) -> Self {
+        let device = &handle.device;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aec-studio zero-readback vertex-pulling shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(AECR_WGSL_SHADER)),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aec-studio scene bind group layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<FrameUniforms>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                storage_read_entry(1, wgpu::ShaderStages::VERTEX),
+                storage_read_entry(2, wgpu::ShaderStages::VERTEX),
+                storage_read_entry(3, wgpu::ShaderStages::VERTEX),
+                storage_read_entry(4, wgpu::ShaderStages::VERTEX),
+                storage_read_entry(5, wgpu::ShaderStages::VERTEX),
+                storage_read_entry(6, wgpu::ShaderStages::VERTEX),
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aec-studio scene pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("aec-studio scene render pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: COLOR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aec-studio frame uniforms"),
+            size: std::mem::size_of::<FrameUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            handle,
+            bind_group_layout,
+            render_pipeline,
+            uniform_buffer,
+            targets: None,
+            scene_buffers: None,
+            uploaded_geometry_revision: 0,
+            uploaded_overlay_revision: 0,
+            last_frame_revision: 0,
+            last_frame_size: (0, 0),
+            last_frame_theme: ThemeMode::Dark,
+        }
+    }
+
+    /// Packs [`OverlayState`] discriminants for `instance_nodes` into `i32` buffer values.
+    #[must_use]
+    pub fn pack_instance_states(
+        instance_nodes: &[NodeId],
+        overlay_states: &BTreeMap<NodeId, OverlayState>,
+    ) -> Vec<i32> {
+        instance_nodes
+            .iter()
+            .map(|node_id| {
+                overlay_states
+                    .get(node_id)
+                    .copied()
+                    .unwrap_or(OverlayState::Unchanged) as i32
+            })
+            .collect()
+    }
+
+    /// Drops offscreen GPU textures and returns any previously registered [`ResourceId`].
+    pub fn release_targets(&mut self) -> Option<ResourceId> {
+        self.last_frame_size = (0, 0);
+        self.targets.take().map(|t| t.resource_id)
+    }
+
+    /// Uploads dirty geometry or overlays and renders the viewport on the shared `wgpu` device.
+    ///
+    /// Returns the registered [`ResourceId`] for zero-readback `Paint::Resource` compositing.
+    pub fn render_frame(
+        &mut self,
+        render_ctx: &mut dyn RenderContext,
+        snap: &ViewportSnapshot,
+        width: u32,
+        height: u32,
+    ) -> Option<ResourceId> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+
+        self.ensure_targets(render_ctx, width, height)?;
+
+        if self.uploaded_geometry_revision != snap.geometry_revision {
+            self.upload_geometry(snap)?;
+        } else if self.uploaded_overlay_revision != snap.overlay_revision {
+            self.upload_overlay_states(snap);
+        }
+
+        let needs_draw = self.last_frame_revision != snap.scene_revision
+            || self.last_frame_size != (width, height)
+            || self.last_frame_theme != snap.theme;
+
+        if needs_draw {
+            let aspect = f64::from(width) / f64::from(height);
+            let origin_shift_m = self
+                .scene_buffers
+                .as_ref()
+                .map_or([0.0; 3], |b| b.origin_shift_m);
+            let uniforms = FrameUniforms::from_snapshot(snap, aspect, origin_shift_m)?;
+            self.handle
+                .queue
+                .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+
+            let targets = self.targets.as_ref()?;
+            let clear_color = match snap.theme {
+                ThemeMode::Dark => DARK_CLEAR_COLOR,
+                ThemeMode::Light => LIGHT_CLEAR_COLOR,
+            };
+
+            let mut encoder =
+                self.handle
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("aec-studio viewport render encoder"),
+                    });
+
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("aec-studio viewport render pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear_color),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &targets.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+
+                if let Some(buffers) = &self.scene_buffers
+                    && buffers.index_count > 0
+                {
+                    pass.set_pipeline(&self.render_pipeline);
+                    pass.set_bind_group(0, &buffers.bind_group, &[]);
+                    pass.draw(0..buffers.index_count, 0..1);
+                }
+            }
+
+            self.handle.queue.submit(std::iter::once(encoder.finish()));
+            self.last_frame_revision = snap.scene_revision;
+            self.last_frame_size = (width, height);
+            self.last_frame_theme = snap.theme;
+        }
+
+        self.targets.as_ref().map(|t| t.resource_id)
+    }
+
+    fn ensure_targets(
+        &mut self,
+        render_ctx: &mut dyn RenderContext,
+        width: u32,
+        height: u32,
+    ) -> Option<()> {
+        if let Some(existing) = &self.targets
+            && existing.width == width
+            && existing.height == height
+        {
+            return Some(());
+        }
+
+        if let Some(old) = self.targets.take() {
+            render_ctx.unregister_resource(old.resource_id);
+        }
+
+        let extent = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+
+        let color_texture = self.handle.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("aec-studio viewport color target"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: COLOR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let compositor_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let depth_texture = self.handle.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("aec-studio viewport depth target"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let resource_id = render_ctx
+            .try_register_custom_resource(Box::new(compositor_view))
+            .ok()?;
+
+        self.targets = Some(GpuTargets {
+            width,
+            height,
+            _color_texture: color_texture,
+            color_view,
+            _depth_texture: depth_texture,
+            depth_view,
+            resource_id,
+        });
+        self.last_frame_size = (0, 0);
+        Some(())
+    }
+
+    fn upload_geometry(&mut self, snap: &ViewportSnapshot) -> Option<()> {
+        let mesh = SceneBuilder::new(&snap.snapshot, &snap.cadr_cache)
+            .with_diff_session(&snap.diff_session)
+            .with_verification(&snap.verification)
+            .with_selected(&snap.selected)
+            .build::<CpuRuntime>(&CpuDevice::new())
+            .ok()?;
+
+        if mesh.is_empty() {
+            self.scene_buffers = None;
+            self.uploaded_geometry_revision = snap.geometry_revision;
+            self.uploaded_overlay_revision = snap.overlay_revision;
+            return Some(());
+        }
+
+        let indices: Vec<i32> = mesh.indices.try_to_vec().ok()?;
+        let index_count = u32::try_from(indices.len()).ok()?;
+        let indices_buf = create_storage_buffer(
+            &self.handle.device,
+            &self.handle.queue,
+            "aec-studio indices",
+            &indices,
+        );
+        drop(indices);
+
+        let positions: Vec<f32> = mesh.positions.try_to_vec().ok()?;
+        let positions_buf = create_storage_buffer(
+            &self.handle.device,
+            &self.handle.queue,
+            "aec-studio positions",
+            &positions,
+        );
+        drop(positions);
+
+        let normals: Vec<f32> = mesh.normals.try_to_vec().ok()?;
+        let normals_buf = create_storage_buffer(
+            &self.handle.device,
+            &self.handle.queue,
+            "aec-studio normals",
+            &normals,
+        );
+        drop(normals);
+
+        let vertex_instance: Vec<i32> = mesh.vertex_instance.try_to_vec().ok()?;
+        let vertex_instance_buf = create_storage_buffer(
+            &self.handle.device,
+            &self.handle.queue,
+            "aec-studio vertex_instance",
+            &vertex_instance,
+        );
+        drop(vertex_instance);
+
+        let instance_transforms: Vec<f32> = mesh.instance_transforms.try_to_vec().ok()?;
+        let instance_transforms_buf = create_storage_buffer(
+            &self.handle.device,
+            &self.handle.queue,
+            "aec-studio instance_transforms",
+            &instance_transforms,
+        );
+        drop(instance_transforms);
+
+        let instance_states =
+            Self::pack_instance_states(&mesh.instance_nodes, &snap.overlay_states);
+        let instance_states_buf = create_storage_buffer(
+            &self.handle.device,
+            &self.handle.queue,
+            "aec-studio instance_states",
+            &instance_states,
+        );
+
+        let bind_group = self
+            .handle
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("aec-studio scene bind group"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: positions_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: normals_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: indices_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: vertex_instance_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: instance_transforms_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: instance_states_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+        self.scene_buffers = Some(GpuSceneBuffers {
+            _positions: positions_buf,
+            _normals: normals_buf,
+            _indices: indices_buf,
+            _vertex_instance: vertex_instance_buf,
+            _instance_transforms: instance_transforms_buf,
+            instance_states: instance_states_buf,
+            bind_group,
+            index_count,
+            instance_nodes: mesh.instance_nodes,
+            origin_shift_m: mesh.origin_shift_m,
+        });
+        self.uploaded_geometry_revision = snap.geometry_revision;
+        self.uploaded_overlay_revision = snap.overlay_revision;
+        Some(())
+    }
+
+    fn upload_overlay_states(&mut self, snap: &ViewportSnapshot) {
+        if let Some(buffers) = &self.scene_buffers {
+            let states = Self::pack_instance_states(&buffers.instance_nodes, &snap.overlay_states);
+            if !states.is_empty() {
+                self.handle.queue.write_buffer(
+                    &buffers.instance_states,
+                    0,
+                    bytemuck::cast_slice(&states),
+                );
+            }
+        }
+        self.uploaded_overlay_revision = snap.overlay_revision;
+    }
+}
+
+fn storage_read_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn create_storage_buffer<T: Pod>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    data: &[T],
+) -> wgpu::Buffer {
+    let bytes = bytemuck::cast_slice(data);
+    let size = (bytes.len() as u64).max(4);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if !bytes.is_empty() {
+        queue.write_buffer(&buffer, 0, bytes);
+    }
+    buffer
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use aecr_pig::NodeId;
+    use aecr_view::OverlayState;
+
+    use super::GpuCompositor;
+
+    #[test]
+    fn pack_instance_states_maps_nodes_deterministically_without_mesh_rebuild() {
+        let nodes = vec![
+            NodeId(10),
+            NodeId(20),
+            NodeId(30),
+            NodeId(40),
+            NodeId(50),
+            NodeId(60),
+            NodeId(70),
+        ];
+        let mut overlays = BTreeMap::new();
+        overlays.insert(NodeId(10), OverlayState::Unchanged);
+        overlays.insert(NodeId(20), OverlayState::Added);
+        overlays.insert(NodeId(30), OverlayState::Modified);
+        overlays.insert(NodeId(40), OverlayState::Deleted);
+        overlays.insert(NodeId(50), OverlayState::Selected);
+        overlays.insert(NodeId(60), OverlayState::FailingCheck);
+
+        let packed = GpuCompositor::pack_instance_states(&nodes, &overlays);
+        assert_eq!(packed, vec![0, 1, 2, 3, 4, 5, 0]);
+
+        overlays.insert(NodeId(10), OverlayState::Selected);
+        overlays.remove(&NodeId(50));
+        let repacked = GpuCompositor::pack_instance_states(&nodes, &overlays);
+        assert_eq!(repacked, vec![4, 1, 2, 3, 0, 5, 0]);
+    }
+}
