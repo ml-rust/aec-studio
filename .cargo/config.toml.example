@@ -1,0 +1,11 @@
+# Local sibling build overrides. Copy to `.cargo/config.toml`, which is gitignored.
+# NEVER commit a Cargo.lock generated with local path overrides.
+[patch.crates-io]
+aecr = { path = "../aecr" }
+aecr-ai = { path = "../aecr/crates/aecr-ai" }
+aecr-arch = { path = "../aecr/crates/aecr-arch" }
+aecr-cost = { path = "../aecr/crates/aecr-cost" }
+aecr-draw = { path = "../aecr/crates/aecr-draw" }
+aecr-pig = { path = "../aecr/crates/aecr-pig" }
+aecr-sync = { path = "../aecr/crates/aecr-sync" }
+aecr-view = { path = "../aecr/crates/aecr-view" }

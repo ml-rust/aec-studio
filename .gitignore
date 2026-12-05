@@ -1,0 +1,7 @@
+/target
+.cargo/config.toml
+*.aecr
+.claude/
+screenshots/
+.DS_Store
+*~
