@@ -145,24 +145,49 @@ impl CachedCpuScene {
             .build::<CpuRuntime>(&CpuDevice::new())
             .ok()?;
 
-        if mesh.is_empty() {
-            return Some(Self {
-                geometry_revision: snap.geometry_revision,
-                positions: Vec::new(),
-                normals: Vec::new(),
-                indices: Vec::new(),
-                vertex_instance: Vec::new(),
-                instance_transforms: Vec::new(),
-                instance_nodes: Vec::new(),
-                feature_edges: Vec::new(),
-            });
-        }
+        let mut positions: Vec<f32> = if mesh.is_empty() {
+            Vec::new()
+        } else {
+            mesh.positions.try_to_vec().ok()?
+        };
+        let mut normals: Vec<f32> = if mesh.is_empty() {
+            Vec::new()
+        } else {
+            mesh.normals.try_to_vec().ok()?
+        };
+        let mut indices: Vec<i32> = if mesh.is_empty() {
+            Vec::new()
+        } else {
+            mesh.indices.try_to_vec().ok()?
+        };
+        let mut vertex_instance: Vec<i32> = if mesh.is_empty() {
+            Vec::new()
+        } else {
+            mesh.vertex_instance.try_to_vec().ok()?
+        };
+        let mut instance_transforms: Vec<f32> = if mesh.is_empty() {
+            Vec::new()
+        } else {
+            mesh.instance_transforms.try_to_vec().ok()?
+        };
+        let mut instance_nodes: Vec<NodeId> = if mesh.is_empty() {
+            Vec::new()
+        } else {
+            mesh.instance_nodes
+        };
 
-        let positions: Vec<f32> = mesh.positions.try_to_vec().ok()?;
-        let normals: Vec<f32> = mesh.normals.try_to_vec().ok()?;
-        let indices: Vec<i32> = mesh.indices.try_to_vec().ok()?;
-        let vertex_instance: Vec<i32> = mesh.vertex_instance.try_to_vec().ok()?;
-        let instance_transforms: Vec<f32> = mesh.instance_transforms.try_to_vec().ok()?;
+        // Append tessellated 3D meshes for placed CustomJson parametric family instances
+        // (Roofs, Stairs, Furniture, Site/Landscape, Foundations, MEP, Openings).
+        append_family_custom_json_meshes(
+            &snap.snapshot,
+            &mut positions,
+            &mut normals,
+            &mut indices,
+            &mut vertex_instance,
+            &mut instance_transforms,
+            &mut instance_nodes,
+        );
+
         let feature_edges =
             extract_feature_edges(&positions, &indices, &vertex_instance, &instance_transforms);
 
@@ -173,7 +198,7 @@ impl CachedCpuScene {
             indices,
             vertex_instance,
             instance_transforms,
-            instance_nodes: mesh.instance_nodes,
+            instance_nodes,
             feature_edges,
         })
     }
@@ -181,6 +206,169 @@ impl CachedCpuScene {
     fn is_empty(&self) -> bool {
         self.indices.is_empty()
     }
+}
+
+struct MeshBuffers<'a> {
+    positions: &'a mut Vec<f32>,
+    normals: &'a mut Vec<f32>,
+    indices: &'a mut Vec<i32>,
+    vertex_instance: &'a mut Vec<i32>,
+}
+
+impl MeshBuffers<'_> {
+    fn push_quad(&mut self, pts: [[f32; 3]; 4], n: [f32; 3], inst_idx: i32) {
+        let base = (self.positions.len() / 3) as i32;
+        for p in pts {
+            self.positions.extend_from_slice(&p);
+            self.normals.extend_from_slice(&n);
+            self.vertex_instance.push(inst_idx);
+        }
+        self.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    fn push_tri(&mut self, pts: [[f32; 3]; 3], n: [f32; 3], inst_idx: i32) {
+        let base = (self.positions.len() / 3) as i32;
+        for p in pts {
+            self.positions.extend_from_slice(&p);
+            self.normals.extend_from_slice(&n);
+            self.vertex_instance.push(inst_idx);
+        }
+        self.indices.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+
+    fn push_box(&mut self, origin: [f32; 3], size: [f32; 3], inst_idx: i32) {
+        let [x0, y0, z0] = origin;
+        let [x1, y1, z1] = [x0 + size[0], y0 + size[1], z0 + size[2]];
+        let p000 = [x0, y0, z0];
+        let p100 = [x1, y0, z0];
+        let p110 = [x1, y1, z0];
+        let p010 = [x0, y1, z0];
+        let p001 = [x0, y0, z1];
+        let p101 = [x1, y0, z1];
+        let p111 = [x1, y1, z1];
+        let p011 = [x0, y1, z1];
+
+        self.push_quad([p001, p101, p111, p011], [0.0, 0.0, 1.0], inst_idx);
+        self.push_quad([p000, p010, p110, p100], [0.0, 0.0, -1.0], inst_idx);
+        self.push_quad([p000, p100, p101, p001], [0.0, -1.0, 0.0], inst_idx);
+        self.push_quad([p110, p010, p011, p111], [0.0, 1.0, 0.0], inst_idx);
+        self.push_quad([p010, p000, p001, p011], [-1.0, 0.0, 0.0], inst_idx);
+        self.push_quad([p100, p110, p111, p101], [1.0, 0.0, 0.0], inst_idx);
+    }
+
+    fn push_gable_roof(&mut self, origin: [f32; 3], size: [f32; 3], inst_idx: i32) {
+        let [x0, y0, z0] = origin;
+        let [x1, y1, z_ridge] = [x0 + size[0], y0 + size[1], z0 + size[2]];
+        let ym = y0 + size[1] * 0.5;
+        let eave_z = z0 + (size[2] * 0.14).min(0.28);
+
+        self.push_box([x0, y0, z0], [size[0], size[1], eave_z - z0], inst_idx);
+
+        let a0 = [x0, y0, eave_z];
+        let a1 = [x1, y0, eave_z];
+        let b0 = [x0, y1, eave_z];
+        let b1 = [x1, y1, eave_z];
+        let r0 = [x0, ym, z_ridge];
+        let r1 = [x1, ym, z_ridge];
+
+        let dy = size[1] * 0.5;
+        let dz = z_ridge - eave_z;
+        let inv = 1.0 / (dy * dy + dz * dz).sqrt().max(1e-6);
+        let n_south = [0.0, -dz * inv, dy * inv];
+        let n_north = [0.0, dz * inv, dy * inv];
+
+        self.push_quad([a0, a1, r1, r0], n_south, inst_idx);
+        self.push_quad([b1, b0, r0, r1], n_north, inst_idx);
+        self.push_tri([b0, a0, r0], [-1.0, 0.0, 0.0], inst_idx);
+        self.push_tri([a1, b1, r1], [1.0, 0.0, 0.0], inst_idx);
+    }
+
+    fn push_stepped_stair(&mut self, origin: [f32; 3], size: [f32; 3], inst_idx: i32) {
+        let steps = 8_usize;
+        let step_dy = size[1] / steps as f32;
+        let step_dz = size[2] / steps as f32;
+        for s in 0..steps {
+            let sf = s as f32;
+            let h = step_dz * (sf + 1.0);
+            self.push_box(
+                [origin[0], origin[1] + sf * step_dy, origin[2]],
+                [size[0], step_dy, h],
+                inst_idx,
+            );
+        }
+    }
+}
+
+/// Appends tessellated 3D meshes for placed `CustomJson` parametric family instances.
+fn append_family_custom_json_meshes(
+    snapshot: &PigSnapshot,
+    positions: &mut Vec<f32>,
+    normals: &mut Vec<f32>,
+    indices: &mut Vec<i32>,
+    vertex_instance: &mut Vec<i32>,
+    instance_transforms: &mut Vec<f32>,
+    instance_nodes: &mut Vec<NodeId>,
+) {
+    let existing: std::collections::BTreeSet<NodeId> = instance_nodes.iter().copied().collect();
+    let mut buffers = MeshBuffers {
+        positions,
+        normals,
+        indices,
+        vertex_instance,
+    };
+
+    for (&node_id, node) in &snapshot.nodes {
+        if existing.contains(&node_id) {
+            continue;
+        }
+        let NodePayload::CustomJson(val) = &node.payload else {
+            continue;
+        };
+        let Some(origin) = parse_json_vec3(val.get("origin")) else {
+            continue;
+        };
+        let Some(dims) = parse_json_vec3(val.get("dimensions_m")) else {
+            continue;
+        };
+        if dims.iter().any(|&d| !d.is_finite() || d <= 1e-4) {
+            continue;
+        }
+
+        let inst_idx = instance_nodes.len() as i32;
+        instance_nodes.push(node_id);
+        instance_transforms.extend_from_slice(&[
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]);
+
+        let family_id = val
+            .get("family_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let category = val
+            .get("category")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+
+        if family_id.contains("gable") {
+            buffers.push_gable_roof(origin, dims, inst_idx);
+        } else if category == "stair" {
+            buffers.push_stepped_stair(origin, dims, inst_idx);
+        } else {
+            buffers.push_box(origin, dims, inst_idx);
+        }
+    }
+}
+
+fn parse_json_vec3(val: Option<&serde_json::Value>) -> Option<[f32; 3]> {
+    let arr = val?.as_array()?;
+    if arr.len() < 3 {
+        return None;
+    }
+    let x = arr[0].as_f64()? as f32;
+    let y = arr[1].as_f64()? as f32;
+    let z = arr[2].as_f64()? as f32;
+    (x.is_finite() && y.is_finite() && z.is_finite()).then_some([x, y, z])
 }
 
 /// Extracts sharp structural/architectural edges (dihedral angle > ~31 deg or boundary) in world
@@ -1094,6 +1282,24 @@ fn architectural_material_color(
     theme: ThemeMode,
 ) -> [f32; 3] {
     if let Some(node) = snapshot.nodes.get(&node_id) {
+        if let NodePayload::CustomJson(val) = &node.payload
+            && let Some(cat) = val.get("category").and_then(serde_json::Value::as_str)
+        {
+            return match (theme, cat) {
+                (ThemeMode::Dark, "roof") => [0.680, 0.370, 0.285], // architectural standing-seam terracotta/copper
+                (ThemeMode::Light, "roof") => [0.720, 0.395, 0.305],
+                (ThemeMode::Dark, "stair" | "ramp") => [0.765, 0.715, 0.630], // warm architectural concrete stair
+                (ThemeMode::Light, "stair" | "ramp") => [0.785, 0.735, 0.650],
+                (ThemeMode::Dark, "furniture") => [0.780, 0.560, 0.340], // warm timber / precast bench
+                (ThemeMode::Light, "furniture") => [0.740, 0.515, 0.305],
+                (ThemeMode::Dark, "site_landscape") => [0.310, 0.580, 0.390], // landscape greenery
+                (ThemeMode::Light, "site_landscape") => [0.280, 0.545, 0.360],
+                (ThemeMode::Dark, "foundation") => [0.430, 0.485, 0.560],
+                (ThemeMode::Light, "foundation") => [0.560, 0.610, 0.675],
+                (ThemeMode::Dark, _) => [0.460, 0.610, 0.720],
+                (ThemeMode::Light, _) => [0.510, 0.640, 0.745],
+            };
+        }
         let lower = node.name.to_ascii_lowercase();
         match theme {
             ThemeMode::Light => {

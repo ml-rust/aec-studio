@@ -1,7 +1,7 @@
 //! Pure-Rust headless screenshot capture for `AEC Studio` via `DioxusDocument`,
 //! `blitz-paint`, `anyrender_vello_cpu`, and `png`.
 //!
-//! Captures the two-part 12-shot zero-overlap suite across Dark and Light themes (`24 PNGs`).
+//! Captures the two-part 13-shot zero-overlap suite across Dark and Light themes (`26 PNGs`).
 
 use std::path::{Path, PathBuf};
 
@@ -44,7 +44,7 @@ pub struct ScreenshotSpec {
     pub seed_authoring_ghost: bool,
     /// Whether the `[Model | Analysis]` FEA overlay is enabled.
     pub analysis_overlay: bool,
-    /// Initial Left Browser tab (`Model | Views | Coord`).
+    /// Initial Left Browser tab (`Model | Views | Library | Coord`).
     pub browser_tab: BrowserTab,
     /// Initial Right Inspector tab (`Properties | Results | Meta`).
     pub inspector_tab: InspectorTab,
@@ -56,6 +56,8 @@ pub struct ScreenshotSpec {
     pub section_cut: bool,
     /// Optional element name to select before capture (e.g. `"Beam B-204"`).
     pub selected_name: Option<&'static str>,
+    /// Whether to seed placed showcase families and activate `PlaceFamily` mode.
+    pub seed_family_library_demo: bool,
 }
 
 impl ScreenshotSpec {
@@ -84,15 +86,16 @@ impl ScreenshotSpec {
             multiview_split: false,
             section_cut: false,
             selected_name: None,
+            seed_family_library_demo: false,
         }
     }
 }
 
-/// Returns the two-part 12-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
-/// themes at `1440 x 900` (`24 PNGs` total).
+/// Returns the two-part 13-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
+/// themes at `1440 x 900` (`26 PNGs` total).
 #[must_use]
 pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
-    let mut shots = Vec::with_capacity(24);
+    let mut shots = Vec::with_capacity(26);
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
         // Part 1 (Hero — 6 shots)
         let mut beam = ScreenshotSpec::new(
@@ -225,6 +228,18 @@ pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
         palette.open_command_palette = true;
         palette.browser_tab = BrowserTab::Model;
         shots.push(palette);
+
+        let mut family_lib = ScreenshotSpec::new(
+            "studio-family-library",
+            StudioView::Model3D,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        family_lib.browser_tab = BrowserTab::Library;
+        family_lib.tool = AuthoringTool::PlaceFamily;
+        family_lib.seed_family_library_demo = true;
+        shots.push(family_lib);
     }
     shots
 }
@@ -264,6 +279,7 @@ pub fn render_shot_rgba8(spec: &ScreenshotSpec) -> Result<Vec<u8>, AppError> {
             initial_multiview_split: spec.multiview_split,
             initial_section_cut: spec.section_cut,
             initial_selected_name: spec.selected_name,
+            seed_family_library_demo: spec.seed_family_library_demo,
         },
     );
 
@@ -371,20 +387,20 @@ mod tests {
     use crate::state::{StudioView, ThemeMode};
 
     #[test]
-    fn default_studio_shots_covers_twelve_views_in_both_themes() {
+    fn default_studio_shots_covers_thirteen_views_in_both_themes() {
         let shots = default_studio_shots();
-        assert_eq!(shots.len(), 24);
+        assert_eq!(shots.len(), 26);
         let dark_count = shots.iter().filter(|s| s.theme == ThemeMode::Dark).count();
         let light_count = shots.iter().filter(|s| s.theme == ThemeMode::Light).count();
-        assert_eq!(dark_count, 12);
-        assert_eq!(light_count, 12);
+        assert_eq!(dark_count, 13);
+        assert_eq!(light_count, 13);
 
         let dark_slugs: HashSet<&str> = shots
             .iter()
             .filter(|s| s.theme == ThemeMode::Dark)
             .map(|s| s.slug)
             .collect();
-        assert_eq!(dark_slugs.len(), 12);
+        assert_eq!(dark_slugs.len(), 13);
         assert!(dark_slugs.contains("studio-authoring-beam"));
         assert!(dark_slugs.contains("studio-fea-results"));
         assert!(dark_slugs.contains("studio-2d-sheet"));
@@ -397,6 +413,7 @@ mod tests {
         assert!(dark_slugs.contains("studio-properties-inspector"));
         assert!(dark_slugs.contains("studio-sync-cde"));
         assert!(dark_slugs.contains("studio-command-palette"));
+        assert!(dark_slugs.contains("studio-family-library"));
 
         let palette_shots = shots
             .iter()

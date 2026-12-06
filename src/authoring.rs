@@ -33,6 +33,8 @@ pub enum AuthoringTool {
     PlaceDoor,
     /// Single-click hosted window placement (`window-casement:1200x1500`).
     PlaceWindow,
+    /// Single-click placement of the active parametric family from the 54-family library.
+    PlaceFamily,
     /// Two-click 3D distance and azimuth measurement.
     Measure,
     /// Two-click translation of currently selected nodes.
@@ -75,7 +77,7 @@ pub enum AuthoringTool {
 
 impl AuthoringTool {
     /// All supported authoring tools in toolbar order.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::Select,
         Self::DrawWall,
         Self::PlaceColumn,
@@ -87,6 +89,7 @@ impl AuthoringTool {
         Self::PlaceOpening,
         Self::PlaceDoor,
         Self::PlaceWindow,
+        Self::PlaceFamily,
         Self::Measure,
         Self::Move,
         Self::Copy,
@@ -118,6 +121,7 @@ impl AuthoringTool {
             Self::PlaceOpening => "Place Opening",
             Self::PlaceDoor => "Place Door",
             Self::PlaceWindow => "Place Window",
+            Self::PlaceFamily => "Place Family",
             Self::Measure => "Measure",
             Self::Move => "Move",
             Self::Copy => "Copy",
@@ -150,6 +154,7 @@ impl AuthoringTool {
             Self::PlaceOpening => "opening",
             Self::PlaceDoor => "door",
             Self::PlaceWindow => "window",
+            Self::PlaceFamily => "family",
             Self::Measure => "measure",
             Self::Move => "move",
             Self::Copy => "copy",
@@ -182,6 +187,7 @@ impl AuthoringTool {
             "opening" | "place-opening" => Some(Self::PlaceOpening),
             "door" | "place-door" => Some(Self::PlaceDoor),
             "window" | "place-window" => Some(Self::PlaceWindow),
+            "family" | "place-family" => Some(Self::PlaceFamily),
             "measure" => Some(Self::Measure),
             "move" => Some(Self::Move),
             "copy" => Some(Self::Copy),
@@ -376,6 +382,23 @@ impl AppState {
             AuthoringTool::PlaceWindow => {
                 self.place_authoring_family("window-casement", "1200x1500", snapped, true)
             }
+            AuthoringTool::PlaceFamily => {
+                let family_id = self.active_family_id.clone();
+                let (type_id, hosted) = match self.family_catalog.family(&family_id) {
+                    Some(def) => {
+                        let resolved_type = if !self.active_family_type_id.is_empty()
+                            && def.types.contains_key(&self.active_family_type_id)
+                        {
+                            self.active_family_type_id.clone()
+                        } else {
+                            def.types.keys().next().cloned().unwrap_or_default()
+                        };
+                        (resolved_type, def.hosted)
+                    }
+                    None => (self.active_family_type_id.clone(), false),
+                };
+                self.place_authoring_family(&family_id, &type_id, snapped, hosted)
+            }
             AuthoringTool::Measure => self.handle_measure_click(snapped),
             AuthoringTool::Move => self.handle_move_click(snapped),
             AuthoringTool::Pin => {
@@ -482,13 +505,13 @@ impl AppState {
         hosted: bool,
     ) -> Result<String, AppError> {
         let host_node_id = if hosted {
-            self.find_selected_wall_host_node()
+            self.find_wall_host_node(origin)
         } else {
             None
         };
         let ts = self.alloc_timestamp();
         let spec = PlaceInstanceSpec {
-            node_id: None,
+            node_id: Some(self.next_node_id()),
             name: None,
             family_id: family_id.to_owned(),
             type_id: type_id.to_owned(),
@@ -582,24 +605,59 @@ impl AppState {
         Ok(msg)
     }
 
-    fn find_selected_wall_host_node(&self) -> Option<NodeId> {
-        self.selected
+    fn find_wall_host_node(&self, target: [f64; 3]) -> Option<NodeId> {
+        let is_wall = |node: &aecr_pig::PigNode| -> bool {
+            node.name.to_ascii_lowercase().contains("wall")
+                || matches!(
+                    &node.payload,
+                    NodePayload::CustomJson(val)
+                        if val
+                            .get("kind")
+                            .or_else(|| val.get("category"))
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|tag| tag.to_ascii_lowercase().contains("wall"))
+                )
+        };
+
+        if let Some(selected_wall) = self
+            .selected
             .iter()
             .copied()
-            .find(|&id| {
-                self.bus.graph().get(id).is_some_and(|node| {
-                    node.name.to_ascii_lowercase().contains("wall")
-                        || matches!(
-                            &node.payload,
-                            NodePayload::CustomJson(val)
-                                if val
-                                    .get("kind")
-                                    .or_else(|| val.get("category"))
-                                    .and_then(serde_json::Value::as_str)
-                                    .is_some_and(|tag| tag.to_ascii_lowercase().contains("wall"))
-                        )
-                })
-            })
+            .find(|&id| self.bus.graph().get(id).is_some_and(is_wall))
+        {
+            return Some(selected_wall);
+        }
+
+        // Auto-pick nearest wall in the graph (deterministic tie-break by NodeId).
+        let mut best_wall: Option<(f64, NodeId)> = None;
+        for (&id, node) in self.bus.graph().nodes() {
+            if !is_wall(node) {
+                continue;
+            }
+            let dist_sq = match &node.payload {
+                NodePayload::BoxSolid { origin, size } => {
+                    let cx = origin[0] + size[0] * 0.5;
+                    let cy = origin[1] + size[1] * 0.5;
+                    let cz = origin[2] + size[2] * 0.5;
+                    let dx = cx - target[0];
+                    let dy = cy - target[1];
+                    let dz = cz - target[2];
+                    dx * dx + dy * dy + dz * dz
+                }
+                _ => f64::MAX,
+            };
+            match best_wall {
+                None => best_wall = Some((dist_sq, id)),
+                Some((best_d, best_id))
+                    if dist_sq < best_d || ((dist_sq - best_d).abs() < 1e-12 && id < best_id) =>
+                {
+                    best_wall = Some((dist_sq, id));
+                }
+                _ => {}
+            }
+        }
+        best_wall
+            .map(|(_, id)| id)
             .or_else(|| self.primary_selected())
     }
 }
@@ -789,6 +847,63 @@ mod tests {
 
         state.undo()?;
         assert_eq!(state.bus.graph().nodes().len(), before_count);
+        Ok(())
+    }
+
+    #[test]
+    fn place_family_commits_bench_roof_stair_with_exact_undo_root_hash_parity()
+    -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        state.authoring.snap_tolerance_m = 0.0;
+        assert_eq!(state.family_catalog.families().len(), 54);
+
+        let initial_hash = state.bus.graph().root_hash();
+        let initial_count = state.bus.graph().nodes().len();
+
+        let placements = [
+            ("furn-plaza-bench", "2200-backless", [14.2, -1.8, 0.0]),
+            ("roof-gable-pitched", "25deg-metal", [3.0, 2.0, 11.02]),
+            ("stair-straight-rc", "1200-commercial", [8.4, 1.2, 0.25]),
+        ];
+
+        let mut hashes = vec![initial_hash];
+        for (idx, (fam_id, type_id, pt)) in placements.iter().enumerate() {
+            state.select_library_family(fam_id, type_id);
+            assert_eq!(state.authoring.active_tool, AuthoringTool::PlaceFamily);
+            assert_eq!(state.active_family_id, *fam_id);
+            assert_eq!(state.active_family_type_id, *type_id);
+
+            let msg = state.handle_viewport_world_click(*pt)?;
+            assert!(msg.contains(fam_id));
+            assert!(msg.contains(type_id));
+            assert_eq!(state.bus.graph().nodes().len(), initial_count + idx + 1);
+            assert_ne!(state.bus.graph().root_hash(), hashes[idx]);
+            hashes.push(state.bus.graph().root_hash());
+        }
+
+        // Undo in reverse order and check exact Merkle root-hash parity at every step.
+        for step in (0..placements.len()).rev() {
+            state.undo()?;
+            assert_eq!(state.bus.graph().nodes().len(), initial_count + step);
+            assert_eq!(state.bus.graph().root_hash(), hashes[step]);
+        }
+        assert_eq!(state.bus.graph().root_hash(), initial_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn place_hosted_family_auto_selects_nearest_wall_host() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        state.authoring.snap_tolerance_m = 0.0;
+        state.select_node(None);
+        let initial_hash = state.bus.graph().root_hash();
+
+        state.select_library_family("door-single-flush", "900x2100");
+        let msg = state.handle_viewport_world_click([3.0, 11.7, 0.25])?;
+        assert!(msg.contains("door-single-flush:900x2100"));
+
+        state.undo()?;
+        assert_eq!(state.bus.graph().root_hash(), initial_hash);
         Ok(())
     }
 }

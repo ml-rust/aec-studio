@@ -15,7 +15,7 @@ use dioxus_native::winit::event::{ElementState, WindowEvent};
 use dioxus_native::winit::keyboard::ModifiersState;
 use dioxus_native::winit::window::Window;
 
-use crate::authoring::AuthoringTool;
+use crate::authoring::{AuthoringTool, DEFAULT_AUTHORING_SNAP_TOLERANCE_M};
 use crate::components::bottom_drawer::BottomDrawer;
 use crate::components::command_palette::CommandPalette;
 use crate::components::header::Header;
@@ -29,7 +29,9 @@ use crate::components::status_bar::StatusBar;
 use crate::components::toolstrip::Toolstrip;
 use crate::components::viewport::Viewport;
 use crate::shortcuts::{KeyChord, match_shortcut};
-use crate::state::{AppState, BottomDrawerTab, BrowserTab, InspectorTab, StudioView, ThemeMode};
+use crate::state::{
+    AppState, BottomDrawerTab, BrowserTab, InspectorTab, StudioView, ThemeMode, WorkspaceRole,
+};
 use crate::viewport_bridge::{SharedViewportBridge, new_shared_bridge, sync_bridge};
 
 const TOKENS_CSS: &str = include_str!("../../assets/tokens.css");
@@ -75,6 +77,10 @@ pub struct StudioRootProps {
     /// Optional element name to select on launch (e.g. `"Beam B-204"` for FEA results).
     #[props(default)]
     pub initial_selected_name: Option<&'static str>,
+    /// Whether to seed placed showcase families (Plaza Bench, Gable Roof, Straight Stair) and
+    /// open `PlaceFamily` mode for the `studio-family-library` screenshot.
+    #[props(default)]
+    pub seed_family_library_demo: bool,
 }
 
 /// Top-level zero-arg Dioxus Native component for desktop launcher and default tests.
@@ -103,6 +109,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     let initial_multiview_split = props.initial_multiview_split;
     let initial_section_cut = props.initial_section_cut;
     let initial_selected_name = props.initial_selected_name;
+    let seed_family_library_demo = props.seed_family_library_demo;
 
     let init_result = use_hook(|| {
         AppState::with_rich_demo_scene()
@@ -144,6 +151,21 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 if initial_section_cut {
                     s.toggle_section_box();
                     let _ = s.set_section_face_offset(FACE_MAX_Z, 7.1);
+                }
+                if seed_family_library_demo {
+                    s.set_workspace_role(WorkspaceRole::Architecture);
+                    s.authoring.snap_tolerance_m = 0.0;
+                    s.select_library_family("roof-gable-pitched", "25deg-metal");
+                    let _ = s.handle_viewport_world_click([3.0, 2.0, 11.02]);
+                    s.select_library_family("stair-straight-rc", "1200-commercial");
+                    let _ = s.handle_viewport_world_click([13.8, 0.5, 0.25]);
+                    s.select_library_family("furn-plaza-bench", "2200-backless");
+                    let _ = s.handle_viewport_world_click([10.5, -2.0, 0.0]);
+                    s.authoring.snap_tolerance_m = DEFAULT_AUTHORING_SNAP_TOLERANCE_M;
+                    s.select_node(None);
+                    s.select_library_family("furn-plaza-bench", "2200-backless");
+                    s.set_browser_tab(BrowserTab::Library);
+                    let _ = s.fit_view();
                 }
                 s
             })
@@ -542,6 +564,7 @@ mod tests {
                         initial_multiview_split: false,
                         initial_section_cut: false,
                         initial_selected_name: None,
+                        seed_family_library_demo: false,
                     },
                 );
                 dom.rebuild_in_place();
@@ -561,6 +584,7 @@ mod tests {
                     initial_multiview_split: false,
                     initial_section_cut: false,
                     initial_selected_name: None,
+                    seed_family_library_demo: false,
                 },
             );
             palette_dom.rebuild_in_place();

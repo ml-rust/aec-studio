@@ -1410,12 +1410,15 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 3px;
+  padding: 0 2px;
+  min-width: 0;
+  white-space: nowrap;
   border: none;
   border-radius: 5px;
   background: transparent;
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: 10.5px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -1431,12 +1434,12 @@
 }
 
 .browser-tab-count {
-  padding: 0 5px;
+  padding: 0 4px;
   border-radius: var(--radius-pill);
   background-color: var(--danger-soft);
   color: var(--danger);
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: 9px;
   font-weight: 700;
 }
 
@@ -2196,6 +2199,148 @@
   background-color: var(--accent);
   border-color: var(--accent);
   justify-content: flex-end;
+}
+
+/* 54-Family Parametric Library Browser & Inspector Type Selector */
+.lib-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.lib-search-input {
+  width: 100%;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 11px;
+  outline: none;
+}
+
+.lib-search-input:focus {
+  border-color: var(--accent);
+}
+
+.lib-cat-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.lib-cat-pill {
+  padding: 2px 6px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.lib-cat-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.lib-cat-pill-active {
+  background-color: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.lib-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.lib-family-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+  min-width: 0;
+}
+
+.lib-family-card-active {
+  border-color: var(--accent);
+  background-color: var(--accent-soft);
+}
+
+.lib-family-header {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.lib-family-name {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+  min-width: 0;
+  flex: 1;
+}
+
+.lib-cat-badge {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+}
+
+.lib-type-row,
+.inspector-type-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.lib-type-pill {
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.lib-type-pill:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.lib-type-pill-active {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
 }
 
 .pill-switch-thumb {

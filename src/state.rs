@@ -20,9 +20,9 @@ use aecr_draw::{
 use aecr_pig::physics::{Tier2Config, Tier2Report, register_and_run_tier2_cpu};
 use aecr_pig::{
     ActorId, CadrGeometryCache, CheckKind, Command, CommandBus, ContentHash, DatumAnchor,
-    Diagnostic, DiagnosticSeverity, ElementGuid, FamilyCatalog, NodeId, NodeKind, NodePayload,
-    PigNode, PinRegistry, RevisionId, SharedCoordinates, VerificationPipeline, VerificationState,
-    VerificationTier,
+    Diagnostic, DiagnosticSeverity, ElementGuid, FamilyCatalog, FamilyCategory, NodeId, NodeKind,
+    NodePayload, PigNode, PinRegistry, RevisionId, SharedCoordinates, VerificationPipeline,
+    VerificationState, VerificationTier,
 };
 use aecr_sync::CdeState;
 use aecr_view::{
@@ -243,6 +243,8 @@ pub enum BrowserTab {
     Model,
     /// Project views, drawing sheets, and schedules.
     Views,
+    /// Searchable 54-family parametric component library with click-to-place.
+    Library,
     /// Multi-discipline coordination: links, clashes, AI Spatial Diff, and CDE sync.
     Coord,
 }
@@ -295,8 +297,16 @@ pub struct AppState {
     pub bus: CommandBus,
     /// Registry of pinned PIG nodes protected from in-place CAD modification.
     pub pin_registry: PinRegistry,
-    /// Parametric family catalog pre-populated with the 12 production starter families.
+    /// Parametric family catalog pre-populated with the 54 production starter families.
     pub family_catalog: FamilyCatalog,
+    /// Active parametric family ID selected for [`AuthoringTool::PlaceFamily`].
+    pub active_family_id: String,
+    /// Active parametric family type ID selected for [`AuthoringTool::PlaceFamily`].
+    pub active_family_type_id: String,
+    /// Live search query filtering the Left Browser `Library` tab.
+    pub library_search_query: String,
+    /// Optional BIM category filter for the Left Browser `Library` tab.
+    pub library_category_filter: Option<FamilyCategory>,
     /// Multi-view registry managing plan, section, elevation, and 3D view definitions.
     pub view_registry: ViewRegistry,
     /// Project keynote database for sheet annotation legends and element keynote tags.
@@ -873,6 +883,10 @@ impl AppState {
             bus,
             pin_registry: PinRegistry::new(),
             family_catalog: FamilyCatalog::with_starter_library(),
+            active_family_id: "furn-plaza-bench".to_owned(),
+            active_family_type_id: "2200-backless".to_owned(),
+            library_search_query: String::new(),
+            library_category_filter: None,
             view_registry: ViewRegistry::new(),
             keynote_db: KeynoteDatabase::new(),
             cadr_cache: CadrGeometryCache::new(),
@@ -984,9 +998,47 @@ impl AppState {
         }
     }
 
-    /// Switches the active Left Browser tab (`Model | Views | Coord`).
+    /// Switches the active Left Browser tab (`Model | Views | Library | Coord`).
     pub fn set_browser_tab(&mut self, tab: BrowserTab) {
         self.browser_tab = tab;
+    }
+
+    /// Updates the live search query in the Left Browser `Library` tab.
+    pub fn set_library_search_query(&mut self, query: impl Into<String>) {
+        self.library_search_query = query.into();
+    }
+
+    /// Updates the active category filter in the Left Browser `Library` tab.
+    pub fn set_library_category_filter(&mut self, category: Option<FamilyCategory>) {
+        self.library_category_filter = category;
+    }
+
+    /// Selects a parametric family and type from the 54-family library and activates
+    /// [`AuthoringTool::PlaceFamily`] in the 3D viewport.
+    pub fn select_library_family(&mut self, family_id: &str, type_id: &str) {
+        let (resolved_type_id, family_name, type_label) =
+            match self.family_catalog.family(family_id) {
+                Some(def) => {
+                    let picked_type = if !type_id.is_empty() && def.types.contains_key(type_id) {
+                        def.types.get(type_id)
+                    } else {
+                        def.types.values().next()
+                    };
+                    match picked_type {
+                        Some(ft) => (ft.type_id.clone(), def.name.clone(), ft.name.clone()),
+                        None => (type_id.to_owned(), def.name.clone(), type_id.to_owned()),
+                    }
+                }
+                None => (type_id.to_owned(), family_id.to_owned(), type_id.to_owned()),
+            };
+
+        self.active_family_id = family_id.to_owned();
+        self.active_family_type_id = resolved_type_id;
+        self.authoring.active_tool = AuthoringTool::PlaceFamily;
+        self.authoring.pending_start = None;
+        self.studio_view = StudioView::Model3D;
+        self.status_message = format!("Place {family_name} ({type_label}) — click in 3D viewport");
+        self.bump_overlay_revision_pub();
     }
 
     /// Switches the active Right Inspector tab (`Properties | Results | Meta`).

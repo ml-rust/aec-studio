@@ -1498,7 +1498,7 @@ mod tests {
         assert!(snap_msg.contains("dist "));
 
         let families_msg = execute_command_line(&mut state, "families")?;
-        assert!(families_msg.contains("Families (12)"));
+        assert!(families_msg.contains("Families (54)"));
         assert!(families_msg.contains("col-rc-circ"));
         assert!(families_msg.contains("door-single-flush"));
 

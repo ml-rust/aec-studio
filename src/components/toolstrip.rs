@@ -14,6 +14,7 @@ use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 #[derive(Clone, Copy)]
 enum ToolAction {
     Authoring(AuthoringTool),
+    PlaceFamily(&'static str, &'static str),
     ToggleSection,
     OpenAnalysis,
     StatusHint(&'static str),
@@ -53,13 +54,13 @@ const STRUCTURE_GROUPS: &[ToolGroup] = &[
                 label: "Brace",
                 icon: RibbonIcon::Brace,
                 has_flyout: false,
-                action: ToolAction::Authoring(AuthoringTool::PlaceBrace),
+                action: ToolAction::PlaceFamily("struct-steel-brace", "shs-150x10"),
             },
             ToolItem {
                 label: "Slab",
                 icon: RibbonIcon::Slab,
                 has_flyout: false,
-                action: ToolAction::Authoring(AuthoringTool::PlaceSlab),
+                action: ToolAction::PlaceFamily("site-precast-pad", "2400x1800"),
             },
             ToolItem {
                 label: "Wall",
@@ -71,13 +72,13 @@ const STRUCTURE_GROUPS: &[ToolGroup] = &[
                 label: "Footing",
                 icon: RibbonIcon::Footing,
                 has_flyout: true,
-                action: ToolAction::Authoring(AuthoringTool::PlaceFooting),
+                action: ToolAction::PlaceFamily("struct-pad-footing", "2000x2000"),
             },
             ToolItem {
                 label: "Rebar",
                 icon: RibbonIcon::Rebar,
                 has_flyout: false,
-                action: ToolAction::Authoring(AuthoringTool::PlaceRebar),
+                action: ToolAction::PlaceFamily("struct-pile-cap", "4-pile"),
             },
             ToolItem {
                 label: "Opening",
@@ -220,43 +221,43 @@ const ARCHITECTURE_GROUPS: &[ToolGroup] = &[
                 label: "Door",
                 icon: RibbonIcon::Door,
                 has_flyout: true,
-                action: ToolAction::Authoring(AuthoringTool::PlaceDoor),
+                action: ToolAction::PlaceFamily("door-single-flush", "900x2100"),
             },
             ToolItem {
                 label: "Window",
                 icon: RibbonIcon::Window,
                 has_flyout: true,
-                action: ToolAction::Authoring(AuthoringTool::PlaceWindow),
+                action: ToolAction::PlaceFamily("window-casement", "1200x1500"),
             },
             ToolItem {
                 label: "Curtain",
                 icon: RibbonIcon::CurtainWall,
                 has_flyout: false,
-                action: ToolAction::Authoring(AuthoringTool::DrawWall),
+                action: ToolAction::PlaceFamily("curtain-wall-panel", "1500x3200"),
             },
             ToolItem {
                 label: "Slab",
                 icon: RibbonIcon::Slab,
                 has_flyout: false,
-                action: ToolAction::Authoring(AuthoringTool::PlaceSlab),
+                action: ToolAction::PlaceFamily("site-precast-pad", "2400x1800"),
             },
             ToolItem {
                 label: "Roof",
                 icon: RibbonIcon::Roof,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Roof boundary tool ready — pick eave footprint"),
+                action: ToolAction::PlaceFamily("roof-gable-pitched", "25deg-metal"),
             },
             ToolItem {
                 label: "Stair",
                 icon: RibbonIcon::Stair,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Stair flight tool ready — pick run start/end"),
+                action: ToolAction::PlaceFamily("stair-straight-rc", "1200-commercial"),
             },
             ToolItem {
                 label: "Room",
                 icon: RibbonIcon::Room,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Room tag tool ready — click enclosed space"),
+                action: ToolAction::PlaceFamily("ceiling-acoustic-grid", "600x600-grid"),
             },
         ],
     },
@@ -643,11 +644,12 @@ pub fn Toolstrip() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
 
-    let (role, active_tool, section_enabled, analysis_overlay) = {
+    let (role, active_tool, active_family_id, section_enabled, analysis_overlay) = {
         let app = state.read();
         (
             app.workspace_role,
             app.authoring.active_tool,
+            app.active_family_id.clone(),
             app.section_enabled,
             app.analysis_overlay,
         )
@@ -676,6 +678,10 @@ pub fn Toolstrip() -> Element {
                                 let action = item.action;
                                 let is_active = match action {
                                     ToolAction::Authoring(t) => active_tool == t,
+                                    ToolAction::PlaceFamily(fid, _) => {
+                                        active_tool == AuthoringTool::PlaceFamily
+                                            && active_family_id == fid
+                                    }
                                     ToolAction::ToggleSection => section_enabled,
                                     ToolAction::OpenAnalysis => {
                                         analysis_overlay
@@ -700,6 +706,9 @@ pub fn Toolstrip() -> Element {
                                             match action {
                                                 ToolAction::Authoring(tool) => {
                                                     app.set_authoring_tool(tool);
+                                                }
+                                                ToolAction::PlaceFamily(family_id, type_id) => {
+                                                    app.select_library_family(family_id, type_id);
                                                 }
                                                 ToolAction::ToggleSection => {
                                                     app.toggle_section_box();

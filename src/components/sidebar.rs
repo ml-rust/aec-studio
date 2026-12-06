@@ -1,11 +1,13 @@
-//! Canonical `248px` Left Studio Browser with 3 tabs: `Model`, `Views`, and `Coord`.
+//! Canonical `248px` Left Studio Browser with 4 tabs: `Model`, `Views`, `Library`, and `Coord`.
 //!
 //! Active view highlights stay strictly synced with the center viewport tab bar.
 
 use aecr_ai::DiffReviewStatus;
+use aecr_pig::FamilyCategory;
 use aecr_sync::CdeState;
 use dioxus_native::prelude::*;
 
+use crate::authoring::AuthoringTool;
 use crate::components::icons::{
     IconCompass, IconCube, IconGitBranch, IconLayers, IconShield, IconSparkles, IconTable,
     IconTerminal,
@@ -14,7 +16,7 @@ use crate::components::project_tree::ProjectTree;
 use crate::state::{AppState, BrowserTab, StudioView};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
-/// Left `248px` Studio Browser hosting `Model | Views | Coord` tabs.
+/// Left `248px` Studio Browser hosting `Model | Views | Library | Coord` tabs.
 #[component]
 pub fn Sidebar() -> Element {
     let mut state = use_context::<Signal<AppState>>();
@@ -90,6 +92,11 @@ pub fn Sidebar() -> Element {
                     "Views"
                 }
                 button {
+                    class: tab_btn(BrowserTab::Library),
+                    onclick: move |_| state.write().set_browser_tab(BrowserTab::Library),
+                    "Library"
+                }
+                button {
                     class: tab_btn(BrowserTab::Coord),
                     onclick: move |_| state.write().set_browser_tab(BrowserTab::Coord),
                     span { "Coord" }
@@ -102,6 +109,7 @@ pub fn Sidebar() -> Element {
             div { class: "browser-scroll",
                 match browser_tab {
                     BrowserTab::Model => rsx! { ProjectTree {} },
+                    BrowserTab::Library => rsx! { FamilyLibraryPane {} },
                     BrowserTab::Views => rsx! {
                         div { class: "rail-section",
                             div { class: "rail-section-label", "VIEWS" }
@@ -271,5 +279,251 @@ fn nav_item_class(active: bool) -> &'static str {
         "rail-item rail-item-active"
     } else {
         "rail-item"
+    }
+}
+
+#[derive(Clone)]
+struct LibraryCardItem {
+    family_id: String,
+    name: String,
+    category_badge: &'static str,
+    types: Vec<(String, String)>,
+}
+
+/// Searchable 54-family parametric component library panel inside the Left Browser.
+#[component]
+fn FamilyLibraryPane() -> Element {
+    let mut state = use_context::<Signal<AppState>>();
+    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+
+    let (
+        search_query,
+        category_filter,
+        total_count,
+        active_tool,
+        active_family_id,
+        active_type_id,
+        items,
+    ) = {
+        let app = state.read();
+        let total = app.family_catalog.families().len();
+        let query = app.library_search_query.clone();
+        let filter = app.library_category_filter;
+        let mut matched = app.family_catalog.search(&query, filter);
+        if query.trim().is_empty() && filter.is_none() {
+            matched.sort_by_key(|def| featured_library_rank(&def.family_id));
+        }
+        let cards: Vec<LibraryCardItem> = matched
+            .into_iter()
+            .map(|def| LibraryCardItem {
+                family_id: def.family_id.clone(),
+                name: def.name.clone(),
+                category_badge: short_category_label(def.category),
+                types: def
+                    .types
+                    .values()
+                    .map(|ft| (ft.type_id.clone(), ft.type_id.clone()))
+                    .collect(),
+            })
+            .collect();
+        (
+            query,
+            filter,
+            total,
+            app.authoring.active_tool,
+            app.active_family_id.clone(),
+            app.active_family_type_id.clone(),
+            cards,
+        )
+    };
+
+    let matched_count = items.len();
+    let count_caption = if matched_count == total_count {
+        format!("{total_count} PARAMETRIC FAMILIES")
+    } else {
+        format!("{matched_count} OF {total_count} FAMILIES")
+    };
+
+    let category_pills: [(&str, Option<FamilyCategory>); 14] = [
+        ("All (54)", None),
+        ("Roof", Some(FamilyCategory::Roof)),
+        ("Stair", Some(FamilyCategory::Stair)),
+        ("Ramp", Some(FamilyCategory::Ramp)),
+        ("Railing", Some(FamilyCategory::Railing)),
+        ("Furniture", Some(FamilyCategory::Furniture)),
+        ("Site", Some(FamilyCategory::SiteLandscape)),
+        ("Found", Some(FamilyCategory::Foundation)),
+        ("Wall", Some(FamilyCategory::Wall)),
+        ("Door", Some(FamilyCategory::Door)),
+        ("Window", Some(FamilyCategory::Window)),
+        ("Column", Some(FamilyCategory::Column)),
+        ("Beam", Some(FamilyCategory::Beam)),
+        ("MEP", Some(FamilyCategory::Equipment)),
+    ];
+
+    rsx! {
+        div { class: "lib-pane",
+            div { class: "lib-search-wrap",
+                input {
+                    class: "lib-search-input",
+                    r#type: "text",
+                    placeholder: "Search 54 families...",
+                    value: "{search_query}",
+                    oninput: move |evt| {
+                        state.write().set_library_search_query(evt.value());
+                    },
+                }
+                if search_query.is_empty() {
+                    span { class: "lib-search-placeholder", "Search 54 families (roof, stair, bench)..." }
+                }
+            }
+
+            div { class: "lib-cat-pills",
+                for (label, cat_opt) in category_pills {
+                    {
+                        let is_active = category_filter == cat_opt;
+                        let pill_cls = if is_active {
+                            "lib-cat-pill lib-cat-pill-active"
+                        } else {
+                            "lib-cat-pill"
+                        };
+                        rsx! {
+                            button {
+                                key: "cat-{label}",
+                                class: "{pill_cls}",
+                                onclick: move |_| {
+                                    state.write().set_library_category_filter(cat_opt);
+                                },
+                                "{label}"
+                            }
+                        }
+                    }
+                }
+            }
+
+            div { class: "rail-section-label tabular-nums", "{count_caption}" }
+
+            if items.is_empty() {
+                div { class: "empty-hint", "No matching families." }
+            } else {
+                div { class: "lib-card-list",
+                    for card in items {
+                        {
+                            let is_card_active = active_tool == AuthoringTool::PlaceFamily
+                                && active_family_id == card.family_id;
+                            let card_cls = if is_card_active {
+                                "lib-family-card lib-family-card-active"
+                            } else {
+                                "lib-family-card"
+                            };
+                            let fam_id_hdr = card.family_id.clone();
+                            let first_type_id = card
+                                .types
+                                .first()
+                                .map(|(tid, _)| tid.clone())
+                                .unwrap_or_default();
+                            rsx! {
+                                div { key: "{card.family_id}", class: "{card_cls}",
+                                    button {
+                                        class: "lib-family-header",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            app.select_library_family(&fam_id_hdr, &first_type_id);
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        span {
+                                            class: "lib-family-name truncate",
+                                            "{truncate_label(&card.name, 22)}"
+                                        }
+                                        span { class: "lib-cat-badge", "{card.category_badge}" }
+                                    }
+                                    div { class: "lib-type-row",
+                                        for (tid, tlabel) in card.types {
+                                            {
+                                                let is_type_active = is_card_active
+                                                    && active_type_id == tid;
+                                                let t_cls = if is_type_active {
+                                                    "lib-type-pill lib-type-pill-active"
+                                                } else {
+                                                    "lib-type-pill"
+                                                };
+                                                let fam_id_btn = card.family_id.clone();
+                                                let tid_btn = tid.clone();
+                                                rsx! {
+                                                    button {
+                                                        key: "{card.family_id}-{tid}",
+                                                        class: "{t_cls}",
+                                                        onclick: move |_| {
+                                                            let mut app = state.write();
+                                                            app.select_library_family(
+                                                                &fam_id_btn,
+                                                                &tid_btn,
+                                                            );
+                                                            sync_bridge(&bridge.read(), &app);
+                                                        },
+                                                        "{tlabel}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", prefix.trim_end())
+    } else {
+        prefix
+    }
+}
+
+fn featured_library_rank(family_id: &str) -> usize {
+    match family_id {
+        "furn-plaza-bench" => 0,
+        "roof-gable-pitched" => 1,
+        "stair-straight-rc" => 2,
+        "site-broadleaf-tree" => 3,
+        "struct-pad-footing" => 4,
+        "furn-timber-bench" => 5,
+        "railing-glass-balustrade" => 6,
+        "mep-ahu-unit" => 7,
+        _ => 100,
+    }
+}
+
+fn short_category_label(category: FamilyCategory) -> &'static str {
+    match category {
+        FamilyCategory::Wall => "Wall",
+        FamilyCategory::Door => "Door",
+        FamilyCategory::Window => "Window",
+        FamilyCategory::Column => "Column",
+        FamilyCategory::Beam => "Beam",
+        FamilyCategory::Slab => "Slab",
+        FamilyCategory::Roof => "Roof",
+        FamilyCategory::Ceiling => "Ceiling",
+        FamilyCategory::Stair => "Stair",
+        FamilyCategory::Ramp => "Ramp",
+        FamilyCategory::Railing => "Railing",
+        FamilyCategory::Elevator => "Elevator",
+        FamilyCategory::CurtainWall => "Curtain",
+        FamilyCategory::Furniture => "Furn",
+        FamilyCategory::Foundation => "Found",
+        FamilyCategory::SiteLandscape => "Site",
+        FamilyCategory::Equipment => "MEP",
+        FamilyCategory::PlumbingFixture => "Plumb",
+        FamilyCategory::LightingFixture => "Light",
+        FamilyCategory::HvacTerminal => "HVAC",
+        FamilyCategory::FireProtection => "Fire",
+        FamilyCategory::GenericModel => "Generic",
     }
 }

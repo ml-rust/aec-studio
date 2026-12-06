@@ -5,7 +5,7 @@
 //! - When `active_tool == AuthoringTool::Select`, displays selected element header and
 //!   `Properties | Results | Meta` tabs.
 
-use aecr_pig::{NodeId, NodePayload};
+use aecr_pig::{FamilyParamValue, NodeId, NodePayload};
 use dioxus_native::prelude::*;
 
 use crate::authoring::AuthoringTool;
@@ -34,6 +34,206 @@ pub fn Inspector() -> Element {
             app.authoring.pending_start,
         )
     };
+
+    // Dedicated Place Family mode driven by the 54-Family Parametric Library.
+    if active_tool == AuthoringTool::PlaceFamily {
+        let family_panel = {
+            let app = state.read();
+            let fam_id = app.active_family_id.clone();
+            let type_id = app.active_family_type_id.clone();
+            let level_z = app.active_level_z_m();
+            let level_label = active_level_label(&app, level_z);
+            app.family_catalog.family(&fam_id).map(|def| {
+                let active_type = def
+                    .types
+                    .get(&type_id)
+                    .or_else(|| def.types.values().next());
+                let resolved_type_id = active_type
+                    .map(|t| t.type_id.clone())
+                    .unwrap_or_else(|| type_id.clone());
+
+                let mut params = std::collections::BTreeMap::new();
+                for spec in &def.parameter_specs {
+                    params.insert(spec.name.clone(), spec.default_value.clone());
+                }
+                if let Some(ft) = active_type {
+                    for (k, v) in &ft.parameters {
+                        params.insert(k.clone(), v.clone());
+                    }
+                }
+
+                let width_str = params
+                    .get("width_m")
+                    .and_then(FamilyParamValue::as_length_m)
+                    .map(format_mm);
+                let depth_str = params
+                    .get("depth_m")
+                    .or_else(|| params.get("length_m"))
+                    .or_else(|| params.get("span_m"))
+                    .or_else(|| params.get("thickness_m"))
+                    .and_then(FamilyParamValue::as_length_m)
+                    .map(format_mm);
+                let height_str = params
+                    .get("height_m")
+                    .and_then(FamilyParamValue::as_length_m)
+                    .map(format_mm);
+                let diameter_str = params
+                    .get("radius_m")
+                    .and_then(FamilyParamValue::as_length_m)
+                    .map(|r| format_mm(r * 2.0));
+                let material_str = params
+                    .get("material")
+                    .and_then(|v| match v {
+                        FamilyParamValue::Material(m) | FamilyParamValue::Text(m) => {
+                            Some(humanize_identifier(m))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "Standard".to_owned());
+
+                let types_list: Vec<(String, String)> = def
+                    .types
+                    .values()
+                    .map(|ft| (ft.type_id.clone(), ft.name.clone()))
+                    .collect();
+
+                (
+                    def.family_id.clone(),
+                    def.name.clone(),
+                    def.category.display_label(),
+                    def.hosted,
+                    resolved_type_id,
+                    width_str,
+                    depth_str,
+                    height_str,
+                    diameter_str,
+                    material_str,
+                    level_label,
+                    level_z,
+                    types_list,
+                )
+            })
+        };
+
+        if let Some((
+            fam_id,
+            fam_name,
+            cat_label,
+            hosted,
+            resolved_type_id,
+            width_str,
+            depth_str,
+            height_str,
+            diameter_str,
+            material_str,
+            level_label,
+            level_z,
+            types_list,
+        )) = family_panel
+        {
+            let sub_hint = if hosted {
+                format!("{resolved_type_id} · Hosted in wall")
+            } else {
+                format!("{resolved_type_id} · Click 3D viewport")
+            };
+            return rsx! {
+                aside { class: "studio-inspector",
+                    div { class: "inspector-elem-header",
+                        div { class: "inspector-elem-title-row",
+                            span { class: "inspector-elem-name", "{fam_name}" }
+                            span { class: "pill-badge badge-accent", "{cat_label}" }
+                        }
+                        span { class: "inspector-elem-sub", "{sub_hint}" }
+                    }
+
+                    div { class: "inspector-scroll",
+                        div { class: "section-subtitle", "Family Type" }
+                        div { class: "inspector-type-pills",
+                            for (tid, tname) in types_list {
+                                {
+                                    let is_active = tid == resolved_type_id;
+                                    let pill_cls = if is_active {
+                                        "lib-type-pill lib-type-pill-active"
+                                    } else {
+                                        "lib-type-pill"
+                                    };
+                                    let fid_click = fam_id.clone();
+                                    let tid_click = tid.clone();
+                                    rsx! {
+                                        button {
+                                            key: "insp-type-{tid}",
+                                            class: "{pill_cls}",
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                app.select_library_family(&fid_click, &tid_click);
+                                                sync_bridge(&bridge.read(), &app);
+                                            },
+                                            "{tname}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        div { class: "section-subtitle", "Parametric Dimensions" }
+                        div { class: "form-grid",
+                            span { class: "field-label", "Category" }
+                            span { class: "field-value-mono", "{cat_label}" }
+                            if let Some(ref w) = width_str {
+                                span { class: "field-label", "Width" }
+                                span { class: "field-value-mono tabular-nums", "{w}" }
+                            }
+                            if let Some(ref d) = depth_str {
+                                span { class: "field-label", "Depth" }
+                                span { class: "field-value-mono tabular-nums", "{d}" }
+                            }
+                            if let Some(ref h) = height_str {
+                                span { class: "field-label", "Height" }
+                                span { class: "field-value-mono tabular-nums", "{h}" }
+                            }
+                            if let Some(ref dia) = diameter_str {
+                                span { class: "field-label", "Diameter" }
+                                span { class: "field-value-mono tabular-nums", "{dia}" }
+                            }
+                            span { class: "field-label", "Material" }
+                            span { class: "field-value-mono truncate", "{material_str}" }
+                            span { class: "field-label", "Ref Level" }
+                            span { class: "field-value-mono truncate", "{level_label}" }
+                            span { class: "field-label", "Placement" }
+                            span { class: "field-value-mono",
+                                if hosted { "Hosted (Auto Wall)" } else { "Click-to-Place" }
+                            }
+                        }
+                    }
+
+                    div { class: "inspector-footer",
+                        button {
+                            class: "btn btn-active",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                if let Err(err) =
+                                    app.handle_viewport_world_click([0.0, 0.0, level_z])
+                                {
+                                    app.status_message = format!("Place error: {err}");
+                                }
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Place at Origin"
+                        }
+                        button {
+                            class: "btn btn-danger",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.cancel_authoring_tool();
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Cancel (Esc)"
+                        }
+                    }
+                }
+            };
+        }
+    }
 
     // Tool Placement Mode: zero duplication with canvas!
     if active_tool != AuthoringTool::Select {
@@ -394,6 +594,24 @@ fn structural_specs_for(name: &str, payload: &NodePayload) -> ElementSpecs {
     }
 }
 
+fn humanize_identifier(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    let mut prev_lower = false;
+    for ch in raw.chars() {
+        if ch == '_' || ch == '-' {
+            out.push(' ');
+            prev_lower = false;
+            continue;
+        }
+        if prev_lower && ch.is_ascii_uppercase() {
+            out.push(' ');
+        }
+        out.push(ch);
+        prev_lower = ch.is_ascii_lowercase();
+    }
+    out
+}
+
 fn infer_element_subtitle(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     let lvl = if lower.contains("c-1") || lower.contains("level 01") {
@@ -460,6 +678,14 @@ fn tool_placement_defaults(
             "Double Glazed",
             "Level 02 (+3.6 m)",
             "900 mm",
+        ),
+        AuthoringTool::PlaceFamily => (
+            "Place Family",
+            "Parametric Library",
+            "Active Type",
+            "Standard",
+            "Level 01 (0.0 m)",
+            "0 mm",
         ),
         AuthoringTool::Measure => (
             "Measure Distance",
@@ -615,6 +841,29 @@ fn tool_placement_defaults(
         ),
         AuthoringTool::Select => ("Select", "—", "—", "—", "—", "—"),
     }
+}
+
+fn format_mm(meters: f64) -> String {
+    let mm = (meters * 1000.0).round() as i64;
+    if mm >= 1000 {
+        format!("{},{:03} mm", mm / 1000, mm % 1000)
+    } else {
+        format!("{mm} mm")
+    }
+}
+
+fn active_level_label(app: &AppState, level_z: f64) -> String {
+    for node in app.bus.graph().nodes().values() {
+        if let NodePayload::Level {
+            elevation_m,
+            ref name,
+        } = node.payload
+            && (elevation_m - level_z).abs() < 1e-3
+        {
+            return format!("{name} ({elevation_m:+.1} m)");
+        }
+    }
+    format!("Work Plane ({level_z:+.1} m)")
 }
 
 fn apply_payload_edit(
