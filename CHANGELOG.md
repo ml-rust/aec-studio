@@ -7,6 +7,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-06
+
+### Added
+
+- `fonts`: bundle SIL OFL `Inter-Regular.ttf` (400), `Inter-Medium.ttf` (500), and `JetBrainsMono-Regular.ttf` (400) with OFL license files via `include_bytes!` (`src/fonts.rs`), wiring `build_bundled_font_context()` (`system_fonts: false`) into both desktop (`main.rs`) and headless screenshot (`screenshots.rs`) runtimes for identical cross-platform rendering.
+
+### Changed
+
+- `ui`: replace chunky `font-weight: 700/800` styles across `theme.css` with crisp `500` (`Inter-Medium`), standardize UI typography on `Inter` and numeric/telemetry readouts on `JetBrains Mono`, and replace the system-font `⤢` split-maximize character with an inline SVG icon.
+
 ## [0.7.0] - 2026-12-06
 
 ### Added
@@ -83,7 +93,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `authoring`: add click-to-draw tool session (`Select`, `Wall`, `Column`, `Beam`, `Measure`, `Move`, etc.) with precision `SnapEngine` snaps, `PinRegistry`, parametric starter families, Rhino-style command bar, and `Cmd+K` palette.
 - `deliverables`: add ISO A3 `S-101` framing plan export (`PDF/A-2b`, `DXF`, `SVG`), virtualized 5D BOQ with BS 8666:2020 Bar Bending Schedule reconciliation, split 3D Clash Coordination with BCF 3.0 export, ISO 19650 CDE push/pull, `DRAFT_WAL` crash recovery, and 13-tool live open-session MCP server.
 
-[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/ml-rust/aec-studio/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/ml-rust/aec-studio/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/ml-rust/aec-studio/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/ml-rust/aec-studio/compare/v0.4.0...v0.5.0
