@@ -7,6 +7,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-06
+
+### Added
+
+- `section`: add interactive 3D Section-Cut gizmo (cyan/amber bounding frame with draggable `+X`, `+Y`, `+Z` face handles), 45-degree hatched red/amber architectural poché cut caps along sliced structural elements, and `Section Box Cutaway` inspector steppers with `Reset Cutaway` (`studio-section-cut.png`).
+- `rebar`: add one-click IFC4.3 `IFCREINFORCINGBAR` export (`export-ifc-rebar` command bar, `Cmd+K` palette entry, and inline `Export IFC4.3` button in `BS 8666:2020 Bar Schedule`) backed by `aecr 0.10`'s `export_rebar_cage_ifc43`.
+- `thermal`: add 3D `Therm` viewport mode (`studio-thermal-envelope.png`) backed by `mepr::thermal` (`evaluate_ottv`, `evaluate_rttv`, `solve_rts`) rendering color-coded 5-surface envelope heat gain (`OTTV 37.3 W/m² <= 50`, `RTTV 17.8 W/m² <= 25`, `Peak Cooling 68.4 kW`), `Thermal Envelope` Left Browser, and `MS 1525 / ASHRAE 90.1` inspector telemetry.
+
 ## [0.6.0] - 2026-12-06
 
 ### Added
@@ -75,7 +83,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `authoring`: add click-to-draw tool session (`Select`, `Wall`, `Column`, `Beam`, `Measure`, `Move`, etc.) with precision `SnapEngine` snaps, `PinRegistry`, parametric starter families, Rhino-style command bar, and `Cmd+K` palette.
 - `deliverables`: add ISO A3 `S-101` framing plan export (`PDF/A-2b`, `DXF`, `SVG`), virtualized 5D BOQ with BS 8666:2020 Bar Bending Schedule reconciliation, split 3D Clash Coordination with BCF 3.0 export, ISO 19650 CDE push/pull, `DRAFT_WAL` crash recovery, and 13-tool live open-session MCP server.
 
-[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/ml-rust/aec-studio/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/ml-rust/aec-studio/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/ml-rust/aec-studio/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ml-rust/aec-studio/compare/v0.3.0...v0.4.0
