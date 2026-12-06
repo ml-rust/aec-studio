@@ -7,6 +7,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-06
+
+### Added
+
+- `electrical`: add 3D `Elec` viewport mode (`studio-electrical-sld.png`) backed by `electr 0.2` Newton-Raphson load flow, IEC 60909 3-phase short-circuit fault analysis, and IEC 60364 cable sizing rendering `TX-01 (1000 kVA)`, `MSB-01 (1600 A)`, rising copper busbar `BB-01`, `DB-L01..L03` boards, `300x60` cable trays, 8 unobstructed `600x600` LED panels, Electrical Left Browser, and embedded vector IEC 60617 Single-Line Diagram in the Bottom Drawer.
+- `rebar`: upgrade workspace dependencies to `aecr 0.10` and enable automatic BS 8666:2020 12.0 m stock-length staggered lap splices (`40d` overlap) on `Beam B-201` with unique sequential bar marks (`01`–`05`) and exact schedule reconciliation (`432.9 kg`, `89` bars).
+
+### Fixed
+
+- `inspector`: omit raw `PayloadEditor` when `BS 8666:2020 Bar Schedule` is active so all 5 spliced schedule rows render unclipped above the status bar with zero scrollbar.
+
 ## [0.5.0] - 2026-12-06
 
 ### Added
@@ -64,7 +75,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `authoring`: add click-to-draw tool session (`Select`, `Wall`, `Column`, `Beam`, `Measure`, `Move`, etc.) with precision `SnapEngine` snaps, `PinRegistry`, parametric starter families, Rhino-style command bar, and `Cmd+K` palette.
 - `deliverables`: add ISO A3 `S-101` framing plan export (`PDF/A-2b`, `DXF`, `SVG`), virtualized 5D BOQ with BS 8666:2020 Bar Bending Schedule reconciliation, split 3D Clash Coordination with BCF 3.0 export, ISO 19650 CDE push/pull, `DRAFT_WAL` crash recovery, and 13-tool live open-session MCP server.
 
-[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/ml-rust/aec-studio/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/ml-rust/aec-studio/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ml-rust/aec-studio/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ml-rust/aec-studio/compare/v0.2.0...v0.3.0
