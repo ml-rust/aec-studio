@@ -1,9 +1,11 @@
 //! Clean 3D BIM viewport canvas hosting [`AecrViewportWidget`], pointer orbit/pan/zoom/pick,
-//! crisp `ViewCube` (`TOP / FRONT / RIGHT`), bottom-left scale bar, live authoring snap/dimension
-//! ghost overlay, and FEA displacement/utilization legend.
+//! live projected 3D `ViewCube` with RGB `X / Y / Z` orientation triad, bottom-left scale bar,
+//! live authoring snap/dimension ghost overlay, and FEA displacement/utilization legend.
 //!
 //! Zero floating authoring toolbars on the canvas — all tools live in the single docked
 //! `40px` Action Toolstrip.
+
+use std::f64::consts::{FRAC_PI_2, PI};
 
 use aecr_pig::SnapKind;
 use aecr_view::{OrbitCamera, ProjectionMode};
@@ -12,7 +14,7 @@ use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
 use dioxus_native::prelude::*;
 
 use crate::authoring::AuthoringTool;
-use crate::state::AppState;
+use crate::state::{AppState, ThemeMode};
 use crate::viewport_bridge::{AecrViewportWidget, SharedViewportBridge, bridge_size, sync_bridge};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -54,6 +56,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         show_civil_site,
         section_enabled,
         camera,
+        theme,
         viewport_size,
     ) = {
         let app = state.read();
@@ -68,6 +71,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
             app.show_civil_site,
             app.section_enabled,
             app.camera,
+            app.theme,
             app.viewport_size,
         )
     };
@@ -367,50 +371,184 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                 }
             }
 
-            // Crisp ViewCube (TOP / FRONT / RIGHT) top-right
+            // Live projected 3D ViewCube + ISO/FIT pills + RGB X/Y/Z orientation triad (top-right)
             if !compact {
-                div { class: "viewcube-hud",
-                    button {
-                        class: "viewcube-face viewcube-top",
-                        title: "Top Plan View",
-                        onclick: move |_| set_preset_view(-0.68, 1.48, "TOP"),
-                        "TOP"
-                    }
-                    div { class: "viewcube-mid-row",
-                        button {
-                            class: "viewcube-face",
-                            title: "Front Elevation View",
-                            onclick: move |_| set_preset_view(-std::f64::consts::FRAC_PI_2, 0.08, "FRONT"),
-                            "FRONT"
-                        }
-                        button {
-                            class: "viewcube-face",
-                            title: "Right Elevation View",
-                            onclick: move |_| set_preset_view(0.0, 0.08, "RIGHT"),
-                            "RIGHT"
-                        }
-                    }
-                    div { class: "viewcube-actions",
-                        button {
-                            class: "viewcube-mini-btn",
-                            title: "Home Isometric View",
-                            onclick: move |_| {
-                                set_preset_view(-0.68, 0.36, "ISO");
-                                let mut app = state.write();
-                                let _ = app.fit_view();
-                                sync_bridge(&bridge.read(), &app);
-                            },
-                            "ISO"
-                        }
-                        button {
-                            class: "viewcube-mini-btn",
-                            title: "Fit Scene",
-                            onclick: move |_| {
-                                let mut app = state.write();
-                                let _ = app.fit_view();
-                                sync_bridge(&bridge.read(), &app);
-                            },
-                            "FIT"
+                {
+                    let vc_proj = project_viewcube_and_triad(camera.yaw_rad, camera.pitch_rad);
+                    let cube_vb = format!("0 0 {VIEWCUBE_SVG_W:.0} {VIEWCUBE_SVG_H:.0}");
+                    let triad_vb = format!("0 0 {TRIAD_SVG_W:.0} {TRIAD_SVG_H:.0}");
+                    let pivot_col = match theme {
+                        ThemeMode::Dark => "#94a3b8",
+                        ThemeMode::Light => "#475569",
+                    };
+                    rsx! {
+                        div { class: "viewcube-hud",
+                            div { class: "viewcube-stage",
+                                svg {
+                                    class: "viewcube-svg",
+                                    width: "{VIEWCUBE_SVG_W:.0}",
+                                    height: "{VIEWCUBE_SVG_H:.0}",
+                                    view_box: "{cube_vb}",
+                                    for face in &vc_proj.faces {
+                                        {
+                                            let (fill_col, stroke_col, _) =
+                                                viewcube_face_palette(face.kind, theme);
+                                            rsx! {
+                                                polygon {
+                                                    key: "vcf-{face.label}",
+                                                    points: "{face.points_attr}",
+                                                    fill: "{fill_col}",
+                                                    stroke: "{stroke_col}",
+                                                    stroke_width: "1.2",
+                                                    stroke_linejoin: "round",
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                for face in &vc_proj.faces {
+                                    {
+                                        let (_, _, text_col) =
+                                            viewcube_face_palette(face.kind, theme);
+                                        let hit_w = (face.span_x * 0.68).clamp(16.0, 56.0);
+                                        let hit_h = (face.span_y * 0.62).clamp(12.0, 44.0);
+                                        let btn_style = format!(
+                                            "left: {:.1}px; top: {:.1}px; width: {hit_w:.1}px; height: {hit_h:.1}px; color: {text_col};",
+                                            face.center_x, face.center_y
+                                        );
+                                        let yaw = face.preset_yaw;
+                                        let pitch = face.preset_pitch;
+                                        let lbl = face.label;
+                                        rsx! {
+                                            button {
+                                                key: "vcb-{face.label}",
+                                                class: "viewcube-face-btn",
+                                                style: "{btn_style}",
+                                                title: "{face.title}",
+                                                onclick: move |_| set_preset_view(yaw, pitch, lbl),
+                                                if face.show_label {
+                                                    span { class: "viewcube-face-text", "{face.label}" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            div { class: "viewcube-actions",
+                                button {
+                                    class: "viewcube-mini-btn",
+                                    title: "Home Isometric View",
+                                    onclick: move |_| {
+                                        set_preset_view(-0.68, 0.36, "ISO");
+                                        let mut app = state.write();
+                                        let _ = app.fit_view();
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    svg {
+                                        class: "viewcube-mini-icon",
+                                        width: "10",
+                                        height: "10",
+                                        view_box: "0 0 16 16",
+                                        fill: "none",
+                                        stroke: "currentColor",
+                                        stroke_width: "1.6",
+                                        stroke_linejoin: "round",
+                                        polygon { points: "8 1.5 14 5 14 11 8 14.5 2 11 2 5 8 1.5" }
+                                        polyline { points: "2.3 5.2 8 8.5 13.7 5.2" }
+                                        line { x1: "8", y1: "8.5", x2: "8", y2: "14.3" }
+                                    }
+                                    span { "ISO" }
+                                }
+                                button {
+                                    class: "viewcube-mini-btn",
+                                    title: "Fit Scene",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        let _ = app.fit_view();
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    svg {
+                                        class: "viewcube-mini-icon",
+                                        width: "10",
+                                        height: "10",
+                                        view_box: "0 0 16 16",
+                                        fill: "none",
+                                        stroke: "currentColor",
+                                        stroke_width: "1.6",
+                                        stroke_linecap: "round",
+                                        polyline { points: "5.5 2.5 2.5 2.5 2.5 5.5" }
+                                        polyline { points: "10.5 2.5 13.5 2.5 13.5 5.5" }
+                                        polyline { points: "2.5 10.5 2.5 13.5 5.5 13.5" }
+                                        polyline { points: "13.5 10.5 13.5 13.5 10.5 13.5" }
+                                    }
+                                    span { "FIT" }
+                                }
+                            }
+
+                            div { class: "viewcube-triad-wrap",
+                                svg {
+                                    class: "viewcube-triad-svg",
+                                    width: "{TRIAD_SVG_W:.0}",
+                                    height: "{TRIAD_SVG_H:.0}",
+                                    view_box: "{triad_vb}",
+                                    for axis in &vc_proj.triad_axes {
+                                        {
+                                            let axis_col = match theme {
+                                                ThemeMode::Dark => axis.color_dark,
+                                                ThemeMode::Light => axis.color_light,
+                                            };
+                                            rsx! {
+                                                if axis.length_2d >= 3.5 {
+                                                    line {
+                                                        key: "tr-l-{axis.label}",
+                                                        x1: "{vc_proj.triad_origin.0:.1}",
+                                                        y1: "{vc_proj.triad_origin.1:.1}",
+                                                        x2: "{axis.shaft_x:.1}",
+                                                        y2: "{axis.shaft_y:.1}",
+                                                        stroke: "{axis_col}",
+                                                        stroke_width: "2.0",
+                                                        stroke_linecap: "round",
+                                                    }
+                                                }
+                                                if !axis.arrow_points.is_empty() {
+                                                    polygon {
+                                                        key: "tr-a-{axis.label}",
+                                                        points: "{axis.arrow_points}",
+                                                        fill: "{axis_col}",
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    circle {
+                                        cx: "{vc_proj.triad_origin.0:.1}",
+                                        cy: "{vc_proj.triad_origin.1:.1}",
+                                        r: "2.2",
+                                        fill: "{pivot_col}",
+                                    }
+                                }
+                                for axis in &vc_proj.triad_axes {
+                                    {
+                                        let axis_col = match theme {
+                                            ThemeMode::Dark => axis.color_dark,
+                                            ThemeMode::Light => axis.color_light,
+                                        };
+                                        let lbl_style = format!(
+                                            "left: {:.1}px; top: {:.1}px; color: {axis_col};",
+                                            axis.label_x, axis.label_y
+                                        );
+                                        rsx! {
+                                            span {
+                                                key: "tr-t-{axis.label}",
+                                                class: "viewcube-triad-label tabular-nums",
+                                                style: "{lbl_style}",
+                                                "{axis.label}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -573,7 +711,7 @@ fn project_datum_callouts(camera: &OrbitCamera, vp_w: f64, vp_h: f64) -> DatumCa
 
     let in_safe_frame = |x: f64, y: f64, right_margin: f64| -> bool {
         let in_bounds = x >= 22.0 && x <= vp_w - right_margin && y >= 18.0 && y <= vp_h - 38.0;
-        let hits_viewcube = x > vp_w - 138.0 && y < 112.0;
+        let hits_viewcube = x > vp_w - 138.0 && y < 200.0;
         in_bounds && !hits_viewcube
     };
 
@@ -635,4 +773,432 @@ fn project_datum_callouts(camera: &OrbitCamera, vp_w: f64, vp_h: f64) -> DatumCa
     }
 
     DatumCallouts { grids, levels }
+}
+
+const VIEWCUBE_SVG_W: f64 = 92.0;
+const VIEWCUBE_SVG_H: f64 = 84.0;
+const CUBE_CX: f64 = 46.0;
+const CUBE_CY: f64 = 42.0;
+const CUBE_SCALE: f64 = 22.0;
+const CUBE_CAM_DIST: f64 = 8.5;
+
+const TRIAD_SVG_W: f64 = 96.0;
+const TRIAD_SVG_H: f64 = 56.0;
+const TRIAD_OX: f64 = 48.0;
+const TRIAD_OY: f64 = 38.0;
+const TRIAD_ARM_LEN: f64 = 22.0;
+const TRIAD_LABEL_DIST: f64 = 30.5;
+
+/// Semantic face identifier for the live 3D navigation ViewCube.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewCubeFaceKind {
+    /// `+Z` top plan face (`TOP`).
+    Top,
+    /// `-Z` bottom soffit face (`BTM`).
+    Bottom,
+    /// `-Y` south elevation face (`FRONT`).
+    Front,
+    /// `+Y` north elevation face (`BACK`).
+    Back,
+    /// `-X` west elevation face (`LEFT`).
+    Left,
+    /// `+X` east elevation face (`RIGHT`).
+    Right,
+}
+
+/// Projected 2D polygon and snap metadata for a single visible ViewCube face.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectedViewCubeFace {
+    /// Semantic cube face identifier.
+    pub kind: ViewCubeFaceKind,
+    /// Face caption (`TOP`, `BTM`, `FRONT`, `BACK`, `LEFT`, `RIGHT`).
+    pub label: &'static str,
+    /// Tooltip title when hovering the clickable face.
+    pub title: &'static str,
+    /// SVG `<polygon points="...">` string in `VIEWCUBE_SVG_W × VIEWCUBE_SVG_H` coordinates.
+    pub points_attr: String,
+    /// Projected 2D face centroid X in SVG pixels.
+    pub center_x: f64,
+    /// Projected 2D face centroid Y in SVG pixels.
+    pub center_y: f64,
+    /// Projected horizontal bounding span in pixels.
+    pub span_x: f64,
+    /// Projected vertical bounding span in pixels.
+    pub span_y: f64,
+    /// Camera-space face normal Z (`to_eye` dot product) for back-to-front painter sorting.
+    pub depth_z: f64,
+    /// Target camera yaw in radians when clicking this face.
+    pub preset_yaw: f64,
+    /// Target camera pitch in radians when clicking this face.
+    pub preset_pitch: f64,
+    /// Whether the face is wide/tall enough to display its caption cleanly.
+    pub show_label: bool,
+}
+
+/// Projected 2D arrow and label geometry for one axis of the RGB `X / Y / Z` triad.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectedTriadAxis {
+    /// Axis label (`"X"`, `"Y"`, or `"Z"`).
+    pub label: &'static str,
+    /// Stroke and label hex color in Dark theme.
+    pub color_dark: &'static str,
+    /// Stroke and label hex color in Light theme.
+    pub color_light: &'static str,
+    /// Line shaft endpoint X in SVG pixels.
+    pub shaft_x: f64,
+    /// Line shaft endpoint Y in SVG pixels.
+    pub shaft_y: f64,
+    /// Tip label center X in SVG pixels.
+    pub label_x: f64,
+    /// Tip label center Y in SVG pixels.
+    pub label_y: f64,
+    /// SVG `<polygon points="...">` arrowhead triangle (empty when foreshortened).
+    pub arrow_points: String,
+    /// Camera-space depth (`to_eye` dot product) for back-to-front painter sorting.
+    pub depth_z: f64,
+    /// Projected 2D arm length in pixels.
+    pub length_2d: f64,
+}
+
+/// Complete live 3D ViewCube and RGB `X / Y / Z` triad projection for `(yaw_rad, pitch_rad)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewCubeProjection {
+    /// Visible faces sorted back-to-front by `depth_z`.
+    pub faces: Vec<ProjectedViewCubeFace>,
+    /// RGB world axes sorted back-to-front by `depth_z`.
+    pub triad_axes: Vec<ProjectedTriadAxis>,
+    /// Origin `(x, y)` of the RGB triad in SVG coordinates.
+    pub triad_origin: (f64, f64),
+}
+
+struct ViewCubeFaceSpec {
+    kind: ViewCubeFaceKind,
+    label: &'static str,
+    title: &'static str,
+    normal: [f64; 3],
+    corners: [[f64; 3]; 4],
+    preset_yaw: f64,
+    preset_pitch: f64,
+}
+
+const VIEWCUBE_FACES: [ViewCubeFaceSpec; 6] = [
+    ViewCubeFaceSpec {
+        kind: ViewCubeFaceKind::Top,
+        label: "TOP",
+        title: "Top Plan View",
+        normal: [0.0, 0.0, 1.0],
+        corners: [
+            [-1.0, -1.0, 1.0],
+            [1.0, -1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [-1.0, 1.0, 1.0],
+        ],
+        preset_yaw: 0.0,
+        preset_pitch: FRAC_PI_2,
+    },
+    ViewCubeFaceSpec {
+        kind: ViewCubeFaceKind::Bottom,
+        label: "BTM",
+        title: "Bottom View",
+        normal: [0.0, 0.0, -1.0],
+        corners: [
+            [-1.0, 1.0, -1.0],
+            [1.0, 1.0, -1.0],
+            [1.0, -1.0, -1.0],
+            [-1.0, -1.0, -1.0],
+        ],
+        preset_yaw: 0.0,
+        preset_pitch: -FRAC_PI_2,
+    },
+    ViewCubeFaceSpec {
+        kind: ViewCubeFaceKind::Front,
+        label: "FRONT",
+        title: "Front Elevation View",
+        normal: [0.0, -1.0, 0.0],
+        corners: [
+            [-1.0, -1.0, -1.0],
+            [1.0, -1.0, -1.0],
+            [1.0, -1.0, 1.0],
+            [-1.0, -1.0, 1.0],
+        ],
+        preset_yaw: 0.0,
+        preset_pitch: 0.0,
+    },
+    ViewCubeFaceSpec {
+        kind: ViewCubeFaceKind::Back,
+        label: "BACK",
+        title: "Back Elevation View",
+        normal: [0.0, 1.0, 0.0],
+        corners: [
+            [1.0, 1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ],
+        preset_yaw: PI,
+        preset_pitch: 0.0,
+    },
+    ViewCubeFaceSpec {
+        kind: ViewCubeFaceKind::Left,
+        label: "LEFT",
+        title: "Left Elevation View",
+        normal: [-1.0, 0.0, 0.0],
+        corners: [
+            [-1.0, 1.0, -1.0],
+            [-1.0, -1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+            [-1.0, 1.0, 1.0],
+        ],
+        preset_yaw: -FRAC_PI_2,
+        preset_pitch: 0.0,
+    },
+    ViewCubeFaceSpec {
+        kind: ViewCubeFaceKind::Right,
+        label: "RIGHT",
+        title: "Right Elevation View",
+        normal: [1.0, 0.0, 0.0],
+        corners: [
+            [1.0, -1.0, -1.0],
+            [1.0, 1.0, -1.0],
+            [1.0, 1.0, 1.0],
+            [1.0, -1.0, 1.0],
+        ],
+        preset_yaw: FRAC_PI_2,
+        preset_pitch: 0.0,
+    },
+];
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn viewcube_face_palette(
+    kind: ViewCubeFaceKind,
+    theme: ThemeMode,
+) -> (&'static str, &'static str, &'static str) {
+    match (theme, kind) {
+        (ThemeMode::Dark, ViewCubeFaceKind::Top) => ("#475569", "#94a3b8", "#f8fafc"),
+        (ThemeMode::Dark, ViewCubeFaceKind::Front | ViewCubeFaceKind::Back) => {
+            ("#334155", "#64748b", "#e2e8f0")
+        }
+        (ThemeMode::Dark, ViewCubeFaceKind::Left | ViewCubeFaceKind::Right) => {
+            ("#1e293b", "#64748b", "#cbd5e1")
+        }
+        (ThemeMode::Dark, ViewCubeFaceKind::Bottom) => ("#0f172a", "#475569", "#94a3b8"),
+        (ThemeMode::Light, ViewCubeFaceKind::Top) => ("#ffffff", "#64748b", "#0f172a"),
+        (ThemeMode::Light, ViewCubeFaceKind::Front | ViewCubeFaceKind::Back) => {
+            ("#e2e8f0", "#64748b", "#1e293b")
+        }
+        (ThemeMode::Light, ViewCubeFaceKind::Left | ViewCubeFaceKind::Right) => {
+            ("#cbd5e1", "#64748b", "#334155")
+        }
+        (ThemeMode::Light, ViewCubeFaceKind::Bottom) => ("#94a3b8", "#475569", "#0f172a"),
+    }
+}
+
+/// Projects the 6 faces of the unit 3D ViewCube (with backface culling and painter sorting) and
+/// the RGB `X / Y / Z` orientation triad from `OrbitCamera` `yaw_rad` and `pitch_rad`.
+#[must_use]
+pub fn project_viewcube_and_triad(yaw_rad: f64, pitch_rad: f64) -> ViewCubeProjection {
+    let clamped_pitch = pitch_rad.clamp(-FRAC_PI_2, FRAC_PI_2);
+    let (sy, cy) = yaw_rad.sin_cos();
+    let (sp, cp) = clamped_pitch.sin_cos();
+
+    // Exact match to `aecr_view::OrbitCamera` orthonormal camera basis.
+    let right = [cy, sy, 0.0];
+    let up = [-sy * sp, cy * sp, cp];
+    let to_eye = [cp * sy, -cp * cy, sp];
+
+    let mut faces = Vec::with_capacity(3);
+    for spec in &VIEWCUBE_FACES {
+        let depth_z = dot3(spec.normal, to_eye);
+        // Perspective pinhole front-facing criterion: `dot(n, eye_cam - n_cam) > 0`.
+        if depth_z * CUBE_CAM_DIST - 1.0 <= 1.0e-4 {
+            continue;
+        }
+
+        let mut pts = [(0.0_f64, 0.0_f64); 4];
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut sum_x = 0.0;
+        let mut sum_y = 0.0;
+
+        for (idx, corner) in spec.corners.iter().enumerate() {
+            let x_cam = dot3(*corner, right);
+            let y_cam = dot3(*corner, up);
+            let z_cam = dot3(*corner, to_eye);
+            let persp = CUBE_CAM_DIST / (CUBE_CAM_DIST - z_cam);
+            let sx = CUBE_CX + x_cam * persp * CUBE_SCALE;
+            let sy_px = CUBE_CY - y_cam * persp * CUBE_SCALE;
+            pts[idx] = (sx, sy_px);
+            min_x = min_x.min(sx);
+            max_x = max_x.max(sx);
+            min_y = min_y.min(sy_px);
+            max_y = max_y.max(sy_px);
+            sum_x += sx;
+            sum_y += sy_px;
+        }
+
+        let span_x = max_x - min_x;
+        let span_y = max_y - min_y;
+        let points_attr = format!(
+            "{:.1},{:.1} {:.1},{:.1} {:.1},{:.1} {:.1},{:.1}",
+            pts[0].0, pts[0].1, pts[1].0, pts[1].1, pts[2].0, pts[2].1, pts[3].0, pts[3].1
+        );
+
+        faces.push(ProjectedViewCubeFace {
+            kind: spec.kind,
+            label: spec.label,
+            title: spec.title,
+            points_attr,
+            center_x: sum_x * 0.25,
+            center_y: sum_y * 0.25,
+            span_x,
+            span_y,
+            depth_z,
+            preset_yaw: spec.preset_yaw,
+            preset_pitch: spec.preset_pitch,
+            show_label: span_x >= 18.0 && span_y >= 11.0 && depth_z > 0.16,
+        });
+    }
+    faces.sort_by(|a, b| a.depth_z.total_cmp(&b.depth_z));
+
+    let axis_specs: [(&str, [f64; 3], &str, &str); 3] = [
+        ("X", [1.0, 0.0, 0.0], "#ef4444", "#dc2626"),
+        ("Y", [0.0, 1.0, 0.0], "#22c55e", "#16a34a"),
+        ("Z", [0.0, 0.0, 1.0], "#3b82f6", "#2563eb"),
+    ];
+
+    let mut triad_axes = Vec::with_capacity(3);
+    for (idx, (label, vec, color_dark, color_light)) in axis_specs.iter().enumerate() {
+        let dx_cam = dot3(*vec, right);
+        let dy_cam = dot3(*vec, up);
+        let depth_z = dot3(*vec, to_eye);
+
+        let tip_x = TRIAD_OX + dx_cam * TRIAD_ARM_LEN;
+        let tip_y = TRIAD_OY - dy_cam * TRIAD_ARM_LEN;
+        let vec_x = tip_x - TRIAD_OX;
+        let vec_y = tip_y - TRIAD_OY;
+        let length_2d = vec_x.hypot(vec_y);
+
+        let (shaft_x, shaft_y, arrow_points, label_x, label_y) = if length_2d >= 4.5 {
+            let ux = vec_x / length_2d;
+            let uy = vec_y / length_2d;
+            let px = -uy;
+            let py = ux;
+            let base_x = tip_x - ux * 5.0;
+            let base_y = tip_y - uy * 5.0;
+            let shaft_end_x = tip_x - ux * 3.8;
+            let shaft_end_y = tip_y - uy * 3.8;
+            let p1x = base_x + px * 2.4;
+            let p1y = base_y + py * 2.4;
+            let p2x = base_x - px * 2.4;
+            let p2y = base_y - py * 2.4;
+            let arrow = format!("{tip_x:.1},{tip_y:.1} {p1x:.1},{p1y:.1} {p2x:.1},{p2y:.1}");
+            let lx = (TRIAD_OX + dx_cam * TRIAD_LABEL_DIST).clamp(8.0, TRIAD_SVG_W - 8.0);
+            let ly = (TRIAD_OY - dy_cam * TRIAD_LABEL_DIST).clamp(7.0, TRIAD_SVG_H - 7.0);
+            (shaft_end_x, shaft_end_y, arrow, lx, ly)
+        } else {
+            let offset_sign = if idx == 1 { -1.0 } else { 1.0 };
+            let lx = (TRIAD_OX + 9.0 * offset_sign).clamp(8.0, TRIAD_SVG_W - 8.0);
+            let ly = (TRIAD_OY - 9.0).clamp(7.0, TRIAD_SVG_H - 7.0);
+            (tip_x, tip_y, String::new(), lx, ly)
+        };
+
+        triad_axes.push(ProjectedTriadAxis {
+            label,
+            color_dark,
+            color_light,
+            shaft_x,
+            shaft_y,
+            label_x,
+            label_y,
+            arrow_points,
+            depth_z,
+            length_2d,
+        });
+    }
+    triad_axes.sort_by(|a, b| a.depth_z.total_cmp(&b.depth_z));
+
+    ViewCubeProjection {
+        faces,
+        triad_axes,
+        triad_origin: (TRIAD_OX, TRIAD_OY),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::FRAC_PI_2;
+
+    use aecr_view::{OrbitCamera, ProjectionMode};
+
+    use super::{TRIAD_ARM_LEN, ViewCubeFaceKind, project_viewcube_and_triad};
+    use crate::error::AppError;
+
+    #[test]
+    fn viewcube_projection_iso_culls_backfaces_and_painter_sorts() {
+        let proj = project_viewcube_and_triad(-0.68, 0.36);
+        assert_eq!(proj.faces.len(), 3);
+        assert_eq!(proj.faces[0].kind, ViewCubeFaceKind::Top);
+        assert_eq!(proj.faces[1].kind, ViewCubeFaceKind::Left);
+        assert_eq!(proj.faces[2].kind, ViewCubeFaceKind::Front);
+        assert!(proj.faces[0].depth_z < proj.faces[1].depth_z);
+        assert!(proj.faces[1].depth_z < proj.faces[2].depth_z);
+        assert!(proj.faces.iter().all(|f| f.show_label));
+
+        assert_eq!(proj.triad_axes.len(), 3);
+        assert!(proj.triad_axes[0].depth_z <= proj.triad_axes[1].depth_z);
+        assert!(proj.triad_axes[1].depth_z <= proj.triad_axes[2].depth_z);
+        assert!(proj.triad_axes.iter().all(|a| a.length_2d > 4.5));
+    }
+
+    #[test]
+    fn viewcube_projection_top_front_and_right_isolate_single_face() {
+        let top = project_viewcube_and_triad(0.0, FRAC_PI_2);
+        assert_eq!(top.faces.len(), 1);
+        assert_eq!(top.faces[0].kind, ViewCubeFaceKind::Top);
+        assert_eq!(top.faces[0].label, "TOP");
+        assert!(top.faces[0].show_label);
+
+        let front = project_viewcube_and_triad(0.0, 0.0);
+        assert_eq!(front.faces.len(), 1);
+        assert_eq!(front.faces[0].kind, ViewCubeFaceKind::Front);
+        assert_eq!(front.faces[0].label, "FRONT");
+        assert!(front.faces[0].show_label);
+
+        let right = project_viewcube_and_triad(FRAC_PI_2, 0.0);
+        assert_eq!(right.faces.len(), 1);
+        assert_eq!(right.faces[0].kind, ViewCubeFaceKind::Right);
+        assert_eq!(right.faces[0].label, "RIGHT");
+        assert!(right.faces[0].show_label);
+    }
+
+    #[test]
+    fn triad_projection_matches_orbit_camera_basis() -> Result<(), AppError> {
+        let yaw = -0.68;
+        let pitch = 0.58;
+        let cam = OrbitCamera::new(
+            [9.0, 6.0, 6.0],
+            yaw,
+            pitch,
+            31.5,
+            ProjectionMode::Orthographic { half_height: 10.0 },
+        )?;
+        let proj = project_viewcube_and_triad(yaw, pitch);
+        let right = cam.right();
+        let up = cam.up();
+
+        let z_axis = proj
+            .triad_axes
+            .iter()
+            .find(|a| a.label == "Z")
+            .ok_or_else(|| AppError::InvalidInput("missing Z axis".to_owned()))?;
+        let expected_z_len = (right[2].hypot(up[2])) * TRIAD_ARM_LEN;
+        assert!((z_axis.length_2d - expected_z_len).abs() < 1.0e-6);
+        Ok(())
+    }
 }

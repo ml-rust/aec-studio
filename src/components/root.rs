@@ -94,6 +94,24 @@ pub struct StudioRootProps {
     pub seed_family_library_demo: bool,
 }
 
+/// Returns the discipline-aware title for the active 3D viewport tab.
+#[must_use]
+pub const fn active_3d_tab_title(
+    show_mep_systems: bool,
+    show_civil_site: bool,
+    show_rebar_cages: bool,
+) -> &'static str {
+    if show_mep_systems {
+        "3D MEP"
+    } else if show_civil_site {
+        "3D Civil"
+    } else if show_rebar_cages {
+        "3D Rebar"
+    } else {
+        "3D Structure"
+    }
+}
+
 /// Top-level zero-arg Dioxus Native component for desktop launcher and default tests.
 #[component]
 pub fn RootApp() -> Element {
@@ -176,10 +194,16 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 if initial_show_mep_systems {
                     s.set_workspace_role(WorkspaceRole::Mep);
                     s.set_show_mep_systems(true);
+                    if initial_selected_name.is_none() && !s.selected.is_empty() {
+                        s.select_node(None);
+                    }
                 }
                 if initial_show_civil_site {
                     s.set_workspace_role(WorkspaceRole::Civil);
                     s.set_show_civil_site(true);
+                    if initial_selected_name.is_none() && !s.selected.is_empty() {
+                        s.select_node(None);
+                    }
                 }
                 if initial_section_cut {
                     s.toggle_section_box();
@@ -275,7 +299,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         CopyValue::new(new_shared_bridge(&snapshot))
     });
 
-    let (active_view, active_theme, palette_open, multiview_split, has_drawer) = {
+    let (active_view, active_theme, palette_open, multiview_split, has_drawer, tab_3d_title) = {
         let current = state.read();
         sync_bridge(&bridge.read(), &current);
         (
@@ -284,6 +308,11 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             current.command_palette_open,
             current.multiview_split,
             current.bottom_drawer_tab.is_some(),
+            active_3d_tab_title(
+                current.show_mep_systems,
+                current.show_civil_site,
+                current.show_rebar_cages,
+            ),
         )
     };
 
@@ -350,7 +379,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                             }
                                             div { class: "multiview-pane",
                                                 div { class: "multiview-pane-header",
-                                                    span { class: "field-value-mono", "3D Structure — Meridian Office" }
+                                                    span { class: "field-value-mono", "{tab_3d_title} — Meridian Office" }
                                                     div { class: "multiview-pane-actions",
                                                         span { class: "pill-badge badge-accent", "3D" }
                                                         button {
@@ -433,6 +462,7 @@ fn CenterTabBar() -> Element {
 
     let is_3d_active = active_view == StudioView::Model3D;
     let any_overlay = analysis_overlay || show_rebar_cages || show_mep_systems || show_civil_site;
+    let tab_3d_title = active_3d_tab_title(show_mep_systems, show_civil_site, show_rebar_cages);
 
     let render_modes = [
         (RenderMode::PbrLite, "PBR"),
@@ -473,7 +503,7 @@ fn CenterTabBar() -> Element {
                         app.set_studio_view(StudioView::Model3D);
                         sync_bridge(&bridge.read(), &app);
                     },
-                    "3D Structure"
+                    "{tab_3d_title}"
                 }
                 if active_view == StudioView::Model3D && !multiview_split && section_enabled {
                     button {
@@ -667,12 +697,68 @@ fn GlobalShortcutsHost() -> Element {
 mod tests {
     use dioxus_native::prelude::*;
 
-    use super::{RootApp, StudioRoot, StudioRootProps};
+    use super::{RootApp, StudioRoot, StudioRootProps, active_3d_tab_title};
     use crate::authoring::AuthoringTool;
     use crate::components::ai_panel::AiPanel;
     use crate::components::cde_panel::CdePanel;
+    use crate::error::AppError;
     use crate::state::{AppState, BrowserTab, InspectorTab, StudioView, ThemeMode};
     use crate::viewport_bridge::{SharedViewportBridge, new_shared_bridge};
+
+    #[test]
+    fn active_3d_tab_title_tracks_discipline_modes() {
+        assert_eq!(active_3d_tab_title(false, false, false), "3D Structure");
+        assert_eq!(active_3d_tab_title(true, false, false), "3D MEP");
+        assert_eq!(active_3d_tab_title(false, true, false), "3D Civil");
+        assert_eq!(active_3d_tab_title(false, false, true), "3D Rebar");
+    }
+
+    #[test]
+    fn mep_and_civil_modes_clear_structural_selection() -> Result<(), AppError> {
+        let mut state = AppState::with_rich_demo_scene()?;
+        assert!(!state.selected.is_empty());
+
+        state.set_show_mep_systems(true);
+        assert!(state.selected.is_empty());
+
+        let mut civil_state = AppState::with_rich_demo_scene()?;
+        assert!(!civil_state.selected.is_empty());
+        civil_state.set_show_civil_site(true);
+        assert!(civil_state.selected.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn discipline_modes_rebuild_vdom_cleanly() {
+        for (rebar, mep, civil, sel) in [
+            (true, false, false, Some("Beam B-201")),
+            (false, true, false, None),
+            (false, false, true, None),
+        ] {
+            let mut dom = VirtualDom::new_with_props(
+                StudioRoot,
+                StudioRootProps {
+                    initial_view: StudioView::Model3D,
+                    initial_theme: ThemeMode::Dark,
+                    open_command_palette: false,
+                    initial_tool: AuthoringTool::Select,
+                    seed_authoring_ghost: false,
+                    initial_analysis_overlay: false,
+                    initial_show_rebar_cages: rebar,
+                    initial_show_mep_systems: mep,
+                    initial_show_civil_site: civil,
+                    initial_browser_tab: BrowserTab::Model,
+                    initial_inspector_tab: InspectorTab::Properties,
+                    initial_bottom_drawer: None,
+                    initial_multiview_split: false,
+                    initial_section_cut: false,
+                    initial_selected_name: sel,
+                    seed_family_library_demo: false,
+                },
+            );
+            dom.rebuild_in_place();
+        }
+    }
 
     #[test]
     fn root_app_headless_vdom_rebuilds_without_window() {

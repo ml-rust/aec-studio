@@ -1,5 +1,5 @@
 //! Hierarchical Model Browser tree grouping PIG elements by `Level -> Category -> Element`,
-//! with `Datums` collapsed by default and zero `OK` badge spam.
+//! with discipline-aware MEP Systems and Civil Site trees when MEP/Civil modes are active.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,44 +7,251 @@ use aecr_pig::{NodeId, NodeKind, NodePayload, PigNode};
 use aecr_view::OverlayState;
 use dioxus_native::prelude::*;
 
+use crate::civil_detail::{PAD_ELEVATION_M, ROAD_WIDTH_M, meridian_civil_site};
+use crate::mep_detail::meridian_mep_system;
 use crate::state::AppState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
-/// Hierarchical `Level -> Category -> Element` browser inside the Left Browser `Model` tab.
+/// Discipline mode governing which hierarchy renders in the Left Browser `Model` tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisciplineTreeMode {
+    /// Structural PIG `Level -> Category -> Element` tree (default & Rebar mode).
+    Structure,
+    /// MEP HVAC Supply, Chilled Water, and Fire Protection systems browser.
+    Mep,
+    /// Civil TIN terrain, road corridor, and stormwater drainage browser.
+    Civil,
+}
+
+/// Resolves the active [`DisciplineTreeMode`] from the viewport overlay flags.
+#[must_use]
+pub const fn resolve_discipline_tree_mode(
+    show_mep_systems: bool,
+    show_civil_site: bool,
+) -> DisciplineTreeMode {
+    if show_mep_systems {
+        DisciplineTreeMode::Mep
+    } else if show_civil_site {
+        DisciplineTreeMode::Civil
+    } else {
+        DisciplineTreeMode::Structure
+    }
+}
+
+/// Single interactive leaf row inside a discipline-specific Left Browser tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisciplineBrowserItem {
+    /// Stable row identifier.
+    pub id: &'static str,
+    /// Display label rendered in the Left Browser tree.
+    pub label: String,
+    /// CSS swatch dot classes paired with the 3D viewport legend.
+    pub dot_class: &'static str,
+}
+
+/// System/category group inside a discipline-specific Left Browser tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisciplineBrowserGroup {
+    /// Group header title.
+    pub title: &'static str,
+    /// Ordered child items under this group.
+    pub items: Vec<DisciplineBrowserItem>,
+}
+
+/// Default active item identifier in the MEP Systems Browser (`AHU-01 (Rooftop)`).
+pub const DEFAULT_MEP_ITEM_ID: &str = "ahu-01";
+
+/// Default active item identifier in the Civil Site Browser (`Meridian TIN`).
+pub const DEFAULT_CIVIL_ITEM_ID: &str = "tin";
+
+/// Builds the live MEP Systems Browser groups backed by [`meridian_mep_system`].
+#[must_use]
+pub fn mep_browser_groups() -> Vec<DisciplineBrowserGroup> {
+    let (shaft, trunk, diffuser_count) = match meridian_mep_system() {
+        Ok(mep) => (
+            mep.main_shaft_size_mm,
+            mep.main_trunk_size_mm,
+            mep.diffuser_count,
+        ),
+        Err(_) => ([600, 400], [500, 300], 8),
+    };
+
+    vec![
+        DisciplineBrowserGroup {
+            title: "HVAC Supply",
+            items: vec![
+                DisciplineBrowserItem {
+                    id: "ahu-01",
+                    label: "AHU-01 (Rooftop)".to_owned(),
+                    dot_class: "rebar-dot mep-dot-duct",
+                },
+                DisciplineBrowserItem {
+                    id: "shaft-sa01",
+                    label: format!("Supply Shaft SA-01 ({}×{})", shaft[0], shaft[1]),
+                    dot_class: "rebar-dot mep-dot-duct",
+                },
+                DisciplineBrowserItem {
+                    id: "trunk-l03",
+                    label: format!("L03 Plenum Trunk ({}×{})", trunk[0], trunk[1]),
+                    dot_class: "rebar-dot mep-dot-duct",
+                },
+                DisciplineBrowserItem {
+                    id: "trunk-l02",
+                    label: format!("L02 Plenum Trunk ({}×{})", trunk[0], trunk[1]),
+                    dot_class: "rebar-dot mep-dot-duct",
+                },
+                DisciplineBrowserItem {
+                    id: "diffusers",
+                    label: format!("{diffuser_count} × Supply Diffusers (600×600)"),
+                    dot_class: "rebar-dot mep-dot-diffuser",
+                },
+            ],
+        },
+        DisciplineBrowserGroup {
+            title: "Chilled Water",
+            items: vec![
+                DisciplineBrowserItem {
+                    id: "chw-s",
+                    label: "CHW-S Supply Loop (DN80)".to_owned(),
+                    dot_class: "rebar-dot mep-dot-chw-s",
+                },
+                DisciplineBrowserItem {
+                    id: "chw-r",
+                    label: "CHW-R Return Loop (DN80)".to_owned(),
+                    dot_class: "rebar-dot mep-dot-chw-r",
+                },
+            ],
+        },
+        DisciplineBrowserGroup {
+            title: "Fire Protection",
+            items: vec![DisciplineBrowserItem {
+                id: "fire-r",
+                label: "FIRE-R Wet Riser (DN100)".to_owned(),
+                dot_class: "rebar-dot mep-dot-fire",
+            }],
+        },
+    ]
+}
+
+/// Builds the live Civil Site Browser groups backed by [`meridian_civil_site`].
+#[must_use]
+pub fn civil_browser_groups() -> Vec<DisciplineBrowserGroup> {
+    let (tin_faces, osd_vol_m3) = match meridian_civil_site() {
+        Ok(site) => (site.proposed_tin.triangles.len(), site.osd_capacity_m3),
+        Err(_) => (474, 80.7),
+    };
+
+    vec![
+        DisciplineBrowserGroup {
+            title: "Terrain & Grading",
+            items: vec![
+                DisciplineBrowserItem {
+                    id: "tin",
+                    label: format!("Meridian TIN ({tin_faces} faces)"),
+                    dot_class: "rebar-dot civil-dot-tin",
+                },
+                DisciplineBrowserItem {
+                    id: "contours",
+                    label: "Iso-Contours (0.5 m / 1.0 m)".to_owned(),
+                    dot_class: "rebar-dot civil-dot-contour",
+                },
+                DisciplineBrowserItem {
+                    id: "pad",
+                    label: format!("Building Pad ({PAD_ELEVATION_M:+.2} m)"),
+                    dot_class: "rebar-dot civil-dot-pad",
+                },
+            ],
+        },
+        DisciplineBrowserGroup {
+            title: "Corridors",
+            items: vec![DisciplineBrowserItem {
+                id: "road",
+                label: format!("South Access Road ({ROAD_WIDTH_M:.1} m)"),
+                dot_class: "rebar-dot civil-dot-road",
+            }],
+        },
+        DisciplineBrowserGroup {
+            title: "Stormwater Drainage",
+            items: vec![
+                DisciplineBrowserItem {
+                    id: "osd-pond",
+                    label: format!("East OSD Pond ({osd_vol_m3:.1} m³)"),
+                    dot_class: "rebar-dot civil-dot-water",
+                },
+                DisciplineBrowserItem {
+                    id: "osd-headwall",
+                    label: "Outlet Headwall & Ø100 Orifice".to_owned(),
+                    dot_class: "rebar-dot civil-dot-headwall",
+                },
+            ],
+        },
+    ]
+}
+
+/// Hierarchical browser inside the Left Browser `Model` tab (`Structure`, `MEP`, or `Civil`).
 #[component]
 pub fn ProjectTree() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mut datums_expanded = use_signal(|| false);
+    let selected_mep_id = use_signal(|| DEFAULT_MEP_ITEM_ID);
+    let selected_civil_id = use_signal(|| DEFAULT_CIVIL_ITEM_ID);
 
-    let (levels_grouped, datums, selected, overlay_map) = {
+    let (tree_mode, levels_grouped, datums, selected, overlay_map) = {
         let app = state.read();
-        let mut by_level: BTreeMap<&'static str, BTreeMap<&'static str, Vec<PigNode>>> =
-            BTreeMap::new();
-        let mut datum_nodes = Vec::new();
+        let mode = resolve_discipline_tree_mode(app.show_mep_systems, app.show_civil_site);
+        if mode != DisciplineTreeMode::Structure {
+            (
+                mode,
+                BTreeMap::new(),
+                Vec::new(),
+                BTreeSet::new(),
+                BTreeMap::new(),
+            )
+        } else {
+            let mut by_level: BTreeMap<&'static str, BTreeMap<&'static str, Vec<PigNode>>> =
+                BTreeMap::new();
+            let mut datum_nodes = Vec::new();
 
-        for node in app.bus.graph().nodes().values() {
-            if matches!(node.kind, NodeKind::Datum | NodeKind::Parameter) {
-                datum_nodes.push(node.clone());
-                continue;
+            for node in app.bus.graph().nodes().values() {
+                if matches!(node.kind, NodeKind::Datum | NodeKind::Parameter) {
+                    datum_nodes.push(node.clone());
+                    continue;
+                }
+                let level_label = infer_level_label(node);
+                let category_label = infer_category_label(node);
+                by_level
+                    .entry(level_label)
+                    .or_default()
+                    .entry(category_label)
+                    .or_default()
+                    .push(node.clone());
             }
-            let level_label = infer_level_label(node);
-            let category_label = infer_category_label(node);
-            by_level
-                .entry(level_label)
-                .or_default()
-                .entry(category_label)
-                .or_default()
-                .push(node.clone());
-        }
 
-        (
-            by_level,
-            datum_nodes,
-            app.selected.clone(),
-            app.overlay_states.clone(),
-        )
+            (
+                mode,
+                by_level,
+                datum_nodes,
+                app.selected.clone(),
+                app.overlay_states.clone(),
+            )
+        }
     };
+
+    match tree_mode {
+        DisciplineTreeMode::Mep => {
+            return render_discipline_browser("mep", mep_browser_groups(), selected_mep_id, state);
+        }
+        DisciplineTreeMode::Civil => {
+            return render_discipline_browser(
+                "civil",
+                civil_browser_groups(),
+                selected_civil_id,
+                state,
+            );
+        }
+        DisciplineTreeMode::Structure => {}
+    }
 
     let show_datums = *datums_expanded.read();
     let datum_count = datums.len();
@@ -284,6 +491,67 @@ fn infer_category_label(node: &PigNode) -> &'static str {
     }
 }
 
+fn render_discipline_browser(
+    prefix: &'static str,
+    groups: Vec<DisciplineBrowserGroup>,
+    mut active_id_sig: Signal<&'static str>,
+    mut state: Signal<AppState>,
+) -> Element {
+    let active_id = *active_id_sig.read();
+
+    rsx! {
+        div { class: "model-tree-list",
+            for group in groups {
+                {
+                    let count = group.items.len();
+                    let has_active = group.items.iter().any(|item| item.id == active_id);
+                    rsx! {
+                        div { key: "{prefix}-{group.title}", class: "tree-level-block",
+                            div {
+                                class: if has_active {
+                                    "tree-level-header tree-level-active"
+                                } else {
+                                    "tree-level-header"
+                                },
+                                span { class: "tree-chevron", "▾" }
+                                span { class: "tree-level-title", "{group.title}" }
+                                span { class: "tree-count tabular-nums", "{count}" }
+                            }
+                            for item in group.items {
+                                {
+                                    let is_selected = item.id == active_id;
+                                    let row_class = if is_selected {
+                                        "tree-row tree-row-indent tree-row-selected"
+                                    } else {
+                                        "tree-row tree-row-indent"
+                                    };
+                                    let item_id = item.id;
+                                    let item_label = item.label.clone();
+                                    rsx! {
+                                        div {
+                                            key: "{prefix}-{item.id}",
+                                            class: "{row_class}",
+                                            onclick: move |_| {
+                                                active_id_sig.set(item_id);
+                                                state.write().status_message =
+                                                    format!("Focused {item_label}");
+                                            },
+                                            span { class: "tree-row-main",
+                                                span { class: "{item.dot_class}" }
+                                                span { class: "tree-row-name", "{item.label}" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn non_ok_badge(state: OverlayState) -> Option<(&'static str, &'static str)> {
     match state {
         OverlayState::Unchanged | OverlayState::Selected => None,
@@ -291,5 +559,74 @@ fn non_ok_badge(state: OverlayState) -> Option<(&'static str, &'static str)> {
         OverlayState::Modified => Some(("badge-warning", "MOD")),
         OverlayState::Deleted => Some(("badge-danger", "DEL")),
         OverlayState::FailingCheck => Some(("badge-danger", "FAIL")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DEFAULT_CIVIL_ITEM_ID, DEFAULT_MEP_ITEM_ID, DisciplineTreeMode, civil_browser_groups,
+        mep_browser_groups, resolve_discipline_tree_mode,
+    };
+
+    #[test]
+    fn discipline_tree_mode_tracks_mep_civil_and_structure() {
+        assert_eq!(
+            resolve_discipline_tree_mode(false, false),
+            DisciplineTreeMode::Structure
+        );
+        assert_eq!(
+            resolve_discipline_tree_mode(true, false),
+            DisciplineTreeMode::Mep
+        );
+        assert_eq!(
+            resolve_discipline_tree_mode(false, true),
+            DisciplineTreeMode::Civil
+        );
+    }
+
+    #[test]
+    fn mep_browser_groups_include_all_systems_and_ahu_default() {
+        let groups = mep_browser_groups();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].title, "HVAC Supply");
+        assert_eq!(groups[0].items.len(), 5);
+        assert_eq!(groups[0].items[0].id, DEFAULT_MEP_ITEM_ID);
+        assert_eq!(groups[0].items[0].label, "AHU-01 (Rooftop)");
+        assert_eq!(groups[0].items[1].label, "Supply Shaft SA-01 (600×400)");
+        assert_eq!(groups[0].items[2].label, "L03 Plenum Trunk (500×300)");
+        assert_eq!(groups[0].items[3].label, "L02 Plenum Trunk (500×300)");
+        assert_eq!(groups[0].items[4].label, "8 × Supply Diffusers (600×600)");
+
+        assert_eq!(groups[1].title, "Chilled Water");
+        assert_eq!(groups[1].items.len(), 2);
+        assert_eq!(groups[1].items[0].label, "CHW-S Supply Loop (DN80)");
+        assert_eq!(groups[1].items[1].label, "CHW-R Return Loop (DN80)");
+
+        assert_eq!(groups[2].title, "Fire Protection");
+        assert_eq!(groups[2].items.len(), 1);
+        assert_eq!(groups[2].items[0].label, "FIRE-R Wet Riser (DN100)");
+    }
+
+    #[test]
+    fn civil_browser_groups_include_tin_corridors_and_drainage() {
+        let groups = civil_browser_groups();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].title, "Terrain & Grading");
+        assert_eq!(groups[0].items.len(), 3);
+        assert_eq!(groups[0].items[0].id, DEFAULT_CIVIL_ITEM_ID);
+        assert!(groups[0].items[0].label.starts_with("Meridian TIN ("));
+        assert!(groups[0].items[0].label.ends_with(" faces)"));
+        assert_eq!(groups[0].items[1].label, "Iso-Contours (0.5 m / 1.0 m)");
+        assert_eq!(groups[0].items[2].label, "Building Pad (+0.00 m)");
+
+        assert_eq!(groups[1].title, "Corridors");
+        assert_eq!(groups[1].items.len(), 1);
+        assert_eq!(groups[1].items[0].label, "South Access Road (6.5 m)");
+
+        assert_eq!(groups[2].title, "Stormwater Drainage");
+        assert_eq!(groups[2].items.len(), 2);
+        assert_eq!(groups[2].items[0].label, "East OSD Pond (80.7 m³)");
+        assert_eq!(groups[2].items[1].label, "Outlet Headwall & Ø100 Orifice");
     }
 }

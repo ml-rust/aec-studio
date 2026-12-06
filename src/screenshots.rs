@@ -273,6 +273,7 @@ pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
         mep_systems.show_mep_systems = true;
         mep_systems.browser_tab = BrowserTab::Model;
         mep_systems.inspector_tab = InspectorTab::Properties;
+        mep_systems.selected_name = None;
         shots.push(mep_systems);
 
         let mut civil_site = ScreenshotSpec::new(
@@ -285,6 +286,7 @@ pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
         civil_site.show_civil_site = true;
         civil_site.browser_tab = BrowserTab::Model;
         civil_site.inspector_tab = InspectorTab::Properties;
+        civil_site.selected_name = None;
         shots.push(civil_site);
     }
     shots
@@ -479,13 +481,17 @@ mod tests {
 
         let mep_shots = shots
             .iter()
-            .filter(|s| s.slug == "studio-mep-systems" && s.show_mep_systems)
+            .filter(|s| {
+                s.slug == "studio-mep-systems" && s.show_mep_systems && s.selected_name.is_none()
+            })
             .count();
         assert_eq!(mep_shots, 2);
 
         let civil_shots = shots
             .iter()
-            .filter(|s| s.slug == "studio-civil-site" && s.show_civil_site)
+            .filter(|s| {
+                s.slug == "studio-civil-site" && s.show_civil_site && s.selected_name.is_none()
+            })
             .count();
         assert_eq!(civil_shots, 2);
 

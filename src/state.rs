@@ -1055,6 +1055,11 @@ impl AppState {
                 ViewportOverlaySlot::Mep => {
                     changed |= !was_active;
                     self.show_mep_systems = true;
+                    if !self.selected.is_empty() {
+                        self.selected.clear();
+                        self.recompute_overlay_states();
+                        self.bump_overlay_revision();
+                    }
                     if let Ok(cam) =
                         OrbitCamera::new([9.0, 6.0, 6.0], -0.68, 0.58, 31.5, self.camera.projection)
                     {
@@ -1064,6 +1069,11 @@ impl AppState {
                 ViewportOverlaySlot::Civil => {
                     changed |= !was_active;
                     self.show_civil_site = true;
+                    if !self.selected.is_empty() {
+                        self.selected.clear();
+                        self.recompute_overlay_states();
+                        self.bump_overlay_revision();
+                    }
                     if let Ok(cam) = OrbitCamera::new(
                         [10.2, 3.8, 2.2],
                         -0.64,

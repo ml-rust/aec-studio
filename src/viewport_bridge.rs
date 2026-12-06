@@ -1812,6 +1812,7 @@ fn rasterize_cpu_scene(
             h_usize,
             &vp,
             snap.theme,
+            !snap.show_mep_systems,
         );
         return Some(color_buf);
     }
@@ -2067,56 +2068,35 @@ fn rasterize_cpu_scene(
                 );
             }
         }
-        let selected_rebar_rgba = match snap.theme {
-            ThemeMode::Light => [37_u8, 99, 235, 240], // #2563eb crisp blueprint outline
-            ThemeMode::Dark => [56_u8, 189, 248, 245], // #38bdf8 crisp cyan X-ray outline
-        };
-        if snap.show_rebar_cages && !snap.analysis_overlay {
-            for &(pa, pb) in &selected_edges {
-                draw_edge_line_3d(
-                    &mut color_buf,
-                    edge_depth,
-                    w_usize,
-                    h_usize,
-                    &vp,
-                    pa,
-                    pb,
-                    selected_rebar_rgba,
-                    &section_planes,
-                    snap.section_enabled,
-                );
-            }
-        } else {
-            for &(pa, pb) in &selected_edges {
-                draw_selected_outline_3d(
-                    &mut color_buf,
-                    edge_depth,
-                    w_usize,
-                    h_usize,
-                    &vp,
-                    pa,
-                    pb,
-                    &section_planes,
-                    snap.section_enabled,
-                    snap.theme,
-                    false,
-                );
-            }
-            for &(pa, pb) in &selected_edges {
-                draw_selected_outline_3d(
-                    &mut color_buf,
-                    edge_depth,
-                    w_usize,
-                    h_usize,
-                    &vp,
-                    pa,
-                    pb,
-                    &section_planes,
-                    snap.section_enabled,
-                    snap.theme,
-                    true,
-                );
-            }
+        for &(pa, pb) in &selected_edges {
+            draw_selected_outline_3d(
+                &mut color_buf,
+                edge_depth,
+                w_usize,
+                h_usize,
+                &vp,
+                pa,
+                pb,
+                &section_planes,
+                snap.section_enabled,
+                snap.theme,
+                false,
+            );
+        }
+        for &(pa, pb) in &selected_edges {
+            draw_selected_outline_3d(
+                &mut color_buf,
+                edge_depth,
+                w_usize,
+                h_usize,
+                &vp,
+                pa,
+                pb,
+                &section_planes,
+                snap.section_enabled,
+                snap.theme,
+                true,
+            );
         }
     }
 
@@ -2142,6 +2122,7 @@ fn rasterize_cpu_scene(
             h_usize,
             &vp,
             snap.theme,
+            !snap.show_mep_systems,
         );
     }
 
@@ -5079,6 +5060,7 @@ fn draw_floor_grid(
     height: usize,
     vp: &[[f32; 4]; 4],
     theme: ThemeMode,
+    show_x_axis: bool,
 ) {
     let (minor_col, major_col, x_axis_col, y_axis_col) = match theme {
         ThemeMode::Dark => (
@@ -5128,18 +5110,33 @@ fn draw_floor_grid(
         );
     }
 
-    // Draw X=0 (Green Y axis) and Y=0 (Red X axis) bold and crisp so both clearly converge at 1A (0,0,0).
-    draw_line_3d(
-        color_buf,
-        depth_buf,
-        width,
-        height,
-        vp,
-        [min_coord as f32, 0.0, 0.001],
-        [max_coord as f32, 0.0, 0.001],
-        x_axis_col,
-        true,
-    );
+    // Draw X=0 (Green Y axis) and optionally Y=0 (Red X axis; replaced with neutral major grid in
+    // MEP mode so it never visually competes with the crimson FIRE-R wet riser).
+    if show_x_axis {
+        draw_line_3d(
+            color_buf,
+            depth_buf,
+            width,
+            height,
+            vp,
+            [min_coord as f32, 0.0, 0.001],
+            [max_coord as f32, 0.0, 0.001],
+            x_axis_col,
+            true,
+        );
+    } else {
+        draw_line_3d(
+            color_buf,
+            depth_buf,
+            width,
+            height,
+            vp,
+            [min_coord as f32, 0.0, 0.0],
+            [max_coord as f32, 0.0, 0.0],
+            major_col,
+            false,
+        );
+    }
     draw_line_3d(
         color_buf,
         depth_buf,
@@ -5709,6 +5706,92 @@ mod tests {
             .ok_or_else(|| AppError::InvalidInput("civil cpu render returned None".to_owned()))?;
         assert_ne!(baseline_rgba, civil_rgba);
         assert_ne!(mep_rgba, civil_rgba);
+        Ok(())
+    }
+
+    #[test]
+    fn mep_omits_red_x_axis_and_rebar_uses_dashed_selection_outline() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let aspect = 320.0_f64 / 200.0_f64;
+        let vp_f64 = state.camera.view_proj_f64(aspect)?;
+        let vp: [[f32; 4]; 4] = [
+            vp_f64[0].map(|v| v as f32),
+            vp_f64[1].map(|v| v as f32),
+            vp_f64[2].map(|v| v as f32),
+            vp_f64[3].map(|v| v as f32),
+        ];
+
+        let mut with_x = vec![13_u8; 320 * 200 * 4];
+        let mut depth_a = vec![1.0_f32; 320 * 200];
+        super::draw_floor_grid(
+            &mut with_x,
+            &mut depth_a,
+            320,
+            200,
+            &vp,
+            ThemeMode::Dark,
+            true,
+        );
+        let red_with_x = with_x
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 180 && px[1] < 80 && px[2] < 80)
+            .count();
+        assert!(
+            red_with_x > 0,
+            "expected red X-axis pixels when show_x_axis = true"
+        );
+
+        let mut without_x = vec![13_u8; 320 * 200 * 4];
+        let mut depth_b = vec![1.0_f32; 320 * 200];
+        super::draw_floor_grid(
+            &mut without_x,
+            &mut depth_b,
+            320,
+            200,
+            &vp,
+            ThemeMode::Dark,
+            false,
+        );
+        let red_without_x = without_x
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 180 && px[1] < 80 && px[2] < 80)
+            .count();
+        assert_eq!(
+            red_without_x, 0,
+            "expected zero red X-axis pixels in MEP mode"
+        );
+
+        let b201_id = state
+            .bus
+            .graph()
+            .nodes()
+            .values()
+            .find(|n| n.name == "Beam B-201")
+            .map(|n| n.id)
+            .ok_or_else(|| AppError::InvalidInput("missing Beam B-201".to_owned()))?;
+        state.set_show_rebar_cages(true);
+        state.select_node(None);
+        let unsel_rgba = render_cpu_rgba8(&ViewportSnapshot::from_state(&state), 320, 200)
+            .ok_or_else(|| AppError::InvalidInput("unselected rebar render failed".to_owned()))?;
+        state.select_node(Some(b201_id));
+        let sel_rgba = render_cpu_rgba8(&ViewportSnapshot::from_state(&state), 320, 200)
+            .ok_or_else(|| AppError::InvalidInput("selected rebar render failed".to_owned()))?;
+
+        let bright_white = |buf: &[u8]| -> usize {
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] == 248 && px[1] == 250 && px[2] == 252)
+                .count()
+        };
+        assert!(
+            bright_white(&sel_rgba) > bright_white(&unsel_rgba) + 20,
+            "expected dashed #f8fafc selection core outline pixels on selected Beam B-201 in rebar mode"
+        );
         Ok(())
     }
 }
