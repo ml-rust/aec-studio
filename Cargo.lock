@@ -125,6 +125,7 @@ dependencies = [
  "kurbo",
  "mepr",
  "numr",
+ "parley",
  "peniko",
  "png",
  "reqwest",

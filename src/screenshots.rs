@@ -376,6 +376,7 @@ pub fn render_shot_rgba8(spec: &ScreenshotSpec) -> Result<Vec<u8>, AppError> {
 
     let config = DocumentConfig {
         viewport: Some(Viewport::new(spec.width, spec.height, 1.0, color_scheme)),
+        font_ctx: Some(crate::fonts::build_bundled_font_context()),
         ..Default::default()
     };
 

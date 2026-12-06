@@ -2769,7 +2769,7 @@ fn linked_box_element(
 }
 
 fn fallback_empty_plan_svg() -> String {
-    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 297"><rect width="420" height="297" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="210" y="148" text-anchor="middle" font-family="monospace" font-size="10" fill="#64748b">No 2D plan geometry available</text></svg>"##.to_owned()
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 297"><rect width="420" height="297" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="210" y="148" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10" fill="#64748b">No 2D plan geometry available</text></svg>"##.to_owned()
 }
 
 #[cfg(test)]

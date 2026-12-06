@@ -39,6 +39,7 @@ electr = { version = "0.2", default-features = false }
 kurbo = "0.13"
 mepr = { version = "0.2", default-features = false }
 numr = { version = "1.0", default-features = false, features = ["wgpu", "wgpu-raw-interop"] }
+parley = { version = "0.13", default-features = false, features = ["std"] }
 peniko = "0.6"
 png = "0.18"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }

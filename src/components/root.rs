@@ -401,7 +401,21 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                                                 app.set_studio_view(StudioView::PlanSheet2D);
                                                                 sync_bridge(&bridge.read(), &app);
                                                             },
-                                                            "⤢"
+                                                            svg {
+                                                                class: "studio-icon",
+                                                                width: "10",
+                                                                height: "10",
+                                                                view_box: "0 0 16 16",
+                                                                fill: "none",
+                                                                stroke: "currentColor",
+                                                                stroke_width: "1.7",
+                                                                stroke_linecap: "round",
+                                                                stroke_linejoin: "round",
+                                                                polyline { points: "10 2 14 2 14 6" }
+                                                                polyline { points: "6 14 2 14 2 10" }
+                                                                line { x1: "14", y1: "2", x2: "9.5", y2: "6.5" }
+                                                                line { x1: "2", y1: "14", x2: "6.5", y2: "9.5" }
+                                                            }
                                                         }
                                                         button {
                                                             class: "pane-icon-btn",
@@ -434,7 +448,21 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                                                 app.bump_overlay_revision_pub();
                                                                 sync_bridge(&bridge.read(), &app);
                                                             },
-                                                            "⤢"
+                                                            svg {
+                                                                class: "studio-icon",
+                                                                width: "10",
+                                                                height: "10",
+                                                                view_box: "0 0 16 16",
+                                                                fill: "none",
+                                                                stroke: "currentColor",
+                                                                stroke_width: "1.7",
+                                                                stroke_linecap: "round",
+                                                                stroke_linejoin: "round",
+                                                                polyline { points: "10 2 14 2 14 6" }
+                                                                polyline { points: "6 14 2 14 2 10" }
+                                                                line { x1: "14", y1: "2", x2: "9.5", y2: "6.5" }
+                                                                line { x1: "2", y1: "14", x2: "6.5", y2: "9.5" }
+                                                            }
                                                         }
                                                     }
                                                 }

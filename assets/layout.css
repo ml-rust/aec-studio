@@ -11,11 +11,25 @@ body {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  font-family: var(--font-sans);
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-size: 13px;
   line-height: 1.4;
   background-color: var(--bg-app);
   color: var(--text-primary);
+}
+
+button,
+input,
+select {
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+code,
+kbd,
+pre,
+samp,
+textarea {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
 }
 
 /* 44px Top Bar + 68px Docked Icon Ribbon + 1fr Workbench + 28px Status Bar */
@@ -25,6 +39,7 @@ body {
   width: 100vw;
   height: 100vh;
   overflow: hidden;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   background-color: var(--bg-app);
   color: var(--text-primary);
 }
@@ -561,8 +576,8 @@ body {
 
 .sheet-text-label {
   position: absolute;
-  font-family: var(--font-mono);
-  font-weight: 600;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-weight: 500;
   line-height: 1;
   white-space: nowrap;
   pointer-events: none;
