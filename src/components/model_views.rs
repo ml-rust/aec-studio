@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use aecr::coordination::{ClashKind, ClashStatus, DisciplineTag};
 use aecr_ai::DiffReviewStatus;
-use aecr_cost::format_minor_units;
+use aecr_cost::{BoqLineItem, format_minor_units};
 use aecr_draw::dossier::BeamDiagramSeries;
 use aecr_draw::{DrawingLayer, SheetPrimitive, TextAlign};
 use aecr_pig::VerificationState;
@@ -25,6 +25,26 @@ use crate::io::{
 };
 use crate::state::AppState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
+use crate::virtual_table::{VirtualRowBuffer, VirtualTableWindow, compute_virtual_slice};
+
+const BOQ_ROW_HEIGHT_PX: f64 = 32.0;
+const BOQ_VIEWPORT_HEIGHT_PX: f64 = 384.0;
+const BOQ_OVERSCAN_ROWS: usize = 6;
+
+struct BoqSearchRow {
+    line: BoqLineItem,
+    search_key: String,
+}
+
+impl BoqSearchRow {
+    fn new(line: BoqLineItem) -> Self {
+        let search_key = format!(
+            "{} {} {}",
+            line.section_label, line.rate_code, line.description
+        );
+        Self { line, search_key }
+    }
+}
 
 /// Full-canvas 2D architectural plan sheet view rendered live via `aecr-draw` as native RSX SVG.
 #[component]
@@ -323,10 +343,12 @@ fn render_sheet_text_overlay(
     }
 }
 
-/// Full-canvas 5D Bill of Quantities view with 4 KPI summary cards and tabular breakdown.
+/// Full-canvas 5D Bill of Quantities view with 4 KPI summary cards and virtualized tabular breakdown.
 #[component]
 pub fn CostBoq5DView() -> Element {
     let state = use_context::<Signal<AppState>>();
+    let mut search_query = use_signal(String::new);
+    let mut scroll_top_px = use_signal(|| 0.0_f64);
 
     let (boq, bbs, variation_delta_label, pending_groups) = {
         let app = state.read();
@@ -375,6 +397,33 @@ pub fn CostBoq5DView() -> Element {
             Vec::new(),
             None,
         ),
+    };
+
+    let query = search_query.read().clone();
+    let row_buffer = VirtualRowBuffer::new(lines.into_iter().map(BoqSearchRow::new).collect());
+    let filtered_indices = row_buffer.filter_indices(&query, |row| &row.search_key);
+    let filtered_count = filtered_indices.len();
+    let total_height_px = (filtered_count as f64) * BOQ_ROW_HEIGHT_PX;
+    let max_scroll_px = (total_height_px - BOQ_VIEWPORT_HEIGHT_PX).max(0.0);
+    let current_scroll_px = (*scroll_top_px.read()).clamp(0.0, max_scroll_px);
+    let window = VirtualTableWindow {
+        total_rows: filtered_count,
+        scroll_top_px: current_scroll_px,
+        viewport_height_px: BOQ_VIEWPORT_HEIGHT_PX,
+        row_height_px: BOQ_ROW_HEIGHT_PX,
+        overscan_rows: BOQ_OVERSCAN_ROWS,
+    };
+    let slice = compute_virtual_slice(&window);
+    let visible_rows: Vec<BoqLineItem> = filtered_indices
+        .get(slice.start_row..slice.end_row)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|&idx| row_buffer.rows().get(idx).map(|r| r.line.clone()))
+        .collect();
+    let boq_count_badge = if query.trim().is_empty() {
+        format!("{line_count} items")
+    } else {
+        format!("{filtered_count} / {line_count} items")
     };
 
     rsx! {
@@ -458,33 +507,92 @@ pub fn CostBoq5DView() -> Element {
             div { class: "studio-card table-card",
                 div { class: "card-header",
                     span { class: "card-title", "Bill of Quantities Breakdown" }
-                    span { class: "pill-badge badge-muted tabular-nums", "{line_count} items" }
-                }
-                div { class: "card-scroll",
-                    if let Some(cur) = currency {
-                        table { class: "studio-table",
-                            thead {
-                                tr {
-                                    th { "#" }
-                                    th { "Rate Code" }
-                                    th { "Description" }
-                                    th { class: "num-col", "Net Qty" }
-                                    th { "Unit" }
-                                    th { class: "num-col", "Amount ({currency_code})" }
-                                }
+                    div { class: "boq-filter-controls",
+                        input {
+                            class: "boq-search-input",
+                            r#type: "text",
+                            placeholder: "Filter trade, code, or description...",
+                            value: "{query}",
+                            oninput: move |evt| {
+                                search_query.set(evt.value());
+                                scroll_top_px.set(0.0);
+                            },
+                        }
+                        if !query.is_empty() {
+                            button {
+                                class: "btn boq-clear-btn",
+                                title: "Clear BOQ filter",
+                                onclick: move |_| {
+                                    search_query.set(String::new());
+                                    scroll_top_px.set(0.0);
+                                },
+                                "Clear"
                             }
-                            tbody {
-                                for line in lines {
-                                    {
-                                        let amount = format_minor_units(line.amount_minor, &cur);
-                                        rsx! {
-                                            tr { key: "{line.item_no}",
-                                                td { class: "tabular-nums", "{line.item_no}" }
-                                                td { class: "field-value-mono", "{line.rate_code}" }
-                                                td { "{line.description}" }
-                                                td { class: "num-col tabular-nums", "{line.net_qty:.2}" }
-                                                td { "{line.unit:?}" }
-                                                td { class: "num-col tabular-nums", "{amount}" }
+                        }
+                        span { class: "pill-badge badge-muted tabular-nums", "{boq_count_badge}" }
+                    }
+                }
+                div {
+                    class: "card-scroll boq-virtual-scroll",
+                    onwheel: move |evt| {
+                        if max_scroll_px <= 0.0 {
+                            return;
+                        }
+                        let delta_y = evt.delta().strip_units().y;
+                        let step = if delta_y.abs() < 4.0 {
+                            delta_y * BOQ_ROW_HEIGHT_PX
+                        } else {
+                            delta_y
+                        };
+                        let next = (*scroll_top_px.read() + step).clamp(0.0, max_scroll_px);
+                        scroll_top_px.set(next);
+                    },
+                    if let Some(cur) = currency {
+                        if filtered_count == 0 {
+                            div { class: "empty-hint", "No BOQ items match \"{query}\"." }
+                        } else {
+                            table { class: "studio-table boq-virtual-table",
+                                thead {
+                                    tr {
+                                        th { "#" }
+                                        th { "Trade" }
+                                        th { "Rate Code" }
+                                        th { "Description" }
+                                        th { class: "num-col", "Net Qty" }
+                                        th { "Unit" }
+                                        th { class: "num-col", "Amount ({currency_code})" }
+                                    }
+                                }
+                                tbody {
+                                    if slice.top_spacer_px > 0.0 {
+                                        tr { class: "virtual-spacer-row",
+                                            td {
+                                                colspan: "7",
+                                                style: "height: {slice.top_spacer_px:.1}px; padding: 0; border: none;",
+                                            }
+                                        }
+                                    }
+                                    for line in visible_rows {
+                                        {
+                                            let amount = format_minor_units(line.amount_minor, &cur);
+                                            rsx! {
+                                                tr { key: "{line.item_no}", class: "boq-virtual-row",
+                                                    td { class: "tabular-nums", "{line.item_no}" }
+                                                    td { class: "field-label", "{line.section_label}" }
+                                                    td { class: "field-value-mono", "{line.rate_code}" }
+                                                    td { "{line.description}" }
+                                                    td { class: "num-col tabular-nums", "{line.net_qty:.2}" }
+                                                    td { "{line.unit:?}" }
+                                                    td { class: "num-col tabular-nums", "{amount}" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if slice.bottom_spacer_px > 0.0 {
+                                        tr { class: "virtual-spacer-row",
+                                            td {
+                                                colspan: "7",
+                                                style: "height: {slice.bottom_spacer_px:.1}px; padding: 0; border: none;",
                                             }
                                         }
                                     }

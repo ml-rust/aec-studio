@@ -26,7 +26,9 @@ pub use ai_client::{
     AiCompletionOutcome, AiEndpointConfig, apply_ai_outcome, build_chat_request,
     parse_chat_tool_calls, send_ai_prompt,
 };
-pub use authoring::{AuthoringSession, AuthoringTool, DEFAULT_AUTHORING_SNAP_TOLERANCE_M};
+pub use authoring::{
+    AuthoringSession, AuthoringTool, DEFAULT_AUTHORING_SNAP_TOLERANCE_M, ray_intersect_z_plane,
+};
 pub use cde::{CdeSession, PromotionDecision};
 pub use command_bar::{ParsedCommand, execute_command_line, parse_command_line};
 pub use components::{RootApp, StudioRoot, StudioRootProps};

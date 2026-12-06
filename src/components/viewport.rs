@@ -2,11 +2,13 @@
 //! pointer orbit/pan/zoom/pick, compass/scale HUD, and AI Diff call-to-action pill.
 
 use aecr_ai::DiffReviewStatus;
+use aecr_pig::MeasureResult;
 use aecr_view::{ProjectionMode, RenderMode};
 use dioxus_native::CustomWidgetAttr;
 use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
 use dioxus_native::prelude::*;
 
+use crate::authoring::AuthoringTool;
 use crate::components::icons::{IconCompass, IconPlus, IconSparkles};
 use crate::state::{AppState, StudioView};
 use crate::viewport_bridge::{AecrViewportWidget, SharedViewportBridge, bridge_size, sync_bridge};
@@ -58,6 +60,9 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         selected_label,
         pending_diffs,
         studio_view,
+        active_authoring_tool,
+        pending_start,
+        last_measure,
     ) = {
         let app = state.read();
         let ortho = matches!(app.camera.projection, ProjectionMode::Orthographic { .. });
@@ -85,12 +90,25 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
             sel,
             diffs,
             app.studio_view,
+            app.authoring.active_tool,
+            app.authoring.pending_start,
+            app.authoring.last_measure,
         )
     };
 
     let is_compact = compact || studio_view == StudioView::AiDiff;
 
     let active_tool = *tool.read();
+    let authoring_tools = [
+        (AuthoringTool::Select, "Select"),
+        (AuthoringTool::DrawWall, "Wall"),
+        (AuthoringTool::PlaceColumn, "Column"),
+        (AuthoringTool::PlaceBeam, "Beam"),
+        (AuthoringTool::Measure, "Measure"),
+        (AuthoringTool::Move, "Move"),
+    ];
+    let authoring_status =
+        authoring_status_label(active_authoring_tool, pending_start, last_measure);
     let render_modes = [
         (RenderMode::PbrLite, "PBR-Lite"),
         (RenderMode::Clay, "Clay"),
@@ -100,7 +118,8 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
 
     rsx! {
         section { class: "viewport-card",
-            div { class: "viewport-top-hud",
+            div { class: "viewport-top-overlay",
+                div { class: "viewport-top-hud",
                 div { class: "segmented-group",
                     button {
                         class: seg_btn_class(active_tool == ViewportTool::Select),
@@ -233,6 +252,42 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                         "Ortho"
                     }
                 }
+                }
+
+                div { class: "viewport-authoring-bar",
+                    div { class: "segmented-group authoring-tool-strip",
+                        for (auth_tool, label) in authoring_tools {
+                            button {
+                                key: "auth-{label}",
+                                class: seg_btn_class(active_authoring_tool == auth_tool),
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    app.set_authoring_tool(auth_tool);
+                                    sync_bridge(&bridge.read(), &app);
+                                },
+                                "{label}"
+                            }
+                        }
+                        if active_authoring_tool != AuthoringTool::Select {
+                            button {
+                                class: "seg-btn seg-btn-cancel",
+                                title: "Cancel active authoring tool (Esc)",
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    app.cancel_authoring_tool();
+                                    sync_bridge(&bridge.read(), &app);
+                                },
+                                "Cancel (Esc)"
+                            }
+                        }
+                    }
+
+                    if let Some(status_text) = authoring_status {
+                        div { class: "authoring-status-pill tabular-nums",
+                            "{status_text}"
+                        }
+                    }
+                }
             }
 
             div {
@@ -297,8 +352,12 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                         if let Some((w, h)) = bridge_size(&bridge.read()) {
                             app.set_viewport_size(w, h);
                         }
-                        if let Err(err) = app.pick_at(coords.x, coords.y) {
-                            app.status_message = format!("Pick error: {err}");
+                        if app.authoring.active_tool == AuthoringTool::Select {
+                            if let Err(err) = app.pick_at(coords.x, coords.y) {
+                                app.status_message = format!("Pick error: {err}");
+                            }
+                        } else if let Err(err) = app.handle_viewport_pixel_click(coords.x, coords.y) {
+                            app.status_message = format!("Authoring error: {err}");
                         }
                         sync_bridge(&bridge.read(), &app);
                     }
@@ -396,5 +455,41 @@ fn seg_btn_class(active: bool) -> &'static str {
         "seg-btn seg-btn-active"
     } else {
         "seg-btn"
+    }
+}
+
+fn authoring_status_label(
+    tool: AuthoringTool,
+    pending_start: Option<[f64; 3]>,
+    last_measure: Option<MeasureResult>,
+) -> Option<String> {
+    match tool {
+        AuthoringTool::Select => None,
+        AuthoringTool::DrawWall => Some(if pending_start.is_some() {
+            "TOOL: WALL · Click end point".to_owned()
+        } else {
+            "TOOL: WALL · Click start point".to_owned()
+        }),
+        AuthoringTool::PlaceColumn => Some("TOOL: COLUMN · Click to place".to_owned()),
+        AuthoringTool::PlaceBeam => Some("TOOL: BEAM · Click to place".to_owned()),
+        AuthoringTool::PlaceDoor => Some("TOOL: DOOR · Click to place".to_owned()),
+        AuthoringTool::PlaceWindow => Some("TOOL: WINDOW · Click to place".to_owned()),
+        AuthoringTool::Measure => {
+            if pending_start.is_some() {
+                Some("TOOL: MEASURE · Click end point".to_owned())
+            } else if let Some(measure) = last_measure {
+                Some(format!(
+                    "TOOL: MEASURE · {:.3} m (horiz {:.3} m)",
+                    measure.distance_m, measure.horizontal_m
+                ))
+            } else {
+                Some("TOOL: MEASURE · Click start point".to_owned())
+            }
+        }
+        AuthoringTool::Move => Some(if pending_start.is_some() {
+            "TOOL: MOVE · Click target point".to_owned()
+        } else {
+            "TOOL: MOVE · Click base point".to_owned()
+        }),
     }
 }

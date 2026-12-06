@@ -359,16 +359,12 @@
 
 /* Segmented Controls & Floating Viewport HUD */
 .viewport-top-hud {
-  position: absolute;
-  top: 10px;
-  left: 10px;
-  right: 10px;
-  z-index: 4;
   display: flex;
   flex-direction: row;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  width: 100%;
   pointer-events: none;
 }
 
@@ -413,6 +409,37 @@
 .seg-btn-active:hover {
   background-color: var(--accent-hover);
   color: #ffffff;
+}
+
+.seg-btn-cancel {
+  color: var(--danger);
+  font-weight: 600;
+  border-left: 1px solid var(--border-subtle);
+  border-radius: 0 6px 6px 0;
+  margin-left: 2px;
+  padding-left: 9px;
+}
+
+.seg-btn-cancel:hover {
+  background-color: var(--danger-soft);
+  color: var(--danger);
+}
+
+.authoring-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-hud);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--shadow-hud);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  pointer-events: auto;
 }
 
 .viewport-bottom-left-hud {
@@ -805,6 +832,35 @@
 
 .num-col {
   text-align: right;
+}
+
+.boq-search-input {
+  width: 220px;
+  padding: 4px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+}
+
+.boq-search-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.boq-clear-btn {
+  padding: 3px 8px;
+  font-size: 11px;
+}
+
+.boq-virtual-row {
+  height: 32px;
+}
+
+.studio-table tbody tr.virtual-spacer-row:hover {
+  background-color: transparent;
 }
 
 /* Plan Sheet Framing */

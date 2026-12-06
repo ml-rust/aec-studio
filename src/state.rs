@@ -1327,7 +1327,7 @@ impl AppState {
         Ok(next)
     }
 
-    fn lowest_level_datum(&self) -> Option<(NodeId, f64)> {
+    pub(crate) fn lowest_level_datum(&self) -> Option<(NodeId, f64)> {
         let mut best: Option<(NodeId, f64)> = None;
         for node in self.bus.graph().nodes().values() {
             if let NodePayload::Level { elevation_m, .. } = node.payload

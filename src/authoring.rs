@@ -6,6 +6,7 @@ use aecr_pig::{
     ActorId, MeasureResult, NodeId, NodePayload, PlaceInstanceSpec, SnapCandidate, SnapEngine,
     SnapMask, SnapQuery, measure_between, move_nodes,
 };
+use aecr_view::Ray3;
 
 use crate::error::AppError;
 use crate::state::AppState;
@@ -125,7 +126,84 @@ impl Default for AuthoringSession {
     }
 }
 
+/// Intersects a world-space [`Ray3`] with the horizontal work plane `z = plane_z_m`.
+///
+/// Returns `None` when the ray is parallel to the plane (`|dz| < 1e-9`), intersects behind the
+/// ray origin (`t < 0`), or any coordinate is non-finite.
+#[must_use]
+pub fn ray_intersect_z_plane(ray: &Ray3, plane_z_m: f64) -> Option<[f64; 3]> {
+    if !plane_z_m.is_finite()
+        || !ray.origin.iter().all(|v| v.is_finite())
+        || !ray.direction.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let dz = ray.direction[2];
+    if dz.abs() < 1e-9 {
+        return None;
+    }
+    let t = (plane_z_m - ray.origin[2]) / dz;
+    if !t.is_finite() || t < 0.0 {
+        return None;
+    }
+    let hit = [
+        ray.origin[0] + t * ray.direction[0],
+        ray.origin[1] + t * ray.direction[1],
+        plane_z_m,
+    ];
+    hit.iter().all(|v| v.is_finite()).then_some(hit)
+}
+
 impl AppState {
+    /// Returns the active horizontal work-plane elevation `z` in meters.
+    ///
+    /// Uses the currently selected `Level` datum elevation when a level is selected, otherwise
+    /// falls back to the lowest `Level` datum in the graph, or `0.0` when no level exists.
+    #[must_use]
+    pub fn active_level_z_m(&self) -> f64 {
+        for &id in &self.selected {
+            if let Some(node) = self.bus.graph().get(id)
+                && let NodePayload::Level { elevation_m, .. } = node.payload
+                && elevation_m.is_finite()
+            {
+                return elevation_m;
+            }
+        }
+        self.lowest_level_datum().map_or(0.0, |(_, z)| z)
+    }
+
+    /// Dispatches a viewport pointer click at pixel `(x_px, y_px)` under the active [`AuthoringTool`].
+    ///
+    /// In [`AuthoringTool::Select`] mode, performs BVH ray-picking selection via [`Self::pick_at`].
+    /// In all other authoring modes, casts `camera.screen_to_world_ray`, intersects the active
+    /// horizontal work plane (`z = self.active_level_z_m()`), and forwards the hit point to
+    /// [`Self::handle_viewport_world_click`].
+    pub fn handle_viewport_pixel_click(
+        &mut self,
+        x_px: f64,
+        y_px: f64,
+    ) -> Result<String, AppError> {
+        if self.authoring.active_tool == AuthoringTool::Select {
+            let _ = self.pick_at(x_px, y_px)?;
+            return Ok(self.status_message.clone());
+        }
+
+        let (w, h) = self.viewport_size;
+        let ray = self.camera.screen_to_world_ray(
+            x_px,
+            y_px,
+            f64::from(w.max(1)),
+            f64::from(h.max(1)),
+        )?;
+        let plane_z = self.active_level_z_m();
+        let hit = ray_intersect_z_plane(&ray, plane_z).ok_or_else(|| {
+            AppError::InvalidInput(format!(
+                "viewport ray does not intersect work plane z = {plane_z:.2} m"
+            ))
+        })?;
+        self.handle_viewport_world_click(hit)
+    }
+
     /// Activates `tool`, clears any pending two-click anchor, and updates the status message.
     pub fn set_authoring_tool(&mut self, tool: AuthoringTool) {
         self.authoring.active_tool = tool;
@@ -493,6 +571,70 @@ mod tests {
         state.cancel_authoring_tool();
         assert_eq!(state.authoring.active_tool, AuthoringTool::Select);
         assert_eq!(state.authoring.pending_start, None);
+        Ok(())
+    }
+
+    #[test]
+    fn ray_intersect_z_plane_handles_hits_elevated_planes_and_misses() -> Result<(), AppError> {
+        use aecr_view::Ray3;
+
+        use super::ray_intersect_z_plane;
+
+        // Downward diagonal ray from (2, 3, 4) toward (6, 3, 0).
+        let ray = Ray3::new([2.0, 3.0, 4.0], [1.0, 0.0, -1.0])?;
+        let hit_ground = ray_intersect_z_plane(&ray, 0.0);
+        let Some(p0) = hit_ground else {
+            return Err(AppError::InvalidInput("expected hit on z=0".to_owned()));
+        };
+        assert!((p0[0] - 6.0).abs() < 1e-9);
+        assert!((p0[1] - 3.0).abs() < 1e-9);
+        assert!((p0[2] - 0.0).abs() < 1e-9);
+
+        // Elevated work plane z = 2.5 m -> hit at (3.5, 3.0, 2.5).
+        let Some(p_elev) = ray_intersect_z_plane(&ray, 2.5) else {
+            return Err(AppError::InvalidInput("expected hit on z=2.5".to_owned()));
+        };
+        assert!((p_elev[0] - 3.5).abs() < 1e-9);
+        assert!((p_elev[1] - 3.0).abs() < 1e-9);
+        assert!((p_elev[2] - 2.5).abs() < 1e-9);
+
+        // Plane above downward ray origin (t < 0) returns None.
+        assert_eq!(ray_intersect_z_plane(&ray, 10.0), None);
+
+        // Horizontal ray parallel to work plane returns None.
+        let horizontal = Ray3::new([0.0, 0.0, 2.0], [1.0, 0.0, 0.0])?;
+        assert_eq!(ray_intersect_z_plane(&horizontal, 0.0), None);
+
+        // Non-finite plane elevation returns None.
+        assert_eq!(ray_intersect_z_plane(&ray, f64::NAN), None);
+        Ok(())
+    }
+
+    #[test]
+    fn pixel_click_draw_wall_places_wall_on_active_work_plane() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        state.authoring.snap_tolerance_m = 0.0;
+        state.set_viewport_size(960, 600);
+        let before_count = state.bus.graph().nodes().len();
+        assert!((state.active_level_z_m() - 0.0).abs() < 1e-9);
+
+        state.set_authoring_tool(AuthoringTool::DrawWall);
+        let first = state.handle_viewport_pixel_click(380.0, 320.0)?;
+        assert!(first.contains("start set"));
+        let Some(start) = state.authoring.pending_start else {
+            return Err(AppError::InvalidInput(
+                "expected pending_start after first pixel click".to_owned(),
+            ));
+        };
+        assert!((start[2] - 0.0).abs() < 1e-9);
+
+        let second = state.handle_viewport_pixel_click(580.0, 320.0)?;
+        assert!(second.contains("Created wall"));
+        assert_eq!(state.authoring.pending_start, None);
+        assert_eq!(state.bus.graph().nodes().len(), before_count + 1);
+
+        state.undo()?;
+        assert_eq!(state.bus.graph().nodes().len(), before_count);
         Ok(())
     }
 }
