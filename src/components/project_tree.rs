@@ -1,67 +1,128 @@
-//! Stacked floating Model Tree card grouping PIG elements by `NodeKind` with `OverlayState` badges.
+//! Hierarchical Model Browser tree grouping PIG elements by `Level -> Category -> Element`,
+//! with `Datums` collapsed by default and zero `OK` badge spam.
 
-use aecr_pig::NodeKind;
+use std::collections::{BTreeMap, BTreeSet};
+
+use aecr_pig::{NodeId, NodeKind, NodePayload, PigNode};
 use aecr_view::OverlayState;
 use dioxus_native::prelude::*;
 
 use crate::state::AppState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
-/// Hierarchical element browser card grouped by [`NodeKind`].
+/// Hierarchical `Level -> Category -> Element` browser inside the Left Browser `Model` tab.
 #[component]
 pub fn ProjectTree() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let mut datums_expanded = use_signal(|| false);
 
-    let (grouped, selected, overlay_map) = {
+    let (levels_grouped, datums, selected, overlay_map) = {
         let app = state.read();
+        let mut by_level: BTreeMap<&'static str, BTreeMap<&'static str, Vec<PigNode>>> =
+            BTreeMap::new();
+        let mut datum_nodes = Vec::new();
+
+        for node in app.bus.graph().nodes().values() {
+            if matches!(node.kind, NodeKind::Datum | NodeKind::Parameter) {
+                datum_nodes.push(node.clone());
+                continue;
+            }
+            let level_label = infer_level_label(node);
+            let category_label = infer_category_label(node);
+            by_level
+                .entry(level_label)
+                .or_default()
+                .entry(category_label)
+                .or_default()
+                .push(node.clone());
+        }
+
         (
-            app.nodes_grouped_by_kind(),
+            by_level,
+            datum_nodes,
             app.selected.clone(),
             app.overlay_states.clone(),
         )
     };
-    let total_nodes: usize = grouped.values().map(Vec::len).sum();
+
+    let show_datums = *datums_expanded.read();
+    let datum_count = datums.len();
+
+    // Canonical monotonic bottom-up architectural order.
+    let level_order = ["Level 01", "Level 02", "Level 03", "Roof", "Core & Site"];
 
     rsx! {
-        section { class: "studio-card tree-card",
-            div { class: "card-header",
-                div { class: "card-title-group",
-                    span { class: "drag-grip", "⋮⋮" }
-                    span { class: "card-title", "Model Tree" }
+        div { class: "model-tree-list",
+            for level_name in level_order {
+                if let Some(categories) = levels_grouped.get(level_name) {
+                    {
+                        let count: usize = categories.values().map(Vec::len).sum();
+                        let has_sel = categories
+                            .values()
+                            .flatten()
+                            .any(|n| selected.contains(&n.id));
+                        rsx! {
+                            div { key: "lvl-{level_name}", class: "tree-level-block",
+                                div {
+                                    class: if has_sel {
+                                        "tree-level-header tree-level-active"
+                                    } else {
+                                        "tree-level-header"
+                                    },
+                                    span { class: "tree-chevron", "▾" }
+                                    span { class: "tree-level-title", "{level_name}" }
+                                    span { class: "tree-count tabular-nums", "{count}" }
+                                }
+                                for (cat_name, nodes) in categories {
+                                    {render_category_group(
+                                        level_name,
+                                        cat_name,
+                                        nodes,
+                                        &selected,
+                                        &overlay_map,
+                                        state,
+                                        bridge,
+                                    )}
+                                }
+                            }
+                        }
+                    }
                 }
-                span { class: "pill-badge badge-muted tabular-nums", "{total_nodes}" }
             }
-            div { class: "card-scroll",
-                for (kind, nodes) in grouped {
-                    div { key: "{kind:?}",
-                        div { class: "tree-group-header", "{kind_label(kind)}" }
-                        for node in nodes {
-                            {
-                                let id = node.id;
-                                let is_selected = selected.contains(&id);
-                                let overlay = overlay_map
-                                    .get(&id)
-                                    .copied()
-                                    .unwrap_or(OverlayState::Unchanged);
-                                let row_class = if is_selected {
-                                    "tree-row tree-row-selected"
-                                } else {
-                                    "tree-row"
-                                };
-                                let (badge_class, badge_text) = overlay_badge(overlay);
-                                rsx! {
-                                    div {
-                                        key: "{id.get()}",
-                                        class: "{row_class}",
-                                        onclick: move |_| {
-                                            let mut app = state.write();
-                                            app.select_node(Some(id));
-                                            sync_bridge(&bridge.read(), &app);
-                                        },
-                                        span { class: "tree-row-name", "{node.name}" }
-                                        span { class: "pill-badge {badge_class}", "{badge_text}" }
-                                    }
+
+            div { class: "tree-level-block",
+                button {
+                    class: "tree-level-header tree-level-toggle",
+                    r#type: "button",
+                    onclick: move |_| {
+                        let next = !*datums_expanded.read();
+                        datums_expanded.set(next);
+                    },
+                    span { class: "tree-chevron", if show_datums { "▾" } else { "▸" } }
+                    span { class: "tree-level-title", "Datums & Grids" }
+                    span { class: "tree-count tabular-nums", "{datum_count}" }
+                }
+                if show_datums {
+                    for node in datums {
+                        {
+                            let id = node.id;
+                            let is_selected = selected.contains(&id);
+                            let row_class = if is_selected {
+                                "tree-row tree-row-indent tree-row-selected"
+                            } else {
+                                "tree-row tree-row-indent"
+                            };
+                            rsx! {
+                                div {
+                                    key: "datum-{id.get()}",
+                                    class: "{row_class}",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        app.select_node(Some(id));
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    span { class: "tree-row-name", "{node.name}" }
                                 }
                             }
                         }
@@ -72,25 +133,132 @@ pub fn ProjectTree() -> Element {
     }
 }
 
-fn kind_label(kind: NodeKind) -> &'static str {
-    match kind {
-        NodeKind::Datum => "Datums",
-        NodeKind::Parameter => "Parameters",
-        NodeKind::SketchConstraint => "Constraints",
-        NodeKind::SolidFeature => "Solids",
-        NodeKind::Assembly => "Assemblies",
-        NodeKind::Opening => "Openings",
-        NodeKind::Space => "Spaces",
+fn render_category_group(
+    level_name: &'static str,
+    cat_name: &'static str,
+    nodes: &[PigNode],
+    selected: &BTreeSet<NodeId>,
+    overlay_map: &BTreeMap<NodeId, OverlayState>,
+    mut state: Signal<AppState>,
+    bridge: CopyValue<SharedViewportBridge>,
+) -> Element {
+    // Keep the tree compact and scannable: show selected item + up to 4 items per category,
+    // with a clean "+N more" summary when a storey has 12 columns.
+    let mut visible: Vec<PigNode> = Vec::new();
+    for node in nodes {
+        if selected.contains(&node.id) {
+            visible.push(node.clone());
+        }
+    }
+    for node in nodes {
+        if visible.len() >= 4 {
+            break;
+        }
+        if !visible.iter().any(|v| v.id == node.id) {
+            visible.push(node.clone());
+        }
+    }
+    visible.sort_by(|a, b| a.name.cmp(&b.name));
+    let hidden_count = nodes.len().saturating_sub(visible.len());
+
+    rsx! {
+        div { key: "cat-{level_name}-{cat_name}", class: "tree-cat-block",
+            div { class: "tree-cat-header",
+                span { "{cat_name}" }
+                span { class: "tree-count tabular-nums", "{nodes.len()}" }
+            }
+            for node in visible {
+                {
+                    let id = node.id;
+                    let is_selected = selected.contains(&id);
+                    let overlay = overlay_map
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(OverlayState::Unchanged);
+                    let row_class = if is_selected {
+                        "tree-row tree-row-indent tree-row-selected"
+                    } else {
+                        "tree-row tree-row-indent"
+                    };
+                    let badge = non_ok_badge(overlay);
+                    rsx! {
+                        div {
+                            key: "node-{id.get()}",
+                            class: "{row_class}",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.select_node(Some(id));
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            span { class: "tree-row-name", "{node.name}" }
+                            if let Some((badge_class, badge_text)) = badge {
+                                span { class: "pill-badge {badge_class}", "{badge_text}" }
+                            }
+                        }
+                    }
+                }
+            }
+            if hidden_count > 0 {
+                div { class: "tree-more-hint tabular-nums", "+{hidden_count} more {cat_name}" }
+            }
+        }
     }
 }
 
-fn overlay_badge(state: OverlayState) -> (&'static str, &'static str) {
+fn infer_level_label(node: &PigNode) -> &'static str {
+    let lower = node.name.to_ascii_lowercase();
+    if lower.contains("core") {
+        return "Core & Site";
+    }
+    if lower.contains("roof") || lower.contains("b-4") {
+        return "Roof";
+    }
+    if lower.contains("level 03") || lower.contains("c-3") || lower.contains("b-3") {
+        return "Level 03";
+    }
+    if lower.contains("level 02") || lower.contains("c-2") || lower.contains("b-2") {
+        return "Level 02";
+    }
+    if lower.contains("level 01") || lower.contains("c-1") || lower.contains("b-1") {
+        return "Level 01";
+    }
+    match &node.payload {
+        NodePayload::BoxSolid { origin, .. } | NodePayload::CylinderSolid { origin, .. } => {
+            if origin[2] >= 10.0 {
+                "Roof"
+            } else if origin[2] >= 6.5 {
+                "Level 03"
+            } else if origin[2] >= 3.0 {
+                "Level 02"
+            } else {
+                "Level 01"
+            }
+        }
+        _ => "Level 01",
+    }
+}
+
+fn infer_category_label(node: &PigNode) -> &'static str {
+    let lower = node.name.to_ascii_lowercase();
+    if lower.contains("col") {
+        "Columns"
+    } else if lower.contains("beam") {
+        "Beams"
+    } else if lower.contains("slab") {
+        "Slabs"
+    } else if lower.contains("wall") {
+        "Walls"
+    } else {
+        "Elements"
+    }
+}
+
+fn non_ok_badge(state: OverlayState) -> Option<(&'static str, &'static str)> {
     match state {
-        OverlayState::Unchanged => ("badge-muted", "OK"),
-        OverlayState::Added => ("badge-success", "ADD"),
-        OverlayState::Modified => ("badge-warning", "MOD"),
-        OverlayState::Deleted => ("badge-danger", "DEL"),
-        OverlayState::Selected => ("badge-accent", "SEL"),
-        OverlayState::FailingCheck => ("badge-danger", "FAIL"),
+        OverlayState::Unchanged | OverlayState::Selected => None,
+        OverlayState::Added => Some(("badge-success", "ADD")),
+        OverlayState::Modified => Some(("badge-warning", "MOD")),
+        OverlayState::Deleted => Some(("badge-danger", "DEL")),
+        OverlayState::FailingCheck => Some(("badge-danger", "FAIL")),
     }
 }

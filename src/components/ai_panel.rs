@@ -23,38 +23,42 @@ pub fn AiPanel() -> Element {
     let mut json_input = use_signal(String::new);
 
     let tool_count = live_studio_mcp_tools().len();
-    let (groups, ai_log, endpoint_header) = {
+    let (groups, ai_log, model_name) = {
         let app = state.read();
         let recent_log: Vec<_> = app.ai_log.iter().rev().take(8).cloned().collect();
         (
             app.diff_session.groups().to_vec(),
             recent_log,
-            format!(
-                "Endpoint: {} · Model: {}",
-                app.ai_endpoint.base_url, app.ai_endpoint.model
-            ),
+            app.ai_endpoint.model.clone(),
         )
     };
     let has_accepted = groups
         .iter()
         .any(|g| g.status == DiffReviewStatus::Accepted);
     let is_busy = *ai_busy.read();
+    let prompt_empty = prompt_input.read().is_empty();
+    let json_empty = json_input.read().is_empty();
 
     rsx! {
         div { class: "ai-panel",
             div { class: "ai-toolbar",
-                span { class: "badge badge-selected", "Sovereign AI" }
-                span { class: "inspector-field-label", "{endpoint_header}" }
+                span { class: "pill-badge badge-success", "Sovereign AI · Connected" }
+                span { class: "inspector-field-label", "Model: {model_name}" }
             }
 
             div { class: "ai-json-row",
-                input {
-                    class: "command-input",
-                    r#type: "text",
-                    placeholder: PROMPT_PLACEHOLDER,
-                    disabled: is_busy,
-                    value: "{prompt_input}",
-                    oninput: move |evt| prompt_input.set(evt.value()),
+                div { class: "ai-input-wrap",
+                    input {
+                        class: "command-input",
+                        r#type: "text",
+                        placeholder: PROMPT_PLACEHOLDER,
+                        disabled: is_busy,
+                        value: "{prompt_input}",
+                        oninput: move |evt| prompt_input.set(evt.value()),
+                    }
+                    if prompt_empty {
+                        span { class: "ai-input-placeholder", "{PROMPT_PLACEHOLDER}" }
+                    }
                 }
                 button {
                     class: "btn btn-active",
@@ -143,12 +147,17 @@ pub fn AiPanel() -> Element {
             }
 
             div { class: "ai-json-row",
-                input {
-                    class: "command-input",
-                    r#type: "text",
-                    placeholder: JSON_PLACEHOLDER,
-                    value: "{json_input}",
-                    oninput: move |evt| json_input.set(evt.value()),
+                div { class: "ai-input-wrap",
+                    input {
+                        class: "command-input",
+                        r#type: "text",
+                        placeholder: JSON_PLACEHOLDER,
+                        value: "{json_input}",
+                        oninput: move |evt| json_input.set(evt.value()),
+                    }
+                    if json_empty {
+                        span { class: "ai-input-placeholder", "{JSON_PLACEHOLDER}" }
+                    }
                 }
                 button {
                     class: "btn btn-active",

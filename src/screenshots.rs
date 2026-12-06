@@ -1,5 +1,7 @@
-//! Pure-Rust headless screenshot capture for `AECR Studio` via `DioxusDocument`,
+//! Pure-Rust headless screenshot capture for `AEC Studio` via `DioxusDocument`,
 //! `blitz-paint`, `anyrender_vello_cpu`, and `png`.
+//!
+//! Captures the two-part 12-shot zero-overlap suite across Dark and Light themes (`24 PNGs`).
 
 use std::path::{Path, PathBuf};
 
@@ -10,9 +12,10 @@ use blitz_traits::shell::{ColorScheme, Viewport};
 use dioxus_native::prelude::VirtualDom;
 use dioxus_native::{DioxusDocument, DocumentConfig};
 
+use crate::authoring::AuthoringTool;
 use crate::components::{StudioRoot, StudioRootProps};
 use crate::error::AppError;
-use crate::state::{StudioView, ThemeMode};
+use crate::state::{BottomDrawerTab, BrowserTab, InspectorTab, StudioView, ThemeMode};
 
 /// Default logical width in pixels for studio documentation screenshots.
 pub const DEFAULT_SHOT_WIDTH: u32 = 1440;
@@ -20,7 +23,7 @@ pub const DEFAULT_SHOT_WIDTH: u32 = 1440;
 /// Default logical height in pixels for studio documentation screenshots.
 pub const DEFAULT_SHOT_HEIGHT: u32 = 900;
 
-/// Declarative specification for a single headless `AECR Studio` screenshot.
+/// Declarative specification for a single headless `AEC Studio` screenshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenshotSpec {
     /// File stem (without `.png`) under `<out_dir>/<theme>/<slug>.png`.
@@ -33,37 +36,195 @@ pub struct ScreenshotSpec {
     pub width: u32,
     /// Output image height in physical pixels.
     pub height: u32,
-    /// Whether the `Cmd+K` command palette modal overlay is open during capture.
+    /// Whether the `Ctrl+K` command palette modal overlay is open during capture.
     pub open_command_palette: bool,
+    /// Active authoring tool preset (`Select` by default).
+    pub tool: AuthoringTool,
+    /// Whether to seed an active `pending_start` anchor for live authoring ghost preview.
+    pub seed_authoring_ghost: bool,
+    /// Whether the `[Model | Analysis]` FEA overlay is enabled.
+    pub analysis_overlay: bool,
+    /// Initial Left Browser tab (`Model | Views | Coord`).
+    pub browser_tab: BrowserTab,
+    /// Initial Right Inspector tab (`Properties | Results | Meta`).
+    pub inspector_tab: InspectorTab,
+    /// Optional collapsible bottom drawer tab (`None` = closed).
+    pub bottom_drawer: Option<BottomDrawerTab>,
+    /// Whether side-by-side multi-view split (`Level 02 Plan` + `3D Structure`) is enabled.
+    pub multiview_split: bool,
+    /// Whether the 3D section box cut is active.
+    pub section_cut: bool,
+    /// Optional element name to select before capture (e.g. `"Beam B-204"`).
+    pub selected_name: Option<&'static str>,
 }
 
-/// Returns the default matrix of 8 `AECR Studio` presets across both `Dark` and `Light`
-/// themes at `1440 x 900` (16 PNGs total).
+impl ScreenshotSpec {
+    /// Constructs a baseline `ScreenshotSpec` at `width x height` with default panel states.
+    #[must_use]
+    pub const fn new(
+        slug: &'static str,
+        view: StudioView,
+        theme: ThemeMode,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        Self {
+            slug,
+            view,
+            theme,
+            width,
+            height,
+            open_command_palette: false,
+            tool: AuthoringTool::Select,
+            seed_authoring_ghost: false,
+            analysis_overlay: false,
+            browser_tab: BrowserTab::Model,
+            inspector_tab: InspectorTab::Properties,
+            bottom_drawer: None,
+            multiview_split: false,
+            section_cut: false,
+            selected_name: None,
+        }
+    }
+}
+
+/// Returns the two-part 12-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
+/// themes at `1440 x 900` (`24 PNGs` total).
 #[must_use]
 pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
-    const VIEWS: &[(&str, StudioView, bool)] = &[
-        ("studio-3d-model", StudioView::Model3D, false),
-        ("studio-2d-sheet", StudioView::PlanSheet2D, false),
-        ("studio-5d-boq", StudioView::CostBoq5D, false),
-        ("studio-code-audit", StudioView::CodeAudit, false),
-        ("studio-ai-diff", StudioView::AiDiff, false),
-        ("studio-sync-cde", StudioView::SyncCde, false),
-        ("studio-clash-coord", StudioView::ClashCoord, false),
-        ("studio-command-palette", StudioView::Model3D, true),
-    ];
-
-    let mut shots = Vec::with_capacity(VIEWS.len() * 2);
+    let mut shots = Vec::with_capacity(24);
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
-        for &(slug, view, open_command_palette) in VIEWS {
-            shots.push(ScreenshotSpec {
-                slug,
-                view,
-                theme,
-                width: DEFAULT_SHOT_WIDTH,
-                height: DEFAULT_SHOT_HEIGHT,
-                open_command_palette,
-            });
-        }
+        // Part 1 (Hero — 6 shots)
+        let mut beam = ScreenshotSpec::new(
+            "studio-authoring-beam",
+            StudioView::Model3D,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        beam.tool = AuthoringTool::PlaceBeam;
+        beam.seed_authoring_ghost = true;
+        beam.browser_tab = BrowserTab::Model;
+        shots.push(beam);
+
+        let mut fea = ScreenshotSpec::new(
+            "studio-fea-results",
+            StudioView::Model3D,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        fea.analysis_overlay = true;
+        fea.inspector_tab = InspectorTab::Results;
+        fea.bottom_drawer = Some(BottomDrawerTab::AnalysisResults);
+        fea.selected_name = Some("Beam B-204");
+        shots.push(fea);
+
+        let mut sheet = ScreenshotSpec::new(
+            "studio-2d-sheet",
+            StudioView::PlanSheet2D,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        sheet.browser_tab = BrowserTab::Views;
+        shots.push(sheet);
+
+        let mut boq = ScreenshotSpec::new(
+            "studio-5d-boq-bbs",
+            StudioView::CostBoq5D,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        boq.browser_tab = BrowserTab::Views;
+        shots.push(boq);
+
+        let mut clash = ScreenshotSpec::new(
+            "studio-clash-coord",
+            StudioView::ClashCoord,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        clash.browser_tab = BrowserTab::Coord;
+        shots.push(clash);
+
+        let mut diff = ScreenshotSpec::new(
+            "studio-spatial-diff",
+            StudioView::AiDiff,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        diff.browser_tab = BrowserTab::Coord;
+        shots.push(diff);
+
+        // Part 2 (Feature Coverage — 6 shots)
+        let mut split = ScreenshotSpec::new(
+            "studio-multiview-split",
+            StudioView::Model3D,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        split.multiview_split = true;
+        split.browser_tab = BrowserTab::Views;
+        shots.push(split);
+
+        let mut section = ScreenshotSpec::new(
+            "studio-section-cut",
+            StudioView::Model3D,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        section.section_cut = true;
+        section.browser_tab = BrowserTab::Views;
+        section.inspector_tab = InspectorTab::Properties;
+        shots.push(section);
+
+        let mut audit = ScreenshotSpec::new(
+            "studio-code-audit",
+            StudioView::CodeAudit,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        audit.browser_tab = BrowserTab::Views;
+        shots.push(audit);
+
+        let mut props = ScreenshotSpec::new(
+            "studio-properties-inspector",
+            StudioView::Model3D,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        props.browser_tab = BrowserTab::Model;
+        props.inspector_tab = InspectorTab::Properties;
+        shots.push(props);
+
+        let mut cde = ScreenshotSpec::new(
+            "studio-sync-cde",
+            StudioView::SyncCde,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        cde.browser_tab = BrowserTab::Coord;
+        shots.push(cde);
+
+        let mut palette = ScreenshotSpec::new(
+            "studio-command-palette",
+            StudioView::Model3D,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        palette.open_command_palette = true;
+        palette.browser_tab = BrowserTab::Model;
+        shots.push(palette);
     }
     shots
 }
@@ -94,6 +255,15 @@ pub fn render_shot_rgba8(spec: &ScreenshotSpec) -> Result<Vec<u8>, AppError> {
             initial_view: spec.view,
             initial_theme: spec.theme,
             open_command_palette: spec.open_command_palette,
+            initial_tool: spec.tool,
+            seed_authoring_ghost: spec.seed_authoring_ghost,
+            initial_analysis_overlay: spec.analysis_overlay,
+            initial_browser_tab: spec.browser_tab,
+            initial_inspector_tab: spec.inspector_tab,
+            initial_bottom_drawer: spec.bottom_drawer,
+            initial_multiview_split: spec.multiview_split,
+            initial_section_cut: spec.section_cut,
+            initial_selected_name: spec.selected_name,
         },
     );
 
@@ -201,35 +371,49 @@ mod tests {
     use crate::state::{StudioView, ThemeMode};
 
     #[test]
-    fn default_studio_shots_covers_eight_views_in_both_themes() {
+    fn default_studio_shots_covers_twelve_views_in_both_themes() {
         let shots = default_studio_shots();
-        assert_eq!(shots.len(), 16);
+        assert_eq!(shots.len(), 24);
         let dark_count = shots.iter().filter(|s| s.theme == ThemeMode::Dark).count();
         let light_count = shots.iter().filter(|s| s.theme == ThemeMode::Light).count();
-        assert_eq!(dark_count, 8);
-        assert_eq!(light_count, 8);
+        assert_eq!(dark_count, 12);
+        assert_eq!(light_count, 12);
+
+        let dark_slugs: HashSet<&str> = shots
+            .iter()
+            .filter(|s| s.theme == ThemeMode::Dark)
+            .map(|s| s.slug)
+            .collect();
+        assert_eq!(dark_slugs.len(), 12);
+        assert!(dark_slugs.contains("studio-authoring-beam"));
+        assert!(dark_slugs.contains("studio-fea-results"));
+        assert!(dark_slugs.contains("studio-2d-sheet"));
+        assert!(dark_slugs.contains("studio-5d-boq-bbs"));
+        assert!(dark_slugs.contains("studio-clash-coord"));
+        assert!(dark_slugs.contains("studio-spatial-diff"));
+        assert!(dark_slugs.contains("studio-multiview-split"));
+        assert!(dark_slugs.contains("studio-section-cut"));
+        assert!(dark_slugs.contains("studio-code-audit"));
+        assert!(dark_slugs.contains("studio-properties-inspector"));
+        assert!(dark_slugs.contains("studio-sync-cde"));
+        assert!(dark_slugs.contains("studio-command-palette"));
+
         let palette_shots = shots
             .iter()
             .filter(|s| s.slug == "studio-command-palette" && s.open_command_palette)
             .count();
         assert_eq!(palette_shots, 2);
-        let clash_shots = shots
-            .iter()
-            .filter(|s| s.slug == "studio-clash-coord" && s.view == StudioView::ClashCoord)
-            .count();
-        assert_eq!(clash_shots, 2);
     }
 
     #[test]
     fn renders_studio_shot_png_headlessly() -> Result<(), AppError> {
-        let spec = ScreenshotSpec {
-            slug: "studio-3d-model",
-            view: StudioView::Model3D,
-            theme: ThemeMode::Dark,
-            width: 640,
-            height: 400,
-            open_command_palette: false,
-        };
+        let spec = ScreenshotSpec::new(
+            "studio-properties-inspector",
+            StudioView::Model3D,
+            ThemeMode::Dark,
+            640,
+            400,
+        );
 
         let rgba = render_shot_rgba8(&spec)?;
         assert_eq!(rgba.len(), 640 * 400 * 4);

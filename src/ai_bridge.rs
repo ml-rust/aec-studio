@@ -263,7 +263,7 @@ mod tests {
                 limit: 20,
             },
         )?;
-        assert!(bbox_json.contains("Ground Slab"));
+        assert!(bbox_json.contains("Level 01 Slab"));
         assert_eq!(state.ai_log.len(), 2);
 
         let rate_json = run_ai_tool_call(
@@ -289,7 +289,7 @@ mod tests {
         let initial_groups = state.diff_session.groups().len();
         let prev_scene_rev = state.scene_revision;
 
-        let new_id = NodeId(50);
+        let new_id = NodeId(500);
         let proposal = AiToolCall::ProposeCommands {
             group_label: "Add Mezzanine Pad".to_owned(),
             commands: vec![Command::UpsertNode {

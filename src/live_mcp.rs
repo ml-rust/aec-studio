@@ -891,7 +891,7 @@ mod tests {
         );
         assert_eq!(
             session.get("active_role").and_then(Value::as_str),
-            Some("ARCH")
+            Some("STRUCT")
         );
         assert_eq!(session.get("theme").and_then(Value::as_str), Some("dark"));
         assert_eq!(

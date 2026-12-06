@@ -1364,7 +1364,7 @@ mod tests {
             &mut state,
             r#"ai {"tool":"query_by_bbox","args":{"min":[-1,-1,-1],"max":[12,10,5],"limit":10}}"#,
         )?;
-        assert!(raw_ai_msg.contains("Ground Slab"));
+        assert!(raw_ai_msg.contains("Level 01 Slab"));
         assert_eq!(state.ai_log.len(), 3);
         Ok(())
     }
@@ -1530,12 +1530,12 @@ mod tests {
         )?;
         assert!(pub_msg.contains("Published 2 artifact(s) + transmittal.csv"));
 
-        let pdf_bytes = std::fs::read(publish_dir.join("A-101.pdf"))?;
-        let dxf_bytes = std::fs::read(publish_dir.join("A-101.dxf"))?;
+        let pdf_bytes = std::fs::read(publish_dir.join("S-101.pdf"))?;
+        let dxf_bytes = std::fs::read(publish_dir.join("S-101.dxf"))?;
         let csv_text = std::fs::read_to_string(publish_dir.join("transmittal.csv"))?;
         assert!(pdf_bytes.starts_with(b"%PDF-"));
         assert!(!dxf_bytes.is_empty());
-        assert!(csv_text.contains("A-101"));
+        assert!(csv_text.contains("S-101"));
 
         let _ = std::fs::remove_dir_all(&publish_dir);
         Ok(())

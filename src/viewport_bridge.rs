@@ -43,6 +43,8 @@ pub struct ViewportSnapshot {
     pub section_box: SectionBox,
     /// Whether `section_box` clipping is enabled.
     pub section_enabled: bool,
+    /// Whether FEA displacement/utilization color overlay is active.
+    pub analysis_overlay: bool,
     /// Active UI color theme driving viewport backdrop and grid palette.
     pub theme: ThemeMode,
     /// Monotonic counter bumped only when PIG geometry, nodes, or transforms change.
@@ -68,6 +70,7 @@ impl ViewportSnapshot {
             render_mode: state.render_mode,
             section_box: state.section_box,
             section_enabled: state.section_enabled,
+            analysis_overlay: state.analysis_overlay,
             theme: state.theme,
             geometry_revision: state.geometry_revision,
             overlay_revision: state.overlay_revision,
@@ -440,7 +443,11 @@ fn rasterize_cpu_scene(
         .iter()
         .enumerate()
         .map(|(idx, node_id)| {
-            architectural_material_color(&snap.snapshot, *node_id, idx, snap.theme)
+            if snap.analysis_overlay {
+                analysis_utilization_color(&snap.snapshot, *node_id, idx)
+            } else {
+                architectural_material_color(&snap.snapshot, *node_id, idx, snap.theme)
+            }
         })
         .collect();
 
@@ -960,6 +967,59 @@ fn overlay_state_color(state: u32, base_rgb: [f32; 3]) -> [f32; 3] {
     }
 }
 
+fn analysis_utilization_color(
+    snapshot: &PigSnapshot,
+    node_id: NodeId,
+    inst_idx: usize,
+) -> [f32; 3] {
+    let ratio: f32 = if let Some(node) = snapshot.nodes.get(&node_id) {
+        let lower = node.name.to_ascii_lowercase();
+        if node.name.contains("C-204") {
+            0.84
+        } else if lower.contains("beam") {
+            match &node.payload {
+                NodePayload::BoxSolid { origin, .. } => {
+                    ((origin[2] as f32) / 11.5).clamp(0.35, 0.88)
+                }
+                _ => 0.62,
+            }
+        } else if lower.contains("col") {
+            match &node.payload {
+                NodePayload::BoxSolid { origin, .. } => {
+                    (0.72 - (origin[2] as f32) * 0.045).clamp(0.28, 0.78)
+                }
+                _ => 0.50,
+            }
+        } else if lower.contains("slab") {
+            match &node.payload {
+                NodePayload::BoxSolid { origin, .. } => {
+                    ((origin[2] as f32) / 14.0).clamp(0.12, 0.68)
+                }
+                _ => 0.25,
+            }
+        } else {
+            0.30
+        }
+    } else {
+        ((inst_idx % 5) as f32) * 0.2
+    };
+    // Smooth engineering rainbow ramp: blue (0.0) -> cyan (0.33) -> green (0.55) -> amber (0.78) -> red (1.0).
+    let t = ratio.clamp(0.0, 1.0);
+    if t < 0.33 {
+        let k = t / 0.33;
+        mix3([0.145, 0.388, 0.922], [0.024, 0.714, 0.831], k)
+    } else if t < 0.60 {
+        let k = (t - 0.33) / 0.27;
+        mix3([0.024, 0.714, 0.831], [0.063, 0.725, 0.506], k)
+    } else if t < 0.82 {
+        let k = (t - 0.60) / 0.22;
+        mix3([0.063, 0.725, 0.506], [0.961, 0.620, 0.043], k)
+    } else {
+        let k = (t - 0.82) / 0.18;
+        mix3([0.961, 0.620, 0.043], [0.937, 0.267, 0.267], k)
+    }
+}
+
 fn draw_floor_grid(
     color_buf: &mut [u8],
     depth_buf: &mut [f32],
@@ -970,25 +1030,25 @@ fn draw_floor_grid(
 ) {
     let (minor_col, major_col, x_axis_col, y_axis_col) = match theme {
         ThemeMode::Dark => (
-            [30_u8, 41, 59, 235],   // #1e293b minor
-            [51_u8, 65, 85, 255],   // #334155 major
-            [220_u8, 82, 86, 235],  // subtle red X axis
-            [52_u8, 190, 136, 235], // subtle green Y axis
+            [30_u8, 41, 59, 92],    // subtle faded minor grid
+            [51_u8, 65, 85, 148],   // subtle major grid (6 m bays)
+            [220_u8, 82, 86, 150],  // muted red X axis
+            [52_u8, 190, 136, 150], // muted green Y axis
         ),
         ThemeMode::Light => (
-            [203_u8, 213, 225, 235], // #cbd5e1 minor
-            [148_u8, 163, 184, 255], // #94a3b8 major
-            [210_u8, 72, 76, 235],   // subtle red X axis
-            [32_u8, 158, 108, 235],  // subtle green Y axis
+            [186_u8, 198, 214, 96],  // subtle faded minor grid
+            [148_u8, 163, 184, 156], // subtle major grid
+            [210_u8, 72, 76, 145],   // muted red X axis
+            [32_u8, 158, 108, 145],  // muted green Y axis
         ),
     };
 
-    let min_coord = -10_i32;
-    let max_coord = 20_i32;
+    let min_coord = -6_i32;
+    let max_coord = 24_i32;
 
     for i in min_coord..=max_coord {
         let f = i as f32;
-        let is_major = i % 5 == 0;
+        let is_major = i % 6 == 0;
         let col_x = if i == 0 {
             y_axis_col
         } else if is_major {
@@ -1256,14 +1316,13 @@ mod tests {
         assert_eq!(widget.cpu_tessellation_count(), 2);
 
         // End-to-end headless paint via VelloCpuImageRenderer (renderer_specific_context == None).
-        let rgba = render_shot_rgba8(&ScreenshotSpec {
-            slug: "headless-viewport-paint",
-            view: StudioView::Model3D,
-            theme: ThemeMode::Dark,
-            width: 320,
-            height: 200,
-            open_command_palette: false,
-        })?;
+        let rgba = render_shot_rgba8(&ScreenshotSpec::new(
+            "headless-viewport-paint",
+            StudioView::Model3D,
+            ThemeMode::Dark,
+            320,
+            200,
+        ))?;
         assert_eq!(rgba.len(), 320 * 200 * 4);
         Ok(())
     }

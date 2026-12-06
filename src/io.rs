@@ -166,6 +166,9 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
     let graph = state.bus.graph();
     let cut_z = if state.world_bounds.is_empty() {
         1.2
+    } else if state.world_bounds.max[2] >= 7.0 {
+        // Cut cleanly through Level 02 columns and core shear wall.
+        4.8
     } else {
         (state.world_bounds.min[2] + 1.2)
             .min(0.5 * (state.world_bounds.min[2] + state.world_bounds.max[2]))
@@ -176,15 +179,15 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
         PaperOrientation::Landscape,
         DrawingScale::scale_1_100(),
         TitleBlockSpec {
-            project_title: "AECR STUDIO PAVILION".to_owned(),
-            drawing_title: "GROUND FLOOR PLAN".to_owned(),
-            drawing_no: "A-101".to_owned(),
+            project_title: "MERIDIAN OFFICE".to_owned(),
+            drawing_title: "LEVEL 02 FRAMING PLAN".to_owned(),
+            drawing_no: "S-101".to_owned(),
             revision: rev_label,
             authority: "AECR".to_owned(),
-            designer_name: "AECR STUDIO".to_owned(),
+            designer_name: "AEC STUDIO".to_owned(),
             designer_reg_no: "ISO-19650".to_owned(),
-            date_iso: "2026-12-05".to_owned(),
-            client_name: "OFFICE BLOCK".to_owned(),
+            date_iso: "2026-12-06".to_owned(),
+            client_name: "MERIDIAN HOLDINGS".to_owned(),
             sheet_index: "1 OF 1".to_owned(),
         },
     );
@@ -193,12 +196,12 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
     let section_plane = SectionPlane::horizontal(cut_z).map_err(aecr_draw::DrawError::from)?;
     sheet.add_viewport(SheetViewport {
         id: "plan-main".to_owned(),
-        title: format!("FLOOR PLAN CUT AT {cut_z:+.2}M"),
+        title: format!("LEVEL 02 FRAMING PLAN — CUT AT {cut_z:+.2}M"),
         view,
         section: Some(SectionVolume::half_space(section_plane)),
         hlr_config: HlrConfig::default(),
         scale: DrawingScale::scale_1_100(),
-        sheet_origin_mm: [120.0, 120.0],
+        sheet_origin_mm: [100.0, 96.0],
         default_hatch: HatchPattern::Diagonal45 { spacing_mm: 2.5 },
         hatch_by_solid: BTreeMap::new(),
         layer_by_solid: BTreeMap::new(),
@@ -207,11 +210,11 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
 
     if !state.world_bounds.is_empty() {
         let min_x = state.world_bounds.min[0].max(0.0);
-        let max_x = state.world_bounds.max[0].min(12.0).max(min_x + 1.0);
+        let max_x = state.world_bounds.max[0].min(18.0).max(min_x + 1.0);
         let min_y = state.world_bounds.min[1].max(0.0);
-        let max_y = state.world_bounds.max[1].min(8.0).max(min_y + 1.0);
+        let max_y = state.world_bounds.max[1].min(12.0).max(min_y + 1.0);
 
-        let x_ticks = if (max_x - min_x) >= 11.5 {
+        let x_ticks = if (max_x - min_x) >= 17.5 {
             vec![
                 DimensionTick {
                     label: None,
@@ -220,17 +223,17 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
                 },
                 DimensionTick {
                     label: None,
-                    world_point: [4.0, 0.0, 0.0],
-                    anchor: None,
-                },
-                DimensionTick {
-                    label: None,
-                    world_point: [8.0, 0.0, 0.0],
+                    world_point: [6.0, 0.0, 0.0],
                     anchor: None,
                 },
                 DimensionTick {
                     label: None,
                     world_point: [12.0, 0.0, 0.0],
+                    anchor: None,
+                },
+                DimensionTick {
+                    label: None,
+                    world_point: [18.0, 0.0, 0.0],
                     anchor: None,
                 },
             ]
@@ -258,7 +261,7 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
             },
         );
 
-        let y_ticks = if (max_y - min_y) >= 7.5 {
+        let y_ticks = if (max_y - min_y) >= 11.5 {
             vec![
                 DimensionTick {
                     label: None,
@@ -267,12 +270,12 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
                 },
                 DimensionTick {
                     label: None,
-                    world_point: [0.0, 4.0, 0.0],
+                    world_point: [0.0, 6.0, 0.0],
                     anchor: None,
                 },
                 DimensionTick {
                     label: None,
-                    world_point: [0.0, 8.0, 0.0],
+                    world_point: [0.0, 12.0, 0.0],
                     anchor: None,
                 },
             ]
@@ -527,19 +530,21 @@ pub fn export_dossier_pdf(state: &AppState, path: &Path) -> Result<usize, AppErr
     Ok(bytes.len())
 }
 
-/// Compiles a BS 8666:2020 Bar Bending Schedule for the pavilion's 3 structural columns (`C1..C3`)
-/// and 3 primary roof beams (`BM-01..BM-03`) derived from live `PigGraph` solid dimensions.
-pub fn compile_pavilion_bbs(state: &AppState) -> Result<BarBendingSchedule, AppError> {
+/// Compiles a BS 8666:2020 Bar Bending Schedule from all structural RC columns and beams in
+/// `graph`, used by both [`compile_pavilion_bbs`] and 5D BOQ rebar reconciliation.
+pub(crate) fn compile_bbs_from_graph(
+    graph: &aecr_pig::PigGraph,
+) -> Result<BarBendingSchedule, AppError> {
     let mut entries = Vec::new();
     let mut col_idx = 0_u32;
     let mut beam_idx = 0_u32;
 
-    for node in state.bus.graph().nodes().values() {
+    for node in graph.nodes().values() {
         let lower = node.name.to_ascii_lowercase();
         match &node.payload {
             NodePayload::CylinderSolid { radius, height, .. } if lower.contains("col") => {
                 col_idx += 1;
-                let member_ref = format!("C{col_idx}");
+                let member_ref = extract_member_ref(&node.name, "C", col_idx);
                 let dia_mm = (2.0 * radius.abs() * 1000.0).max(200.0);
                 let height_mm = (height.abs() * 1000.0).max(500.0);
                 entries.extend(generate_column_cage(
@@ -549,14 +554,32 @@ pub fn compile_pavilion_bbs(state: &AppState) -> Result<BarBendingSchedule, AppE
                     height_mm,
                     40.0,
                     20,
-                    6,
+                    8,
+                    10,
+                    150.0,
+                )?);
+            }
+            NodePayload::BoxSolid { size, .. } if lower.contains("col") => {
+                col_idx += 1;
+                let member_ref = extract_member_ref(&node.name, "C", col_idx);
+                let width_mm = (size[0].abs() * 1000.0).max(200.0);
+                let depth_mm = (size[1].abs() * 1000.0).max(200.0);
+                let height_mm = (size[2].abs() * 1000.0).max(500.0);
+                entries.extend(generate_column_cage(
+                    &member_ref,
+                    width_mm,
+                    depth_mm,
+                    height_mm,
+                    40.0,
+                    20,
+                    8,
                     10,
                     150.0,
                 )?);
             }
             NodePayload::BoxSolid { size, .. } if lower.contains("beam") => {
                 beam_idx += 1;
-                let member_ref = format!("BM-{beam_idx:02}");
+                let member_ref = extract_member_ref(&node.name, "B", beam_idx);
                 let span_mm = (size[0].abs().max(size[1].abs()) * 1000.0).max(1000.0);
                 let width_mm = (size[0].abs().min(size[1].abs()) * 1000.0).max(200.0);
                 let depth_mm = (size[2].abs() * 1000.0).max(250.0);
@@ -581,22 +604,22 @@ pub fn compile_pavilion_bbs(state: &AppState) -> Result<BarBendingSchedule, AppE
     if entries.is_empty() {
         for idx in 1..=3_u32 {
             entries.extend(generate_column_cage(
-                &format!("C{idx}"),
-                480.0,
-                480.0,
-                3200.0,
+                &format!("C-10{idx}"),
+                400.0,
+                400.0,
+                3600.0,
                 40.0,
                 20,
-                6,
+                8,
                 10,
                 150.0,
             )?);
         }
-        for (idx, span_mm) in [(1_u32, 7800.0), (2, 7400.0), (3, 7250.0)] {
+        for (idx, span_mm) in [(1_u32, 6000.0), (2, 6000.0), (3, 6000.0)] {
             entries.extend(generate_beam_cage(
-                &format!("BM-{idx:02}"),
+                &format!("B-20{idx}"),
                 300.0,
-                320.0,
+                550.0,
                 span_mm,
                 30.0,
                 16,
@@ -609,7 +632,23 @@ pub fn compile_pavilion_bbs(state: &AppState) -> Result<BarBendingSchedule, AppE
         }
     }
 
-    Ok(compile_bbs("AECR Studio Pavilion", &entries)?)
+    Ok(compile_bbs("Meridian Office", &entries)?)
+}
+
+fn extract_member_ref(name: &str, prefix: &str, fallback_idx: u32) -> String {
+    if let Some(tok) = name.split_whitespace().last()
+        && tok.starts_with(prefix)
+        && tok.len() <= 10
+    {
+        return tok.to_owned();
+    }
+    format!("{prefix}-{fallback_idx:03}")
+}
+
+/// Compiles a BS 8666:2020 Bar Bending Schedule for all structural RC columns and beams derived
+/// from live `PigGraph` solid dimensions.
+pub fn compile_pavilion_bbs(state: &AppState) -> Result<BarBendingSchedule, AppError> {
+    compile_bbs_from_graph(state.bus.graph())
 }
 
 /// Exports the pavilion BS 8666:2020 Bar Bending Schedule as RFC 4180 CSV to `path`,
@@ -931,10 +970,26 @@ mod tests {
     fn pavilion_bbs_saf_and_epanet_exports_succeed() -> Result<(), AppError> {
         let state = AppState::with_demo_scene()?;
         let bbs = compile_pavilion_bbs(&state)?;
-        // 3 columns x 2 bar marks + 3 beams x 3 bar marks = 15 schedule lines.
-        assert_eq!(bbs.lines.len(), 15);
+        // 36 RC columns x 2 bar marks + 21 RC beams x 3 bar marks = 135 schedule lines.
+        assert_eq!(bbs.lines.len(), 135);
         assert!(bbs.total_mass_kg > 0.0);
         assert!(bbs.total_tonnes > 0.0);
+
+        // Reconcile BOQ Reinforcement line item directly against BS 8666:2020 BBS total_tonnes.
+        let Some(ref boq) = state.boq else {
+            return Err(AppError::InvalidInput("expected compiled BOQ".to_owned()));
+        };
+        let rebar_line = boq
+            .lines
+            .iter()
+            .find(|l| l.rate_code == "ISO-REBAR-HY")
+            .ok_or_else(|| AppError::InvalidInput("expected ISO-REBAR-HY BOQ line".to_owned()))?;
+        assert!(
+            (rebar_line.net_qty - bbs.total_tonnes).abs() < 1e-6,
+            "BOQ rebar ({:.6} T) must match BBS ({:.6} T)",
+            rebar_line.net_qty,
+            bbs.total_tonnes
+        );
 
         let bbs_path = temp_file("pavilion_bbs", "csv");
         let saf_path = temp_file("pavilion_struct", "saf.json");
@@ -950,10 +1005,10 @@ mod tests {
 
         let bbs_text = std::fs::read_to_string(&bbs_path)?;
         assert!(bbs_text.starts_with("member_ref,bar_mark,type_size,"));
-        assert!(bbs_text.contains("C1,01,"));
-        assert!(bbs_text.contains("C3,02,"));
-        assert!(bbs_text.contains("BM-01,01,"));
-        assert!(bbs_text.contains("BM-03,03,"));
+        assert!(bbs_text.contains("C-204,01,"));
+        assert!(bbs_text.contains("C-101,02,"));
+        assert!(bbs_text.contains("B-201,01,"));
+        assert!(bbs_text.contains("B-407,03,"));
 
         let saf_text = std::fs::read_to_string(&saf_path)?;
         assert!(saf_text.contains("\"AECR Studio Pavilion\""));

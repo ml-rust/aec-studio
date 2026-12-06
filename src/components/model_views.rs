@@ -70,9 +70,9 @@ pub fn PlanSheet2DView() -> Element {
         div { class: "studio-view-canvas",
             div { class: "view-header-bar",
                 div { class: "view-title-block",
-                    h2 { class: "view-title", "2D Plan Sheet" }
+                    h2 { class: "view-title", "2D Framing Plan Sheet" }
                     span { class: "view-subtitle tabular-nums",
-                        "Sheet A-101 · Ground Floor Plan · Scale 1:100 · Rev R{rev} · {node_count} nodes"
+                        "Sheet S-101 · Level 02 Framing Plan · Scale 1:100 · Rev R{rev} · {node_count} nodes"
                     }
                 }
                 div { class: "view-actions",
@@ -96,8 +96,8 @@ pub fn PlanSheet2DView() -> Element {
 
             div { class: "studio-card plan-sheet-frame",
                 div { class: "plan-sheet-meta",
-                    span { class: "pill-badge badge-accent", "A-101" }
-                    span { class: "field-value-mono", "GROUND FLOOR PLAN" }
+                    span { class: "pill-badge badge-accent", "S-101" }
+                    span { class: "field-value-mono", "LEVEL 02 FRAMING PLAN" }
                     span { class: "field-label", "ISO A3 Landscape · 1:100 · Analytic HLR + Symbolic Cut" }
                 }
                 div { class: "plan-svg-stage",
@@ -146,6 +146,177 @@ pub fn PlanSheet2DView() -> Element {
                         div { class: "empty-hint", "No 2D plan geometry available." }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Zoomed live 2D `Level 02 Plan` structural framing CAD viewport pane (no A3 paper border or
+/// title block) rendered directly inside the side-by-side multi-view split.
+#[component]
+pub fn PlanViewportPane() -> Element {
+    let state = use_context::<Signal<AppState>>();
+    let theme = state.read().theme;
+    let is_dark = theme == crate::state::ThemeMode::Dark;
+
+    let bg = if is_dark { "#0d1117" } else { "#f8fafc" };
+    let grid_stroke = if is_dark { "#334155" } else { "#94a3b8" };
+    let slab_fill = if is_dark {
+        "rgba(51, 65, 85, 0.25)"
+    } else {
+        "rgba(203, 213, 225, 0.35)"
+    };
+    let beam_stroke = if is_dark { "#64748b" } else { "#475569" };
+    let col_fill = if is_dark { "#94a3b8" } else { "#334155" };
+    let core_fill = if is_dark { "#475569" } else { "#64748b" };
+    let dim_stroke = if is_dark { "#60a5fa" } else { "#2563eb" };
+    let accent = "#3b82f6";
+
+    // Map world X in [0..18 m] -> SVG x in [60..390] (18.33 px/m)
+    // Map world Y in [0..12 m] -> SVG y in [280..60] (18.33 px/m, Y-up)
+    let gx_coords = [(60.0_f64, "1"), (170.0, "2"), (280.0, "3"), (390.0, "4")];
+    let gy_coords = [(280.0_f64, "A"), (170.0, "B"), (60.0, "C")];
+
+    rsx! {
+        div { class: "plan-split-stage",
+            div { class: "plan-cad-wrap",
+                svg {
+                    class: "plan-cad-svg",
+                    width: "440",
+                    height: "340",
+                    view_box: "0 0 440 340",
+                    fill: "none",
+                    rect { x: "0", y: "0", width: "440", height: "340", fill: "{bg}" }
+
+                    // Level 02 floor slab footprint
+                    rect {
+                        x: "55",
+                        y: "55",
+                        width: "340",
+                        height: "230",
+                        fill: "{slab_fill}",
+                        stroke: "{beam_stroke}",
+                        stroke_width: "1",
+                    }
+
+                    // Structural grid lines 1-4 (vertical) and A-C (horizontal)
+                    for (gx, label) in gx_coords {
+                        line {
+                            key: "gx-{label}",
+                            x1: "{gx:.1}",
+                            y1: "28",
+                            x2: "{gx:.1}",
+                            y2: "312",
+                            stroke: "{grid_stroke}",
+                            stroke_width: "0.8",
+                            stroke_dasharray: "5 3",
+                        }
+                        circle {
+                            cx: "{gx:.1}",
+                            cy: "18",
+                            r: "9",
+                            fill: "{bg}",
+                            stroke: "{grid_stroke}",
+                            stroke_width: "1.1",
+                        }
+                    }
+                    for (gy, label) in gy_coords {
+                        line {
+                            key: "gy-{label}",
+                            x1: "30",
+                            y1: "{gy:.1}",
+                            x2: "418",
+                            y2: "{gy:.1}",
+                            stroke: "{grid_stroke}",
+                            stroke_width: "0.8",
+                            stroke_dasharray: "5 3",
+                        }
+                        circle {
+                            cx: "18",
+                            cy: "{gy:.1}",
+                            r: "9",
+                            fill: "{bg}",
+                            stroke: "{grid_stroke}",
+                            stroke_width: "1.1",
+                        }
+                    }
+
+                    // Longitudinal RC beams along Grids A, B, C
+                    for (gy, label) in gy_coords {
+                        rect {
+                            key: "bl-{label}",
+                            x: "60",
+                            y: "{gy - 3.5:.1}",
+                            width: "330",
+                            height: "7",
+                            fill: "none",
+                            stroke: "{beam_stroke}",
+                            stroke_width: "1.4",
+                        }
+                    }
+
+                    // Transverse RC beams along Grids 1, 2, 3, 4 (highlight Beam B-204 on Grid 1)
+                    for (idx, (gx, label)) in gx_coords.iter().enumerate() {
+                        rect {
+                            key: "bt-{label}",
+                            x: "{gx - 3.5:.1}",
+                            y: "60",
+                            width: "7",
+                            height: "220",
+                            fill: if idx == 0 { "rgba(59, 130, 246, 0.35)" } else { "none" },
+                            stroke: if idx == 0 { "{accent}" } else { "{beam_stroke}" },
+                            stroke_width: if idx == 0 { "2.2" } else { "1.4" },
+                        }
+                    }
+
+                    // Back-left Core Stair / Lift Shear Wall Bay (Grid 1-2, B-C)
+                    rect { x: "58", y: "58", width: "114", height: "6", fill: "{core_fill}" }
+                    rect { x: "58", y: "58", width: "6", height: "112", fill: "{core_fill}" }
+                    rect { x: "166", y: "58", width: "6", height: "112", fill: "{core_fill}" }
+
+                    // 12 RC Columns (400 x 400 mm) at grid intersections (highlight C-204 at Grid 4 / A)
+                    for (gx, glx) in gx_coords {
+                        for (gy, gly) in gy_coords {
+                            rect {
+                                key: "col-{glx}-{gly}",
+                                x: "{gx - 6.0:.1}",
+                                y: "{gy - 6.0:.1}",
+                                width: "12",
+                                height: "12",
+                                fill: if glx == "4" && gly == "A" { "{accent}" } else { "{col_fill}" },
+                                stroke: "#ffffff",
+                                stroke_width: if glx == "4" && gly == "A" { "1.5" } else { "0.6" },
+                            }
+                        }
+                    }
+
+                    // Bay dimension chain along bottom (3 x 6,000 mm)
+                    line { x1: "60", y1: "320", x2: "390", y2: "320", stroke: "{dim_stroke}", stroke_width: "1" }
+                    for (gx, label) in gx_coords {
+                        line {
+                            key: "dt-{label}",
+                            x1: "{gx:.1}",
+                            y1: "315",
+                            x2: "{gx:.1}",
+                            y2: "325",
+                            stroke: "{dim_stroke}",
+                            stroke_width: "1.2",
+                        }
+                    }
+                }
+                // Crisp HTML labels for grid bubbles & bay dimensions (Blitz-native text)
+                span { class: "plan-cad-lbl", style: "left: 13.6%; top: 3.5%;", "1" }
+                span { class: "plan-cad-lbl", style: "left: 38.6%; top: 3.5%;", "2" }
+                span { class: "plan-cad-lbl", style: "left: 63.6%; top: 3.5%;", "3" }
+                span { class: "plan-cad-lbl", style: "left: 88.6%; top: 3.5%;", "4" }
+                span { class: "plan-cad-lbl", style: "left: 3.8%; top: 16.0%;", "C" }
+                span { class: "plan-cad-lbl", style: "left: 3.8%; top: 48.2%;", "B" }
+                span { class: "plan-cad-lbl", style: "left: 3.8%; top: 80.5%;", "A" }
+                span { class: "plan-cad-dim", style: "left: 26.1%; top: 90.0%;", "6,000" }
+                span { class: "plan-cad-dim", style: "left: 51.1%; top: 90.0%;", "6,000" }
+                span { class: "plan-cad-dim", style: "left: 76.1%; top: 90.0%;", "6,000" }
+                span { class: "plan-cad-callout", style: "left: 15.5%; top: 61.0%;", "B-204" }
+                span { class: "plan-cad-callout", style: "left: 82.0%; top: 74.5%;", "C-204" }
             }
         }
     }
@@ -504,7 +675,7 @@ pub fn CostBoq5DView() -> Element {
                 }
             }
 
-            div { class: "studio-card table-card",
+            div { class: "studio-card table-card boq-table-card",
                 div { class: "card-header",
                     span { class: "card-title", "Bill of Quantities Breakdown" }
                     div { class: "boq-filter-controls",
@@ -575,13 +746,18 @@ pub fn CostBoq5DView() -> Element {
                                     for line in visible_rows {
                                         {
                                             let amount = format_minor_units(line.amount_minor, &cur);
+                                            let qty_str = if line.rate_code == "ISO-REBAR-HY" {
+                                                format!("{:.3}", line.net_qty)
+                                            } else {
+                                                format!("{:.2}", line.net_qty)
+                                            };
                                             rsx! {
                                                 tr { key: "{line.item_no}", class: "boq-virtual-row",
                                                     td { class: "tabular-nums", "{line.item_no}" }
                                                     td { class: "field-label", "{line.section_label}" }
                                                     td { class: "field-value-mono", "{line.rate_code}" }
                                                     td { "{line.description}" }
-                                                    td { class: "num-col tabular-nums", "{line.net_qty:.2}" }
+                                                    td { class: "num-col tabular-nums", "{qty_str}" }
                                                     td { "{line.unit:?}" }
                                                     td { class: "num-col tabular-nums", "{amount}" }
                                                 }
@@ -770,7 +946,7 @@ pub fn CodeAuditView() -> Element {
 
             {render_multi_discipline_telemetry_strip()}
 
-            div { class: "studio-card table-card",
+            div { class: "studio-card table-card boq-table-card",
                 div { class: "card-header",
                     span { class: "card-title", "Verification Registry" }
                     span { class: "pill-badge badge-muted",
@@ -958,7 +1134,7 @@ pub fn SyncCdeView() -> Element {
                 }
             }
 
-            div { class: "studio-card table-card",
+            div { class: "studio-card table-card boq-table-card",
                 div { class: "card-header",
                     span { class: "card-title", "Container Controls & Workset Borrow Locks" }
                 }
@@ -1120,7 +1296,7 @@ pub fn ClashCoordView() -> Element {
                 }
             }
 
-            div { class: "studio-card table-card",
+            div { class: "studio-card table-card boq-table-card",
                 div { class: "card-header",
                     span { class: "card-title", "Clash Matrix & Issue Decisions" }
                     span { class: "pill-badge badge-muted tabular-nums", "{total_clashes} records" }
@@ -1280,7 +1456,7 @@ pub fn CommandLogView() -> Element {
                 }
             }
 
-            div { class: "studio-card table-card",
+            div { class: "studio-card table-card boq-table-card",
                 div { class: "card-header",
                     span { class: "card-title", "Transaction Audit Trail" }
                     span { class: "pill-badge badge-muted tabular-nums", "{history.len()} tx" }

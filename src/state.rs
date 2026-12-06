@@ -9,9 +9,10 @@ use aecr::coordination::{
 };
 use aecr_ai::{DiffReviewStatus, SpatialDiffSession};
 use aecr_arch::{LayerFunction, WallAssembly, WallLayer, WallSpec};
+use aecr_cost::rebar::bbs_to_quantity_items;
 use aecr_cost::{
-    BoqCompiler, BoqDocument, ElementInput, ElementKind, RateBook, RebarTakeoff, RegionCode,
-    SlabTakeoff, WallTakeoff, WorkSection, from_pig_box_node,
+    BoqCompiler, BoqDocument, ElementInput, ElementKind, RateBook, RegionCode, SlabTakeoff,
+    WallTakeoff, WorkSection, from_pig_box_node,
 };
 use aecr_draw::{
     DrawingSheet, EvaluatedSheet, KeynoteDatabase, ViewRegistry, extract_walls_from_pig,
@@ -234,6 +235,43 @@ impl StudioView {
     }
 }
 
+/// Active tab displayed in the left Studio Browser (`248px`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BrowserTab {
+    /// Hierarchical Model Browser (`Level -> Category -> Element`).
+    #[default]
+    Model,
+    /// Project views, drawing sheets, and schedules.
+    Views,
+    /// Multi-discipline coordination: links, clashes, AI Spatial Diff, and CDE sync.
+    Coord,
+}
+
+/// Active tab displayed in the right Property Inspector (`288px`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum InspectorTab {
+    /// Element physical properties, geometry, and reinforcement specification.
+    #[default]
+    Properties,
+    /// Structural analysis load case, D/C utilization badge, and factored member forces.
+    Results,
+    /// PIG graph identity metadata, Merkle hash, dependencies, and workset borrow/delete.
+    Meta,
+}
+
+/// Active tab displayed in the collapsible bottom workbench drawer (`210px`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BottomDrawerTab {
+    /// Structural FEA member diagrams (BMD/SFD) for the active load case.
+    AnalysisResults,
+    /// Active multi-discipline clash list and quick status review.
+    Clashes,
+    /// Pending AI Spatial Diff staged proposal review.
+    AiDiff,
+    /// Immutable Command Bus transaction log.
+    CommandLog,
+}
+
 /// Active tab displayed in the workbench bottom dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DockTab {
@@ -313,6 +351,26 @@ pub struct AppState {
     pub theme: ThemeMode,
     /// Active full-canvas AECR Studio view selected in the left navigation rail.
     pub studio_view: StudioView,
+    /// Whether the `[Model | Analysis]` FEA overlay mode is active in the viewport.
+    pub analysis_overlay: bool,
+    /// Active structural analysis load combination label (default `"ULS 01"`).
+    pub active_load_case: String,
+    /// Active tab in the `248px` Left Browser (`Model | Views | Coord`).
+    pub browser_tab: BrowserTab,
+    /// Active tab in the `288px` Right Inspector (`Properties | Results | Meta`).
+    pub inspector_tab: InspectorTab,
+    /// Optional active tab in the collapsible `210px` Bottom Drawer (`None` = closed).
+    pub bottom_drawer_tab: Option<BottomDrawerTab>,
+    /// Whether orthogonal drawing constraint (`Ortho`) is enabled in the status bar.
+    pub ortho_enabled: bool,
+    /// Whether CAD object snapping (`Snaps`) is enabled in the status bar.
+    pub snaps_enabled: bool,
+    /// Active engineering display units string (default `"mm"`).
+    pub display_units: String,
+    /// Active drawing/viewport reference scale label (default `"1:100"`).
+    pub view_scale: String,
+    /// Whether side-by-side multi-view split (`Level 02 Plan` + `3D Structure`) is active.
+    pub multiview_split: bool,
     /// Whether the `Cmd+K` command palette modal overlay is currently open.
     pub command_palette_open: bool,
     /// Human-readable status message shown in the status bar.
@@ -329,312 +387,376 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Constructs an initialized workbench populated with a deterministic demo BIM scene.
+    /// Constructs an initialized workbench populated with the deterministic 3-storey open RC frame
+    /// demo model (`Meridian Office`: `Level 01..Roof`, Grids `1–4` × `A–C`, 36 RC columns, 21 RC
+    /// beams, 4 slabs, and a back-left core shear wall bay).
     pub fn with_demo_scene() -> Result<Self, AppError> {
         let mut bus = CommandBus::new();
         let actor = ActorId::new("demo-init");
 
-        let demo_nodes = vec![
+        let mut demo_nodes = vec![
             PigNode {
                 id: NodeId(1),
-                guid: ElementGuid::from_seed(b"demo-level-00"),
-                name: "Level 00 — Ground".to_owned(),
+                guid: ElementGuid::from_seed(b"meridian-level-01"),
+                name: "Level 01 (0.0 m)".to_owned(),
                 kind: NodeKind::Datum,
                 inputs: Vec::new(),
                 anchors: Vec::new(),
                 payload: NodePayload::Level {
                     elevation_m: 0.0,
-                    name: "Level 00".to_owned(),
+                    name: "Level 01".to_owned(),
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(2),
-                guid: ElementGuid::from_seed(b"demo-param-storey-h"),
-                name: "Storey Height".to_owned(),
-                kind: NodeKind::Parameter,
+                guid: ElementGuid::from_seed(b"meridian-level-02"),
+                name: "Level 02 (+3.6 m)".to_owned(),
+                kind: NodeKind::Datum,
                 inputs: Vec::new(),
                 anchors: Vec::new(),
-                payload: NodePayload::ScalarParam {
-                    value: 3.2,
-                    unit: "m".to_owned(),
+                payload: NodePayload::Level {
+                    elevation_m: 3.6,
+                    name: "Level 02".to_owned(),
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(3),
-                guid: ElementGuid::from_seed(b"demo-grid-1"),
-                name: "Grid 1".to_owned(),
+                guid: ElementGuid::from_seed(b"meridian-level-03"),
+                name: "Level 03 (+7.2 m)".to_owned(),
                 kind: NodeKind::Datum,
                 inputs: Vec::new(),
                 anchors: Vec::new(),
-                payload: NodePayload::GridAxis {
-                    start: [0.0, -0.8],
-                    end: [0.0, 8.8],
-                    label: "1".to_owned(),
+                payload: NodePayload::Level {
+                    elevation_m: 7.2,
+                    name: "Level 03".to_owned(),
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(4),
-                guid: ElementGuid::from_seed(b"demo-grid-2"),
-                name: "Grid 2".to_owned(),
+                guid: ElementGuid::from_seed(b"meridian-level-roof"),
+                name: "Roof (+10.8 m)".to_owned(),
                 kind: NodeKind::Datum,
                 inputs: Vec::new(),
                 anchors: Vec::new(),
-                payload: NodePayload::GridAxis {
-                    start: [4.0, -0.8],
-                    end: [4.0, 8.8],
-                    label: "2".to_owned(),
+                payload: NodePayload::Level {
+                    elevation_m: 10.8,
+                    name: "Roof".to_owned(),
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(5),
-                guid: ElementGuid::from_seed(b"demo-grid-3"),
-                name: "Grid 3".to_owned(),
-                kind: NodeKind::Datum,
+                guid: ElementGuid::from_seed(b"meridian-param-storey-h"),
+                name: "Storey Height".to_owned(),
+                kind: NodeKind::Parameter,
                 inputs: Vec::new(),
                 anchors: Vec::new(),
-                payload: NodePayload::GridAxis {
-                    start: [8.0, -0.8],
-                    end: [8.0, 8.8],
-                    label: "3".to_owned(),
+                payload: NodePayload::ScalarParam {
+                    value: 3.6,
+                    unit: "m".to_owned(),
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(6),
-                guid: ElementGuid::from_seed(b"demo-grid-4"),
-                name: "Grid 4".to_owned(),
+                guid: ElementGuid::from_seed(b"meridian-grid-1"),
+                name: "Grid 1".to_owned(),
                 kind: NodeKind::Datum,
                 inputs: Vec::new(),
                 anchors: Vec::new(),
                 payload: NodePayload::GridAxis {
-                    start: [12.0, -0.8],
-                    end: [12.0, 8.8],
-                    label: "4".to_owned(),
+                    start: [0.0, -1.2],
+                    end: [0.0, 13.2],
+                    label: "1".to_owned(),
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(7),
-                guid: ElementGuid::from_seed(b"demo-grid-a"),
-                name: "Grid A".to_owned(),
+                guid: ElementGuid::from_seed(b"meridian-grid-2"),
+                name: "Grid 2".to_owned(),
                 kind: NodeKind::Datum,
                 inputs: Vec::new(),
                 anchors: Vec::new(),
                 payload: NodePayload::GridAxis {
-                    start: [-0.8, 0.0],
-                    end: [12.8, 0.0],
-                    label: "A".to_owned(),
+                    start: [6.0, -1.2],
+                    end: [6.0, 13.2],
+                    label: "2".to_owned(),
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(8),
-                guid: ElementGuid::from_seed(b"demo-grid-b"),
-                name: "Grid B".to_owned(),
+                guid: ElementGuid::from_seed(b"meridian-grid-3"),
+                name: "Grid 3".to_owned(),
                 kind: NodeKind::Datum,
                 inputs: Vec::new(),
                 anchors: Vec::new(),
                 payload: NodePayload::GridAxis {
-                    start: [-0.8, 4.0],
-                    end: [12.8, 4.0],
-                    label: "B".to_owned(),
+                    start: [12.0, -1.2],
+                    end: [12.0, 13.2],
+                    label: "3".to_owned(),
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(9),
-                guid: ElementGuid::from_seed(b"demo-grid-c"),
-                name: "Grid C".to_owned(),
+                guid: ElementGuid::from_seed(b"meridian-grid-4"),
+                name: "Grid 4".to_owned(),
                 kind: NodeKind::Datum,
                 inputs: Vec::new(),
                 anchors: Vec::new(),
                 payload: NodePayload::GridAxis {
-                    start: [-0.8, 8.0],
-                    end: [12.8, 8.0],
-                    label: "C".to_owned(),
+                    start: [18.0, -1.2],
+                    end: [18.0, 13.2],
+                    label: "4".to_owned(),
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(10),
-                guid: ElementGuid::from_seed(b"demo-slab-ground"),
-                name: "Ground Slab".to_owned(),
+                guid: ElementGuid::from_seed(b"meridian-slab-l01"),
+                name: "Level 01 Slab".to_owned(),
                 kind: NodeKind::SolidFeature,
                 inputs: vec![NodeId(1)],
                 anchors: Vec::new(),
                 payload: NodePayload::BoxSolid {
-                    origin: [0.0, 0.0, 0.0],
-                    size: [12.0, 8.0, 0.30],
+                    origin: [-0.30, -0.30, 0.0],
+                    size: [18.60, 12.60, 0.25],
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(11),
-                guid: ElementGuid::from_seed(b"demo-wall-south"),
-                name: "Wall South Wing".to_owned(),
+                guid: ElementGuid::from_seed(b"meridian-core-north"),
+                name: "Core Shear Wall North".to_owned(),
                 kind: NodeKind::SolidFeature,
-                inputs: vec![NodeId(1), NodeId(2)],
+                inputs: vec![NodeId(1), NodeId(5)],
                 anchors: Vec::new(),
                 payload: NodePayload::BoxSolid {
-                    origin: [0.0, 0.0, 0.30],
-                    size: [4.0, 0.30, 3.20],
+                    origin: [0.0, 11.70, 0.25],
+                    size: [6.0, 0.30, 10.55],
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(12),
-                guid: ElementGuid::from_seed(b"demo-wall-north"),
-                name: "Wall North".to_owned(),
+                guid: ElementGuid::from_seed(b"meridian-core-west"),
+                name: "Core Shear Wall West".to_owned(),
                 kind: NodeKind::SolidFeature,
-                inputs: vec![NodeId(1), NodeId(2)],
+                inputs: vec![NodeId(1), NodeId(5)],
                 anchors: Vec::new(),
                 payload: NodePayload::BoxSolid {
-                    origin: [0.0, 7.70, 0.30],
-                    size: [12.0, 0.30, 3.20],
+                    origin: [0.0, 6.0, 0.25],
+                    size: [0.30, 5.70, 10.55],
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(13),
-                guid: ElementGuid::from_seed(b"demo-wall-west"),
-                name: "Wall West".to_owned(),
+                guid: ElementGuid::from_seed(b"meridian-core-east"),
+                name: "Core Shear Wall East".to_owned(),
                 kind: NodeKind::SolidFeature,
-                inputs: vec![NodeId(1), NodeId(2)],
+                inputs: vec![NodeId(1), NodeId(5)],
                 anchors: Vec::new(),
                 payload: NodePayload::BoxSolid {
-                    origin: [0.0, 0.30, 0.30],
-                    size: [0.30, 7.40, 3.20],
+                    origin: [5.70, 6.0, 0.25],
+                    size: [0.30, 5.70, 10.55],
                 },
                 content_hash: ContentHash::ZERO,
             },
+            // Default selected corner RC column on Level 02 (Grid 4 / A, front-right foreground).
             PigNode {
                 id: NodeId(14),
-                guid: ElementGuid::from_seed(b"demo-col-center"),
-                name: "Column C1".to_owned(),
+                guid: ElementGuid::from_seed(b"meridian-col-c204"),
+                name: "Column C-204".to_owned(),
                 kind: NodeKind::SolidFeature,
-                inputs: vec![NodeId(1), NodeId(2)],
+                inputs: vec![NodeId(2), NodeId(5)],
                 anchors: Vec::new(),
-                payload: NodePayload::CylinderSolid {
-                    origin: [8.0, 0.45, 0.30],
-                    axis: [0.0, 0.0, 1.0],
-                    radius: 0.24,
-                    height: 3.20,
+                payload: NodePayload::BoxSolid {
+                    origin: [17.80, -0.20, 3.82],
+                    size: [0.40, 0.40, 3.38],
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(15),
-                guid: ElementGuid::from_seed(b"demo-slab-roof"),
-                name: "Cantilever Roof Slab".to_owned(),
+                guid: ElementGuid::from_seed(b"meridian-slab-roof"),
+                name: "Roof Slab".to_owned(),
                 kind: NodeKind::SolidFeature,
-                inputs: vec![NodeId(2)],
+                inputs: vec![NodeId(4)],
                 anchors: Vec::new(),
                 payload: NodePayload::BoxSolid {
-                    origin: [-0.40, -0.60, 3.50],
-                    size: [13.20, 9.00, 0.24],
+                    origin: [-0.25, -0.25, 10.80],
+                    size: [18.50, 12.50, 0.22],
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(16),
-                guid: ElementGuid::from_seed(b"demo-col-west"),
-                name: "Column C2".to_owned(),
+                guid: ElementGuid::from_seed(b"meridian-slab-l02"),
+                name: "Level 02 Slab".to_owned(),
                 kind: NodeKind::SolidFeature,
-                inputs: vec![NodeId(1), NodeId(2)],
+                inputs: vec![NodeId(2)],
                 anchors: Vec::new(),
-                payload: NodePayload::CylinderSolid {
-                    origin: [11.55, 0.45, 0.30],
-                    axis: [0.0, 0.0, 1.0],
-                    radius: 0.24,
-                    height: 3.20,
+                payload: NodePayload::BoxSolid {
+                    origin: [-0.25, -0.25, 3.60],
+                    size: [18.50, 12.50, 0.22],
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(17),
-                guid: ElementGuid::from_seed(b"demo-col-east"),
-                name: "Column C3".to_owned(),
+                guid: ElementGuid::from_seed(b"meridian-slab-l03"),
+                name: "Level 03 Slab".to_owned(),
                 kind: NodeKind::SolidFeature,
-                inputs: vec![NodeId(1), NodeId(2)],
+                inputs: vec![NodeId(3)],
                 anchors: Vec::new(),
-                payload: NodePayload::CylinderSolid {
-                    origin: [11.55, 4.00, 0.30],
-                    axis: [0.0, 0.0, 1.0],
-                    radius: 0.24,
-                    height: 3.20,
+                payload: NodePayload::BoxSolid {
+                    origin: [-0.25, -0.25, 7.20],
+                    size: [18.50, 12.50, 0.22],
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(18),
-                guid: ElementGuid::from_seed(b"demo-beam-primary"),
-                name: "South Colonnade Beam".to_owned(),
-                kind: NodeKind::SolidFeature,
-                inputs: vec![NodeId(2)],
+                guid: ElementGuid::from_seed(b"meridian-grid-a"),
+                name: "Grid A".to_owned(),
+                kind: NodeKind::Datum,
+                inputs: Vec::new(),
                 anchors: Vec::new(),
-                payload: NodePayload::BoxSolid {
-                    origin: [4.00, 0.30, 3.18],
-                    size: [7.80, 0.30, 0.32],
+                payload: NodePayload::GridAxis {
+                    start: [-1.2, 0.0],
+                    end: [19.2, 0.0],
+                    label: "A".to_owned(),
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(19),
-                guid: ElementGuid::from_seed(b"demo-plinth-east"),
-                name: "Entrance Plinth".to_owned(),
-                kind: NodeKind::SolidFeature,
-                inputs: vec![NodeId(1)],
+                guid: ElementGuid::from_seed(b"meridian-grid-b"),
+                name: "Grid B".to_owned(),
+                kind: NodeKind::Datum,
+                inputs: Vec::new(),
                 anchors: Vec::new(),
-                payload: NodePayload::BoxSolid {
-                    origin: [12.0, 1.80, 0.0],
-                    size: [1.80, 4.40, 0.16],
+                payload: NodePayload::GridAxis {
+                    start: [-1.2, 6.0],
+                    end: [19.2, 6.0],
+                    label: "B".to_owned(),
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(21),
-                guid: ElementGuid::from_seed(b"demo-beam-east"),
-                name: "East Perimeter Beam".to_owned(),
-                kind: NodeKind::SolidFeature,
-                inputs: vec![NodeId(2)],
+                guid: ElementGuid::from_seed(b"meridian-grid-c"),
+                name: "Grid C".to_owned(),
+                kind: NodeKind::Datum,
+                inputs: Vec::new(),
                 anchors: Vec::new(),
-                payload: NodePayload::BoxSolid {
-                    origin: [11.40, 0.30, 3.18],
-                    size: [0.30, 7.40, 0.32],
-                },
-                content_hash: ContentHash::ZERO,
-            },
-            PigNode {
-                id: NodeId(22),
-                guid: ElementGuid::from_seed(b"demo-beam-transverse"),
-                name: "Interior Transverse Beam".to_owned(),
-                kind: NodeKind::SolidFeature,
-                inputs: vec![NodeId(2)],
-                anchors: Vec::new(),
-                payload: NodePayload::BoxSolid {
-                    origin: [7.85, 0.45, 3.18],
-                    size: [0.30, 7.25, 0.32],
-                },
-                content_hash: ContentHash::ZERO,
-            },
-            PigNode {
-                id: NodeId(23),
-                guid: ElementGuid::from_seed(b"demo-atrium-dais"),
-                name: "Stepped Atrium Plinth".to_owned(),
-                kind: NodeKind::SolidFeature,
-                inputs: vec![NodeId(1)],
-                anchors: Vec::new(),
-                payload: NodePayload::BoxSolid {
-                    origin: [4.60, 3.40, 0.30],
-                    size: [3.60, 2.20, 0.42],
+                payload: NodePayload::GridAxis {
+                    start: [-1.2, 12.0],
+                    end: [19.2, 12.0],
+                    label: "C".to_owned(),
                 },
                 content_hash: ContentHash::ZERO,
             },
         ];
+
+        // 12 RC columns per storey (400 x 400 mm) across Grids 1..4 (X=0,6,12,18) x A..C (Y=0,6,12).
+        let grid_x = [0.0_f64, 6.0, 12.0, 18.0];
+        let grid_y = [0.0_f64, 6.0, 12.0];
+        let storeys = [
+            (1_u32, NodeId(1), 0.25_f64, 3.35_f64),
+            (2_u32, NodeId(2), 3.82_f64, 3.38_f64),
+            (3_u32, NodeId(3), 7.42_f64, 3.38_f64),
+        ];
+        let mut next_col_id = 30_u64;
+        for (storey_no, level_id, z0, col_h) in storeys {
+            let mut seq = 0_u32;
+            for &gy in &grid_y {
+                for &gx in &grid_x {
+                    seq += 1;
+                    let code = storey_no * 100 + seq;
+                    // Column C-204 is already created at NodeId(14).
+                    if code == 204 {
+                        continue;
+                    }
+                    let id = NodeId(next_col_id);
+                    next_col_id += 1;
+                    let name = format!("Column C-{code}");
+                    let seed = format!("meridian-col-c{code}");
+                    demo_nodes.push(PigNode {
+                        id,
+                        guid: ElementGuid::from_seed(seed.as_bytes()),
+                        name,
+                        kind: NodeKind::SolidFeature,
+                        inputs: vec![level_id, NodeId(5)],
+                        anchors: Vec::new(),
+                        payload: NodePayload::BoxSolid {
+                            origin: [gx - 0.20, gy - 0.20, z0],
+                            size: [0.40, 0.40, col_h],
+                        },
+                        content_hash: ContentHash::ZERO,
+                    });
+                }
+            }
+        }
+
+        // Perimeter & interior RC beams (300 x 550 mm) framing under Level 02, Level 03, and Roof.
+        let beam_levels = [
+            (2_u32, NodeId(2), 3.05_f64),
+            (3_u32, NodeId(3), 6.65_f64),
+            (4_u32, NodeId(4), 10.25_f64),
+        ];
+        let mut next_beam_id = 100_u64;
+        for (lvl_no, level_id, z_bot) in beam_levels {
+            let mut bseq = 0_u32;
+            // Longitudinal beams along Grids A, B, C (X = 0..18).
+            for &gy in &grid_y {
+                bseq += 1;
+                let code = lvl_no * 100 + bseq;
+                let id = NodeId(next_beam_id);
+                next_beam_id += 1;
+                let seed = format!("meridian-beam-b{code}");
+                demo_nodes.push(PigNode {
+                    id,
+                    guid: ElementGuid::from_seed(seed.as_bytes()),
+                    name: format!("Beam B-{code}"),
+                    kind: NodeKind::SolidFeature,
+                    inputs: vec![level_id, NodeId(5)],
+                    anchors: Vec::new(),
+                    payload: NodePayload::BoxSolid {
+                        origin: [0.0, gy - 0.15, z_bot],
+                        size: [18.0, 0.30, 0.55],
+                    },
+                    content_hash: ContentHash::ZERO,
+                });
+            }
+            // Transverse beams along Grids 1, 2, 3, 4 (Y = 0..12).
+            for &gx in &grid_x {
+                bseq += 1;
+                let code = lvl_no * 100 + bseq;
+                let id = NodeId(next_beam_id);
+                next_beam_id += 1;
+                let seed = format!("meridian-beam-b{code}");
+                demo_nodes.push(PigNode {
+                    id,
+                    guid: ElementGuid::from_seed(seed.as_bytes()),
+                    name: format!("Beam B-{code}"),
+                    kind: NodeKind::SolidFeature,
+                    inputs: vec![level_id, NodeId(5)],
+                    anchors: Vec::new(),
+                    payload: NodePayload::BoxSolid {
+                        origin: [gx - 0.15, 0.0, z_bot],
+                        size: [0.30, 12.0, 0.55],
+                    },
+                    content_hash: ContentHash::ZERO,
+                });
+            }
+        }
 
         let batch: Vec<Command> = demo_nodes
             .into_iter()
@@ -652,26 +774,27 @@ impl AppState {
             rev,
             vec![Diagnostic {
                 node: Some(NodeId(11)),
-                code: "FIRE-EXIT-01".to_owned(),
-                message: "South facade has no egress opening assigned".to_owned(),
+                code: "EC2-SHEAR-01".to_owned(),
+                message: "Core Shear Wall North boundary element confinement requires check"
+                    .to_owned(),
                 severity: DiagnosticSeverity::Warning,
             }],
         );
 
         let mut diff_session = SpatialDiffSession::new();
         let _ = diff_session.stage_commands(
-            "Add East Partition Wall".to_owned(),
+            "Add Level 02 East Transfer Wall".to_owned(),
             vec![Command::UpsertNode {
                 node: PigNode {
                     id: NodeId(20),
-                    guid: ElementGuid::from_seed(b"demo-wall-east-ai"),
-                    name: "Wall East (Proposed)".to_owned(),
+                    guid: ElementGuid::from_seed(b"meridian-wall-east-ai"),
+                    name: "East Transfer Wall (Proposed)".to_owned(),
                     kind: NodeKind::SolidFeature,
-                    inputs: vec![NodeId(1), NodeId(2)],
+                    inputs: vec![NodeId(2), NodeId(5)],
                     anchors: Vec::new(),
                     payload: NodePayload::BoxSolid {
-                        origin: [11.70, 0.30, 0.30],
-                        size: [0.30, 7.40, 3.20],
+                        origin: [17.75, 0.20, 3.82],
+                        size: [0.25, 5.60, 3.38],
                     },
                     content_hash: ContentHash::ZERO,
                 },
@@ -687,12 +810,11 @@ impl AppState {
             region,
             verification,
             diff_session,
-            "Ready — AECR Studio pavilion loaded",
+            "Ready — Meridian Office 3-storey RC frame loaded",
         )?;
         state.init_demo_federation()?;
         state.select_node(Some(NodeId(14)));
-        state.status_message =
-            "Ready — AECR Studio pavilion loaded (Column C1 selected)".to_owned();
+        state.status_message = "Ready — Meridian Office loaded (Column C-204 selected)".to_owned();
         Ok(state)
     }
 
@@ -736,10 +858,10 @@ impl AppState {
             .map_or(1, |rec| rec.timestamp_utc_ns.saturating_add(1));
 
         let camera = OrbitCamera::new(
-            [5.0, 4.0, 1.8],
-            FRAC_PI_4,
-            0.52,
-            18.0,
+            [9.0, 6.0, 5.4],
+            -0.68,
+            0.36,
+            28.0,
             ProjectionMode::Perspective {
                 fov_y_rad: FRAC_PI_4,
             },
@@ -773,11 +895,21 @@ impl AppState {
             bvh: SceneBvh::build(Vec::new()),
             world_bounds: Aabb3::empty(),
             overlay_states: BTreeMap::new(),
-            workspace_role: WorkspaceRole::Architecture,
+            workspace_role: WorkspaceRole::Structure,
             last_tier2_report: None,
             active_dock_tab: DockTab::Diagnostics,
             theme: ThemeMode::Dark,
             studio_view: StudioView::Model3D,
+            analysis_overlay: false,
+            active_load_case: "ULS 01".to_owned(),
+            browser_tab: BrowserTab::Model,
+            inspector_tab: InspectorTab::Properties,
+            bottom_drawer_tab: None,
+            ortho_enabled: true,
+            snaps_enabled: true,
+            display_units: "mm".to_owned(),
+            view_scale: "1:100".to_owned(),
+            multiview_split: false,
             command_palette_open: false,
             status_message: status_message.into(),
             viewport_size: (DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H),
@@ -839,6 +971,51 @@ impl AppState {
         self.command_palette_open = open;
     }
 
+    /// Toggles the `[Model | Analysis]` FEA overlay mode in the center viewport.
+    pub fn set_analysis_overlay(&mut self, enabled: bool) {
+        if self.analysis_overlay != enabled {
+            self.analysis_overlay = enabled;
+            self.status_message = if enabled {
+                format!("Analysis overlay active ({})", self.active_load_case)
+            } else {
+                "Model view active".to_owned()
+            };
+            self.bump_scene_revision();
+        }
+    }
+
+    /// Switches the active Left Browser tab (`Model | Views | Coord`).
+    pub fn set_browser_tab(&mut self, tab: BrowserTab) {
+        self.browser_tab = tab;
+    }
+
+    /// Switches the active Right Inspector tab (`Properties | Results | Meta`).
+    pub fn set_inspector_tab(&mut self, tab: InspectorTab) {
+        self.inspector_tab = tab;
+    }
+
+    /// Opens or closes the collapsible bottom drawer on `tab`.
+    pub fn set_bottom_drawer_tab(&mut self, tab: Option<BottomDrawerTab>) {
+        self.bottom_drawer_tab = tab;
+    }
+
+    /// Toggles the collapsible bottom drawer for `tab` (closes if already active on `tab`).
+    pub fn toggle_bottom_drawer(&mut self, tab: BottomDrawerTab) {
+        if self.bottom_drawer_tab == Some(tab) {
+            self.bottom_drawer_tab = None;
+        } else {
+            self.bottom_drawer_tab = Some(tab);
+        }
+    }
+
+    /// Enables or disables side-by-side multi-view split (`Level 02 Plan` + `3D Structure`).
+    pub fn set_multiview_split(&mut self, enabled: bool) {
+        if self.multiview_split != enabled {
+            self.multiview_split = enabled;
+            self.bump_scene_revision();
+        }
+    }
+
     /// Populates the federated 3-discipline demo (`Host Architecture`, `Linked Structure Rev 1`,
     /// `Linked MEP Rev 1`) and runs initial clash reconciliation so realistic hard and clearance
     /// clashes are ready on load.
@@ -862,22 +1039,22 @@ impl AppState {
             shared_coords: host_coords,
             elements: vec![
                 linked_box_element(
-                    b"demo-link-struct-girder-sb1",
+                    b"meridian-link-struct-girder-sb1",
                     "Transfer Girder S-B1",
-                    [4.20, 4.40, 2.85],
-                    [11.10, 4.70, 3.15],
+                    [7.00, 2.80, 4.50],
+                    [11.00, 3.20, 5.00],
                 ),
                 linked_box_element(
-                    b"demo-link-struct-pier-sc1",
-                    "East Structural Pier S-C1",
-                    [10.60, 5.20, 0.32],
-                    [11.00, 5.60, 3.16],
+                    b"meridian-link-struct-pier-sc1",
+                    "East Bracing Strut S-C1",
+                    [14.00, 8.80, 4.00],
+                    [14.40, 9.20, 6.50],
                 ),
                 linked_box_element(
-                    b"demo-link-struct-tie-sb2",
-                    "Roof Bracing Tie S-B2",
-                    [4.20, 1.80, 2.90],
-                    [7.60, 2.05, 3.12],
+                    b"meridian-link-struct-tie-sb2",
+                    "Atrium Bracing Tie S-B2",
+                    [7.20, 8.80, 8.20],
+                    [10.80, 9.10, 8.50],
                 ),
             ],
         };
@@ -890,22 +1067,22 @@ impl AppState {
             shared_coords: host_coords,
             elements: vec![
                 linked_box_element(
-                    b"demo-link-mep-supply-md1",
+                    b"meridian-link-mep-supply-md1",
                     "AHU Main Supply Duct M-D1",
-                    [5.40, 4.10, 2.92],
-                    [6.20, 5.00, 3.15],
+                    [8.50, 2.50, 4.60],
+                    [9.30, 3.50, 4.90],
                 ),
                 linked_box_element(
-                    b"demo-link-mep-riser-mp1",
+                    b"meridian-link-mep-riser-mp1",
                     "Chilled Water Riser M-P1",
-                    [10.37, 5.32, 0.35],
-                    [10.53, 5.48, 3.10],
+                    [13.78, 8.92, 4.20],
+                    [13.92, 9.08, 6.20],
                 ),
                 linked_box_element(
-                    b"demo-link-mep-exhaust-md2",
-                    "South Exhaust Duct M-D2",
-                    [1.60, -0.05, 2.80],
-                    [2.40, 0.45, 3.15],
+                    b"meridian-link-mep-exhaust-md2",
+                    "Core Exhaust Duct M-D2",
+                    [2.50, 11.50, 4.60],
+                    [3.30, 12.10, 4.95],
                 ),
             ],
         };
@@ -1719,8 +1896,7 @@ impl AppState {
                             node_id: Some(node.id),
                             global_id: Some(node.guid.clone()),
                             rate_code: DEFAULT_WALL_RATE.to_owned(),
-                            description: "Masonry Perimeter Walling (115mm clay brickwork)"
-                                .to_owned(),
+                            description: "Core & Partition Walling".to_owned(),
                             kind: ElementKind::Wall(WallTakeoff {
                                 work_section: WorkSection::BrickworkAndBlockwork,
                                 length_m,
@@ -1744,13 +1920,13 @@ impl AppState {
                                 openings: Vec::new(),
                             }),
                         });
-                    } else if lower_name.contains("beam") {
+                    } else if lower_name.contains("beam") || lower_name.contains("col") {
                         elements.push(ElementInput {
-                            element_id: format!("beam-frame-{}", node.id.get()),
+                            element_id: format!("frame-concrete-{}", node.id.get()),
                             node_id: Some(node.id),
                             global_id: Some(node.guid.clone()),
                             rate_code: DEFAULT_FRAME_CONCRETE_RATE.to_owned(),
-                            description: "Structural Frame Concrete (Columns & Roof Beams, C30/37)"
+                            description: "Structural Frame Concrete (RC Columns & Beams, C30/37)"
                                 .to_owned(),
                             kind: ElementKind::Slab(SlabTakeoff {
                                 work_section: WorkSection::ConcreteWork,
@@ -1767,13 +1943,16 @@ impl AppState {
                             DEFAULT_CONCRETE_RATE,
                             WorkSection::ConcreteWork,
                         )?);
-                        if lower_name.contains("roof") {
+                        if lower_name.contains("roof")
+                            || lower_name.contains("level 02")
+                            || lower_name.contains("level 03")
+                        {
                             elements.push(ElementInput {
-                                element_id: format!("roof-soffit-{}", node.id.get()),
+                                element_id: format!("slab-soffit-{}", node.id.get()),
                                 node_id: Some(node.id),
                                 global_id: Some(node.guid.clone()),
                                 rate_code: DEFAULT_SOFFIT_FORMWORK_RATE.to_owned(),
-                                description: "Suspended Roof Slab Soffit & Edge Formwork"
+                                description: "Suspended Floor & Roof Slab Soffit Formwork"
                                     .to_owned(),
                                 kind: ElementKind::Slab(SlabTakeoff {
                                     work_section: WorkSection::Formwork,
@@ -1795,7 +1974,7 @@ impl AppState {
                         node_id: Some(node.id),
                         global_id: Some(node.guid.clone()),
                         rate_code: DEFAULT_FRAME_CONCRETE_RATE.to_owned(),
-                        description: "Structural Frame Concrete (Columns & Roof Beams, C30/37)"
+                        description: "Structural Frame Concrete (RC Columns & Beams, C30/37)"
                             .to_owned(),
                         kind: ElementKind::Slab(SlabTakeoff {
                             work_section: WorkSection::ConcreteWork,
@@ -1806,20 +1985,6 @@ impl AppState {
                             voids: Vec::new(),
                         }),
                     });
-                    elements.push(ElementInput {
-                        element_id: format!("col-rebar-{}", node.id.get()),
-                        node_id: Some(node.id),
-                        global_id: Some(node.guid.clone()),
-                        rate_code: DEFAULT_REBAR_RATE.to_owned(),
-                        description: "Structural Steel Column Reinforcement (Grade B500B)"
-                            .to_owned(),
-                        kind: ElementKind::Rebar(RebarTakeoff {
-                            bar_diameter_mm: 20,
-                            bar_length_m: *height,
-                            bar_count: 8,
-                            lap_factor: 1.10,
-                        }),
-                    });
                 }
                 _ => {}
             }
@@ -1827,8 +1992,35 @@ impl AppState {
         for wall in extract_walls_from_pig(self.bus.graph()) {
             elements.extend(wall.to_cost_inputs(None));
         }
+
+        // Reconcile BOQ Reinforcement directly with the BS 8666:2020 Bar Bending Schedule.
+        let bbs = crate::io::compile_bbs_from_graph(self.bus.graph())?;
+        if bbs.total_tonnes > 0.0 {
+            let bbs_guid = ElementGuid::from_seed(b"meridian-bbs-rebar");
+            elements.extend(bbs_to_quantity_items(&bbs, DEFAULT_REBAR_RATE, bbs_guid));
+        }
+
         let compiler = BoqCompiler::new(self.rate_book.clone(), self.region.clone());
-        self.boq = Some(compiler.compile("aecr Demo Building", &elements)?);
+        let mut doc = compiler.compile("Meridian Office", &elements)?;
+
+        // Ensure the compiled BOQ Reinforcement line item matches BS 8666:2020 `bbs.total_tonnes`
+        // to exact precision (zero BS 4449 table rounding drift).
+        if bbs.total_tonnes > 0.0 {
+            let mut reconciled = false;
+            for line in &mut doc.lines {
+                if line.rate_code == DEFAULT_REBAR_RATE {
+                    line.net_qty = bbs.total_tonnes;
+                    line.gross_qty = bbs.total_tonnes;
+                    line.amount_minor = (line.net_qty * (line.rate_minor as f64)).round() as i64;
+                    reconciled = true;
+                }
+            }
+            if reconciled {
+                doc.total_minor = doc.lines.iter().map(|l| l.amount_minor).sum();
+            }
+        }
+
+        self.boq = Some(doc);
         Ok(())
     }
 
@@ -2122,7 +2314,7 @@ mod tests {
         use super::{DockTab, WorkspaceRole};
 
         let mut state = AppState::with_demo_scene()?;
-        assert_eq!(state.workspace_role, WorkspaceRole::Architecture);
+        assert_eq!(state.workspace_role, WorkspaceRole::Structure);
 
         state.set_workspace_role(WorkspaceRole::CostQs);
         assert_eq!(state.workspace_role, WorkspaceRole::CostQs);
@@ -2133,8 +2325,8 @@ mod tests {
             Some(WorkspaceRole::CodeReviewer)
         );
 
-        state.set_workspace_role(WorkspaceRole::Structure);
-        assert_eq!(state.active_dock_tab, DockTab::Diagnostics);
+        state.set_workspace_role(WorkspaceRole::Architecture);
+        assert_eq!(state.active_dock_tab, DockTab::AiDiff);
         Ok(())
     }
 

@@ -1,33 +1,42 @@
-//! Root AEC Studio shell component providing reactive state, dual-theme stylesheets,
-//! configurable presets for screenshot capture, and global shortcuts.
+//! Root AEC Studio canonical 144px-chrome shell component.
+//!
+//! Layout stack:
+//! - Top Bar (`44px`)
+//! - Single Docked Action Toolstrip (`40px`)
+//! - Middle Workbench Band (`248px` Left Browser | Center Viewport Stack with `32px` Tab Bar +
+//!   Canvas + Collapsible `210px` Bottom Drawer | `288px` Right Inspector)
+//! - Bottom Status Bar (`28px`)
 
 use std::sync::Arc;
 
+use aecr_view::{FACE_MAX_Z, ProjectionMode, RenderMode};
 use dioxus_native::prelude::*;
 use dioxus_native::winit::event::{ElementState, WindowEvent};
 use dioxus_native::winit::keyboard::ModifiersState;
 use dioxus_native::winit::window::Window;
 
+use crate::authoring::AuthoringTool;
+use crate::components::bottom_drawer::BottomDrawer;
 use crate::components::command_palette::CommandPalette;
 use crate::components::header::Header;
 use crate::components::inspector::Inspector;
 use crate::components::model_views::{
     AiDiffView, ClashCoordView, CodeAuditView, CommandLogView, CostBoq5DView, PlanSheet2DView,
-    SyncCdeView,
+    PlanViewportPane, SyncCdeView,
 };
-use crate::components::project_tree::ProjectTree;
 use crate::components::sidebar::Sidebar;
 use crate::components::status_bar::StatusBar;
+use crate::components::toolstrip::Toolstrip;
 use crate::components::viewport::Viewport;
 use crate::shortcuts::{KeyChord, match_shortcut};
-use crate::state::{AppState, StudioView, ThemeMode};
+use crate::state::{AppState, BottomDrawerTab, BrowserTab, InspectorTab, StudioView, ThemeMode};
 use crate::viewport_bridge::{SharedViewportBridge, new_shared_bridge, sync_bridge};
 
 const TOKENS_CSS: &str = include_str!("../../assets/tokens.css");
 const LAYOUT_CSS: &str = include_str!("../../assets/layout.css");
 const THEME_CSS: &str = include_str!("../../assets/theme.css");
 
-/// Launch configuration for [`StudioRoot`] allowing preset [`StudioView`] and [`ThemeMode`].
+/// Launch configuration for [`StudioRoot`] allowing preset views, themes, and tool/panel states.
 #[derive(Props, Clone, PartialEq, Eq)]
 pub struct StudioRootProps {
     /// Initial workspace view rendered in the main studio canvas.
@@ -36,9 +45,36 @@ pub struct StudioRootProps {
     /// Initial color theme (`Dark` or `Light`).
     #[props(default = ThemeMode::Dark)]
     pub initial_theme: ThemeMode,
-    /// Whether the `Cmd+K` command palette modal starts open (used by headless screenshot presets).
+    /// Whether the `Ctrl+K` command palette modal starts open.
     #[props(default)]
     pub open_command_palette: bool,
+    /// Initial active authoring tool (defaults to `Select`).
+    #[props(default = AuthoringTool::Select)]
+    pub initial_tool: AuthoringTool,
+    /// Whether to seed an active `pending_start` anchor for live authoring ghost preview.
+    #[props(default)]
+    pub seed_authoring_ghost: bool,
+    /// Whether the `[Model | Analysis]` FEA overlay mode starts enabled.
+    #[props(default)]
+    pub initial_analysis_overlay: bool,
+    /// Initial Left Browser tab (`Model | Views | Coord`).
+    #[props(default = BrowserTab::Model)]
+    pub initial_browser_tab: BrowserTab,
+    /// Initial Right Inspector tab (`Properties | Results | Meta`).
+    #[props(default = InspectorTab::Properties)]
+    pub initial_inspector_tab: InspectorTab,
+    /// Initial collapsible bottom drawer tab (`None` = closed).
+    #[props(default)]
+    pub initial_bottom_drawer: Option<BottomDrawerTab>,
+    /// Whether side-by-side multi-view split (`Level 02 Plan` + `3D Structure`) starts active.
+    #[props(default)]
+    pub initial_multiview_split: bool,
+    /// Whether the 3D section box starts enabled (cut through Level 02).
+    #[props(default)]
+    pub initial_section_cut: bool,
+    /// Optional element name to select on launch (e.g. `"Beam B-204"` for FEA results).
+    #[props(default)]
+    pub initial_selected_name: Option<&'static str>,
 }
 
 /// Top-level zero-arg Dioxus Native component for desktop launcher and default tests.
@@ -52,19 +88,59 @@ pub fn RootApp() -> Element {
     }
 }
 
-/// Configurable AEC Studio shell accepting initial [`StudioView`] and [`ThemeMode`] presets.
+/// Canonical 144px-chrome AEC Studio shell.
 #[component]
 pub fn StudioRoot(props: StudioRootProps) -> Element {
     let initial_view = props.initial_view;
     let initial_theme = props.initial_theme;
     let open_command_palette = props.open_command_palette;
+    let initial_tool = props.initial_tool;
+    let seed_authoring_ghost = props.seed_authoring_ghost;
+    let initial_analysis_overlay = props.initial_analysis_overlay;
+    let initial_browser_tab = props.initial_browser_tab;
+    let initial_inspector_tab = props.initial_inspector_tab;
+    let initial_bottom_drawer = props.initial_bottom_drawer;
+    let initial_multiview_split = props.initial_multiview_split;
+    let initial_section_cut = props.initial_section_cut;
+    let initial_selected_name = props.initial_selected_name;
 
     let init_result = use_hook(|| {
         AppState::with_rich_demo_scene()
             .map(|mut s| {
+                s.set_viewport_size(904, 756);
                 s.set_theme(initial_theme);
                 s.set_studio_view(initial_view);
                 s.set_command_palette_open(open_command_palette);
+                s.set_browser_tab(initial_browser_tab);
+                s.set_inspector_tab(initial_inspector_tab);
+                s.set_bottom_drawer_tab(initial_bottom_drawer);
+                s.set_multiview_split(initial_multiview_split);
+                if let Some(target_name) = initial_selected_name
+                    && let Some(found_id) = s
+                        .bus
+                        .graph()
+                        .nodes()
+                        .values()
+                        .find(|n| n.name == target_name)
+                        .map(|n| n.id)
+                {
+                    s.select_node(Some(found_id));
+                }
+                if initial_tool != AuthoringTool::Select {
+                    s.set_authoring_tool(initial_tool);
+                    if seed_authoring_ghost {
+                        s.authoring.pending_start = Some([6.0, 0.0, 3.6]);
+                        s.bump_overlay_revision_pub();
+                    }
+                }
+                if initial_analysis_overlay {
+                    let _ = s.run_tier2_verification();
+                    s.set_analysis_overlay(true);
+                }
+                if initial_section_cut {
+                    s.toggle_section_box();
+                    let _ = s.set_section_face_offset(FACE_MAX_Z, 7.1);
+                }
                 s
             })
             .map_err(|e| e.to_string())
@@ -90,14 +166,23 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         CopyValue::new(new_shared_bridge(&snapshot))
     });
 
-    let (active_view, active_theme, palette_open) = {
+    let (active_view, active_theme, palette_open, multiview_split, has_drawer) = {
         let current = state.read();
         sync_bridge(&bridge.read(), &current);
         (
             current.studio_view,
             current.theme,
             current.command_palette_open,
+            current.multiview_split,
+            current.bottom_drawer_tab.is_some(),
         )
+    };
+
+    let show_inspector = matches!(active_view, StudioView::Model3D);
+    let body_class = if show_inspector {
+        "studio-body studio-body-3col"
+    } else {
+        "studio-body studio-body-2col"
     };
 
     let has_window = try_consume_context::<Arc<dyn Window>>().is_some();
@@ -110,35 +195,238 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             GlobalShortcutsHost {}
         }
         div { class: "studio-shell", "data-theme": active_theme.as_attr(),
-            Sidebar {}
-            div { class: "studio-main-column",
-                Header {}
-                main { class: "studio-workspace",
-                    match active_view {
-                        StudioView::Model3D => rsx! {
-                            div { class: "model3d-layout",
-                                div { class: "model3d-canvas-col",
-                                    Viewport {}
-                                }
-                                aside { class: "model3d-right-col",
-                                    ProjectTree {}
-                                    Inspector {}
+            Header {}
+            Toolstrip {}
+            div { class: "{body_class}",
+                Sidebar {}
+                div { class: "studio-center-col",
+                    CenterTabBar {}
+                    main { class: "studio-center-main",
+                        match active_view {
+                            StudioView::Model3D => {
+                                if multiview_split {
+                                    rsx! {
+                                        div { class: "multiview-split-grid",
+                                            div { class: "multiview-pane",
+                                                div { class: "multiview-pane-header",
+                                                    span { class: "field-value-mono", "Level 02 Plan (+3.6 m)" }
+                                                    span { class: "pill-badge badge-muted", "1:100" }
+                                                }
+                                                PlanViewportPane {}
+                                            }
+                                            div { class: "multiview-pane",
+                                                div { class: "multiview-pane-header",
+                                                    span { class: "field-value-mono", "3D Structure — Meridian Office" }
+                                                    span { class: "pill-badge badge-accent", "3D" }
+                                                }
+                                                Viewport {}
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    rsx! { Viewport {} }
                                 }
                             }
-                        },
-                        StudioView::PlanSheet2D => rsx! { PlanSheet2DView {} },
-                        StudioView::CostBoq5D => rsx! { CostBoq5DView {} },
-                        StudioView::CodeAudit => rsx! { CodeAuditView {} },
-                        StudioView::AiDiff => rsx! { AiDiffView {} },
-                        StudioView::SyncCde => rsx! { SyncCdeView {} },
-                        StudioView::ClashCoord => rsx! { ClashCoordView {} },
-                        StudioView::CommandLog => rsx! { CommandLogView {} },
+                            StudioView::PlanSheet2D => rsx! { PlanSheet2DView {} },
+                            StudioView::CostBoq5D => rsx! { CostBoq5DView {} },
+                            StudioView::CodeAudit => rsx! { CodeAuditView {} },
+                            StudioView::AiDiff => rsx! { AiDiffView {} },
+                            StudioView::SyncCde => rsx! { SyncCdeView {} },
+                            StudioView::ClashCoord => rsx! { ClashCoordView {} },
+                            StudioView::CommandLog => rsx! { CommandLogView {} },
+                        }
+                    }
+                    if has_drawer {
+                        BottomDrawer {}
                     }
                 }
-                StatusBar {}
+                if show_inspector {
+                    Inspector {}
+                }
             }
+            StatusBar {}
             if palette_open {
                 CommandPalette {}
+            }
+        }
+    }
+}
+
+/// Canonical `32px` multi-view tab bar atop the center viewport stack.
+#[component]
+fn CenterTabBar() -> Element {
+    let mut state = use_context::<Signal<AppState>>();
+    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+
+    let (active_view, multiview_split, section_enabled, analysis_overlay, render_mode, is_ortho) = {
+        let app = state.read();
+        (
+            app.studio_view,
+            app.multiview_split,
+            app.section_enabled,
+            app.analysis_overlay,
+            app.render_mode,
+            matches!(app.camera.projection, ProjectionMode::Orthographic { .. }),
+        )
+    };
+
+    let is_3d_active = active_view == StudioView::Model3D;
+
+    let render_modes = [
+        (RenderMode::PbrLite, "PBR"),
+        (RenderMode::Clay, "Clay"),
+        (RenderMode::Wireframe, "Wire"),
+        (RenderMode::DiffOverlay, "Diff"),
+    ];
+
+    let tab_cls = |active: bool| -> &'static str {
+        if active {
+            "vp-tab vp-tab-active"
+        } else {
+            "vp-tab"
+        }
+    };
+
+    let seg_cls = |active: bool| -> &'static str {
+        if active {
+            "vp-seg-btn vp-seg-btn-active"
+        } else {
+            "vp-seg-btn"
+        }
+    };
+
+    rsx! {
+        div { class: "center-tab-bar",
+            div { class: "vp-tabs-left",
+                button {
+                    class: tab_cls(
+                        active_view == StudioView::Model3D && !multiview_split && !section_enabled,
+                    ),
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        app.set_multiview_split(false);
+                        if app.section_enabled {
+                            app.toggle_section_box();
+                        }
+                        app.set_studio_view(StudioView::Model3D);
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    "3D Structure"
+                }
+                if active_view == StudioView::Model3D && !multiview_split && section_enabled {
+                    button {
+                        class: "vp-tab vp-tab-active",
+                        "Section A-A"
+                    }
+                }
+                button {
+                    class: tab_cls(active_view == StudioView::Model3D && multiview_split),
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        app.set_studio_view(StudioView::Model3D);
+                        app.set_multiview_split(true);
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    "Level 02 Plan"
+                }
+                button {
+                    class: tab_cls(active_view == StudioView::PlanSheet2D),
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        app.set_multiview_split(false);
+                        app.set_studio_view(StudioView::PlanSheet2D);
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    "S-101"
+                }
+                button {
+                    class: tab_cls(active_view == StudioView::CostBoq5D),
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        app.set_multiview_split(false);
+                        app.set_studio_view(StudioView::CostBoq5D);
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    "5D BOQ"
+                }
+                if !matches!(
+                    active_view,
+                    StudioView::Model3D | StudioView::PlanSheet2D | StudioView::CostBoq5D
+                ) {
+                    button {
+                        class: "vp-tab vp-tab-active",
+                        "{active_view.label()}"
+                    }
+                }
+            }
+
+            if is_3d_active {
+                div { class: "vp-tabs-right",
+                div { class: "vp-seg-group",
+                    button {
+                        class: seg_cls(!analysis_overlay),
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            app.set_analysis_overlay(false);
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "Model"
+                    }
+                    button {
+                        class: seg_cls(analysis_overlay),
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            app.set_analysis_overlay(true);
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "Analysis"
+                    }
+                }
+
+                div { class: "vp-seg-group",
+                    for (mode, label) in render_modes {
+                        button {
+                            key: "rm-{label}",
+                            class: seg_cls(render_mode == mode),
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.set_render_mode(mode);
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "{label}"
+                        }
+                    }
+                }
+
+                div { class: "vp-seg-group",
+                    button {
+                        class: seg_cls(!is_ortho),
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            if matches!(app.camera.projection, ProjectionMode::Orthographic { .. })
+                                && let Err(err) = app.toggle_projection()
+                            {
+                                app.status_message = format!("Projection error: {err}");
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "Persp"
+                    }
+                    button {
+                        class: seg_cls(is_ortho),
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            if matches!(app.camera.projection, ProjectionMode::Perspective { .. })
+                                && let Err(err) = app.toggle_projection()
+                            {
+                                app.status_message = format!("Projection error: {err}");
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "Ortho"
+                    }
+                }
+                }
             }
         }
     }
@@ -180,9 +468,10 @@ mod tests {
     use dioxus_native::prelude::*;
 
     use super::{RootApp, StudioRoot, StudioRootProps};
+    use crate::authoring::AuthoringTool;
     use crate::components::ai_panel::AiPanel;
     use crate::components::cde_panel::CdePanel;
-    use crate::state::{AppState, StudioView, ThemeMode};
+    use crate::state::{AppState, BrowserTab, InspectorTab, StudioView, ThemeMode};
     use crate::viewport_bridge::{SharedViewportBridge, new_shared_bridge};
 
     #[test]
@@ -201,6 +490,15 @@ mod tests {
                         initial_view: view,
                         initial_theme: theme,
                         open_command_palette: false,
+                        initial_tool: AuthoringTool::Select,
+                        seed_authoring_ghost: false,
+                        initial_analysis_overlay: false,
+                        initial_browser_tab: BrowserTab::Model,
+                        initial_inspector_tab: InspectorTab::Properties,
+                        initial_bottom_drawer: None,
+                        initial_multiview_split: false,
+                        initial_section_cut: false,
+                        initial_selected_name: None,
                     },
                 );
                 dom.rebuild_in_place();
@@ -211,6 +509,15 @@ mod tests {
                     initial_view: StudioView::Model3D,
                     initial_theme: theme,
                     open_command_palette: true,
+                    initial_tool: AuthoringTool::Select,
+                    seed_authoring_ghost: false,
+                    initial_analysis_overlay: false,
+                    initial_browser_tab: BrowserTab::Model,
+                    initial_inspector_tab: InspectorTab::Properties,
+                    initial_bottom_drawer: None,
+                    initial_multiview_split: false,
+                    initial_section_cut: false,
+                    initial_selected_name: None,
                 },
             );
             palette_dom.rebuild_in_place();

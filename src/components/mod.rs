@@ -1,6 +1,7 @@
-//! Modular Dioxus Native UI components for AECR Studio.
+//! Modular Dioxus Native UI components for AEC Studio.
 
 mod ai_panel;
+mod bottom_drawer;
 mod cde_panel;
 mod command_palette;
 mod header;
@@ -11,6 +12,7 @@ mod project_tree;
 mod root;
 mod sidebar;
 mod status_bar;
+mod toolstrip;
 mod viewport;
 
 pub use root::{RootApp, StudioRoot, StudioRootProps};

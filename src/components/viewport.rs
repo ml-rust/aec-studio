@@ -1,25 +1,18 @@
-//! Rounded 3D BIM viewport card hosting [`AecrViewportWidget`], floating toolbars,
-//! pointer orbit/pan/zoom/pick, compass/scale HUD, and AI Diff call-to-action pill.
+//! Clean 3D BIM viewport canvas hosting [`AecrViewportWidget`], pointer orbit/pan/zoom/pick,
+//! crisp `ViewCube` (`TOP / FRONT / RIGHT`), bottom-left scale bar, live authoring snap/dimension
+//! ghost overlay, and FEA displacement/utilization legend.
+//!
+//! Zero floating authoring toolbars on the canvas — all tools live in the single docked
+//! `40px` Action Toolstrip.
 
-use aecr_ai::DiffReviewStatus;
-use aecr_pig::MeasureResult;
-use aecr_view::{ProjectionMode, RenderMode};
+use aecr_view::OrbitCamera;
 use dioxus_native::CustomWidgetAttr;
 use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
 use dioxus_native::prelude::*;
 
 use crate::authoring::AuthoringTool;
-use crate::components::icons::{IconCompass, IconPlus, IconSparkles};
-use crate::state::{AppState, StudioView};
+use crate::state::AppState;
 use crate::viewport_bridge::{AecrViewportWidget, SharedViewportBridge, bridge_size, sync_bridge};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum ViewportTool {
-    Select,
-    #[default]
-    Orbit,
-    Pan,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum DragKind {
@@ -37,13 +30,12 @@ struct PointerDragState {
     moved_px: f64,
 }
 
-/// Interactive 3D BIM viewport card with floating studio toolbars and HUD.
+/// Interactive 3D BIM viewport canvas with ViewCube, scale bar, authoring ghost, and FEA legend.
 #[component]
 pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mut drag = use_signal(PointerDragState::default);
-    let mut tool = use_signal(|| ViewportTool::Orbit);
 
     let widget_attr = use_hook(|| {
         let widget = AecrViewportWidget::new(bridge.read().clone());
@@ -51,257 +43,77 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
     });
 
     let (
-        render_mode,
-        is_ortho,
-        section_enabled,
-        target,
-        distance,
-        tri_count,
-        selected_label,
-        pending_diffs,
-        studio_view,
-        active_authoring_tool,
+        active_tool,
         pending_start,
-        last_measure,
+        analysis_overlay,
+        load_case,
+        section_enabled,
+        camera,
+        viewport_size,
     ) = {
         let app = state.read();
-        let ortho = matches!(app.camera.projection, ProjectionMode::Orthographic { .. });
-        let sel = match app.primary_selected() {
-            Some(id) => app
-                .bus
-                .graph()
-                .get(id)
-                .map_or_else(|| format!("#{}", id.get()), |n| n.name.clone()),
-            None => "None".to_owned(),
-        };
-        let diffs = app
-            .diff_session
-            .groups()
-            .iter()
-            .filter(|g| g.status == DiffReviewStatus::Pending)
-            .count();
         (
-            app.render_mode,
-            ortho,
-            app.section_enabled,
-            app.camera.target,
-            app.camera.distance,
-            app.bvh.triangle_count(),
-            sel,
-            diffs,
-            app.studio_view,
             app.authoring.active_tool,
             app.authoring.pending_start,
-            app.authoring.last_measure,
+            app.analysis_overlay,
+            app.active_load_case.clone(),
+            app.section_enabled,
+            app.camera,
+            app.viewport_size,
         )
     };
 
-    let is_compact = compact || studio_view == StudioView::AiDiff;
+    let show_ghost = !compact
+        && matches!(
+            active_tool,
+            AuthoringTool::DrawWall | AuthoringTool::PlaceBeam
+        )
+        && pending_start.is_some();
 
-    let active_tool = *tool.read();
-    let authoring_tools = [
-        (AuthoringTool::Select, "Select"),
-        (AuthoringTool::DrawWall, "Wall"),
-        (AuthoringTool::PlaceColumn, "Column"),
-        (AuthoringTool::PlaceBeam, "Beam"),
-        (AuthoringTool::Measure, "Measure"),
-        (AuthoringTool::Move, "Move"),
-    ];
-    let authoring_status =
-        authoring_status_label(active_authoring_tool, pending_start, last_measure);
-    let render_modes = [
-        (RenderMode::PbrLite, "PBR-Lite"),
-        (RenderMode::Clay, "Clay"),
-        (RenderMode::Wireframe, "Wire"),
-        (RenderMode::DiffOverlay, "Diff"),
-    ];
+    let ghost_label = match active_tool {
+        AuthoringTool::PlaceBeam => "Beam B-208 · 300×550",
+        AuthoringTool::DrawWall => "Wall · 250 mm",
+        _ => "Draft",
+    };
+
+    let (vp_w, vp_h) = bridge_size(&bridge.read()).unwrap_or(viewport_size);
+    let vp_wf = f64::from(vp_w.max(1));
+    let vp_hf = f64::from(vp_h.max(1));
+    let ghost_proj = if show_ghost {
+        let p0 = pending_start.unwrap_or([6.0, 0.0, 3.6]);
+        let p1 = [p0[0] + 6.0, p0[1], p0[2]];
+        project_world_segment(&camera, vp_wf, vp_hf, p0, p1)
+    } else {
+        None
+    };
+
+    let mut set_preset_view = move |azimuth: f64, elevation: f64, label: &'static str| {
+        let mut app = state.write();
+        if let Ok(cam) = OrbitCamera::new(
+            app.camera.target,
+            azimuth,
+            elevation,
+            app.camera.distance,
+            app.camera.projection,
+        ) {
+            app.camera = cam;
+            app.status_message = format!("Camera preset: {label}");
+            app.bump_overlay_revision_pub();
+        }
+        sync_bridge(&bridge.read(), &app);
+    };
 
     rsx! {
-        section { class: "viewport-card",
-            div { class: "viewport-top-overlay",
-                div { class: "viewport-top-hud",
-                div { class: "segmented-group",
-                    button {
-                        class: seg_btn_class(active_tool == ViewportTool::Select),
-                        onclick: move |_| tool.set(ViewportTool::Select),
-                        "Select"
-                    }
-                    button {
-                        class: seg_btn_class(active_tool == ViewportTool::Orbit),
-                        onclick: move |_| tool.set(ViewportTool::Orbit),
-                        "Orbit"
-                    }
-                    button {
-                        class: seg_btn_class(active_tool == ViewportTool::Pan),
-                        onclick: move |_| tool.set(ViewportTool::Pan),
-                        "Pan"
-                    }
-                    button {
-                        class: seg_btn_class(section_enabled),
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            app.toggle_section_box();
-                            sync_bridge(&bridge.read(), &app);
-                        },
-                        "Section"
-                    }
-                }
-
-                if !is_compact {
-                    div { class: "segmented-group",
-                        button {
-                            class: "seg-btn seg-btn-icon",
-                            onclick: move |_| {
-                                let mut app = state.write();
-                                let n = app.next_node_id().get();
-                                let offset = f64::from((n % 5) as u32) * 0.8;
-                                if let Err(err) = app.create_wall(
-                                    &format!("Wall W{n}"),
-                                    [1.0 + offset, 2.0],
-                                    [6.0 + offset, 2.0],
-                                    3.2,
-                                    0.25,
-                                ) {
-                                    app.status_message = format!("Wall error: {err}");
-                                }
-                                sync_bridge(&bridge.read(), &app);
-                            },
-                            IconPlus {}
-                            span { "Wall" }
-                        }
-                        button {
-                            class: "seg-btn seg-btn-icon",
-                            onclick: move |_| {
-                                let mut app = state.write();
-                                let n = app.next_node_id().get();
-                                let offset = f64::from((n % 5) as u32) * 1.2;
-                                if let Err(err) = app.create_box_solid(
-                                    &format!("Mass B{n}"),
-                                    [2.0 + offset, 2.0, 0.25],
-                                    [1.6, 1.4, 2.4],
-                                ) {
-                                    app.status_message = format!("Box error: {err}");
-                                }
-                                sync_bridge(&bridge.read(), &app);
-                            },
-                            IconPlus {}
-                            span { "Box" }
-                        }
-                        button {
-                            class: "seg-btn seg-btn-icon",
-                            onclick: move |_| {
-                                let mut app = state.write();
-                                let n = app.next_node_id().get();
-                                let offset = f64::from((n % 5) as u32) * 1.1;
-                                if let Err(err) = app.create_cylinder_solid(
-                                    &format!("Column C{n}"),
-                                    [3.5 + offset, 4.0, 0.25],
-                                    0.24,
-                                    3.2,
-                                ) {
-                                    app.status_message = format!("Cylinder error: {err}");
-                                }
-                                sync_bridge(&bridge.read(), &app);
-                            },
-                            IconPlus {}
-                            span { "Cyl" }
-                        }
-                    }
-                }
-
-                div { class: "segmented-group",
-                    for (mode, label) in render_modes {
-                        button {
-                            key: "{label}",
-                            class: seg_btn_class(render_mode == mode),
-                            onclick: move |_| {
-                                let mut app = state.write();
-                                app.set_render_mode(mode);
-                                sync_bridge(&bridge.read(), &app);
-                            },
-                            "{label}"
-                        }
-                    }
-                }
-
-                div { class: "segmented-group",
-                    button {
-                        class: seg_btn_class(!is_ortho),
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            if matches!(app.camera.projection, ProjectionMode::Orthographic { .. })
-                                && let Err(err) = app.toggle_projection()
-                            {
-                                app.status_message = format!("Projection error: {err}");
-                            }
-                            sync_bridge(&bridge.read(), &app);
-                        },
-                        "Persp"
-                    }
-                    button {
-                        class: seg_btn_class(is_ortho),
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            if matches!(app.camera.projection, ProjectionMode::Perspective { .. })
-                                && let Err(err) = app.toggle_projection()
-                            {
-                                app.status_message = format!("Projection error: {err}");
-                            }
-                            sync_bridge(&bridge.read(), &app);
-                        },
-                        "Ortho"
-                    }
-                }
-                }
-
-                div { class: "viewport-authoring-bar",
-                    div { class: "segmented-group authoring-tool-strip",
-                        for (auth_tool, label) in authoring_tools {
-                            button {
-                                key: "auth-{label}",
-                                class: seg_btn_class(active_authoring_tool == auth_tool),
-                                onclick: move |_| {
-                                    let mut app = state.write();
-                                    app.set_authoring_tool(auth_tool);
-                                    sync_bridge(&bridge.read(), &app);
-                                },
-                                "{label}"
-                            }
-                        }
-                        if active_authoring_tool != AuthoringTool::Select {
-                            button {
-                                class: "seg-btn seg-btn-cancel",
-                                title: "Cancel active authoring tool (Esc)",
-                                onclick: move |_| {
-                                    let mut app = state.write();
-                                    app.cancel_authoring_tool();
-                                    sync_bridge(&bridge.read(), &app);
-                                },
-                                "Cancel (Esc)"
-                            }
-                        }
-                    }
-
-                    if let Some(status_text) = authoring_status {
-                        div { class: "authoring-status-pill tabular-nums",
-                            "{status_text}"
-                        }
-                    }
-                }
-            }
-
+        section { class: "viewport-stage-shell",
             div {
                 class: "viewport-canvas-stage",
                 onmousedown: move |evt| {
                     let coords = evt.element_coordinates();
                     let btn = evt.trigger_button();
                     let shift = evt.modifiers().shift();
-                    let current_tool = *tool.read();
                     let kind = match btn {
                         Some(MouseButton::Auxiliary | MouseButton::Secondary) => DragKind::Pan,
-                        Some(MouseButton::Primary) if shift || current_tool == ViewportTool::Pan => {
-                            DragKind::Pan
-                        }
+                        Some(MouseButton::Primary) if shift => DragKind::Pan,
                         Some(MouseButton::Primary) => DragKind::Orbit,
                         _ => DragKind::None,
                     };
@@ -374,122 +186,167 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                     class: "viewport-surface",
                     data: widget_attr,
                 }
-            }
 
-            div { class: "viewport-bottom-left-hud",
-                div { class: "segmented-group",
-                    button {
-                        class: "seg-btn",
-                        title: "Zoom In",
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            if let Err(err) = app.zoom_by(-1.0) {
-                                app.status_message = format!("Zoom error: {err}");
+                // Interactive ghost preview line + Endpoint snap pill + live temporary dimension
+                // projected directly from real 3D Level 02 column-top coordinates
+                if let Some((x0, y0, x1, y1)) = ghost_proj {
+                    {
+                        let vb = format!("0 0 {vp_wf:.1} {vp_hf:.1}");
+                        let snap_left = ((x0 / vp_wf) * 100.0).clamp(2.0, 86.0);
+                        let snap_top = (((y0 + 14.0) / vp_hf) * 100.0).clamp(4.0, 90.0);
+                        let mid_x = 0.5 * (x0 + x1);
+                        let mid_y = 0.5 * (y0 + y1);
+                        let dim_left = (((mid_x - 76.0) / vp_wf) * 100.0).clamp(2.0, 72.0);
+                        let dim_top = (((mid_y - 30.0) / vp_hf) * 100.0).clamp(4.0, 88.0);
+                        let snap_style = format!("left: {snap_left:.2}%; top: {snap_top:.2}%;");
+                        let dim_style = format!("left: {dim_left:.2}%; top: {dim_top:.2}%;");
+                        rsx! {
+                            div { class: "viewport-ghost-overlay",
+                                svg {
+                                    class: "ghost-svg",
+                                    width: "{vp_w}",
+                                    height: "{vp_h}",
+                                    view_box: "{vb}",
+                                    fill: "none",
+                                    line {
+                                        x1: "{x0:.1}",
+                                        y1: "{y0:.1}",
+                                        x2: "{x1:.1}",
+                                        y2: "{y1:.1}",
+                                        stroke: "#3b82f6",
+                                        stroke_width: "3",
+                                        stroke_dasharray: "7 4",
+                                    }
+                                    rect {
+                                        x: "{x0 - 6.0:.1}",
+                                        y: "{y0 - 6.0:.1}",
+                                        width: "12",
+                                        height: "12",
+                                        fill: "#10b981",
+                                        stroke: "#ffffff",
+                                        stroke_width: "1.5",
+                                    }
+                                    circle {
+                                        cx: "{x1:.1}",
+                                        cy: "{y1:.1}",
+                                        r: "5.5",
+                                        fill: "#3b82f6",
+                                        stroke: "#ffffff",
+                                        stroke_width: "1.5",
+                                    }
+                                }
+                                div { class: "ghost-snap-pill", style: "{snap_style}", "Endpoint" }
+                                div { class: "ghost-dim-pill tabular-nums", style: "{dim_style}",
+                                    "6,000 mm · {ghost_label}"
+                                }
                             }
-                            sync_bridge(&bridge.read(), &app);
-                        },
-                        "+"
-                    }
-                    button {
-                        class: "seg-btn",
-                        title: "Zoom Out",
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            if let Err(err) = app.zoom_by(1.0) {
-                                app.status_message = format!("Zoom error: {err}");
-                            }
-                            sync_bridge(&bridge.read(), &app);
-                        },
-                        "−"
-                    }
-                    button {
-                        class: "seg-btn",
-                        title: "Fit Scene",
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            if let Err(err) = app.fit_view() {
-                                app.status_message = format!("Fit error: {err}");
-                            }
-                            sync_bridge(&bridge.read(), &app);
-                        },
-                        "Fit"
-                    }
-                    span { class: "compass-chip",
-                        IconCompass {}
-                        span { "▲ N" }
+                        }
                     }
                 }
+            }
+
+            // Crisp ViewCube (TOP / FRONT / RIGHT) top-right
+            if !compact {
+                div { class: "viewcube-hud",
+                    button {
+                        class: "viewcube-face viewcube-top",
+                        title: "Top Plan View",
+                        onclick: move |_| set_preset_view(-0.68, 1.48, "TOP"),
+                        "TOP"
+                    }
+                    div { class: "viewcube-mid-row",
+                        button {
+                            class: "viewcube-face",
+                            title: "Front Elevation View",
+                            onclick: move |_| set_preset_view(-std::f64::consts::FRAC_PI_2, 0.08, "FRONT"),
+                            "FRONT"
+                        }
+                        button {
+                            class: "viewcube-face",
+                            title: "Right Elevation View",
+                            onclick: move |_| set_preset_view(0.0, 0.08, "RIGHT"),
+                            "RIGHT"
+                        }
+                    }
+                    div { class: "viewcube-actions",
+                        button {
+                            class: "viewcube-mini-btn",
+                            title: "Home Isometric View",
+                            onclick: move |_| {
+                                set_preset_view(-0.68, 0.36, "ISO");
+                                let mut app = state.write();
+                                let _ = app.fit_view();
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "ISO"
+                        }
+                        button {
+                            class: "viewcube-mini-btn",
+                            title: "Fit Scene",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                let _ = app.fit_view();
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "FIT"
+                        }
+                    }
+                }
+            }
+
+            // Bottom-left scale bar (plus active section chip when clipping is on)
+            div { class: "viewport-bottom-left-hud",
                 div { class: "scale-bar-chip",
                     span { class: "scale-bar-line" }
                     span { class: "tabular-nums", "5 m" }
                 }
-            }
-
-            if pending_diffs > 0 {
-                button {
-                    class: "viewport-diff-cta",
-                    onclick: move |_| {
-                        let mut app = state.write();
-                        app.set_studio_view(StudioView::AiDiff);
-                        sync_bridge(&bridge.read(), &app);
-                    },
-                    IconSparkles {}
-                    span { "Review AI Diff ({pending_diffs})" }
+                if section_enabled {
+                    div { class: "section-active-chip", "SECTION BOX ACTIVE · Z CUT" }
                 }
             }
 
-            div { class: "viewport-footer-strip",
-                span { class: "tabular-nums",
-                    "Target ({target[0]:.1}, {target[1]:.1}, {target[2]:.1}) m"
+            // Bottom-right FEA displacement/utilization legend when Analysis overlay is active
+            if analysis_overlay {
+                div { class: "fea-legend-hud",
+                    div { class: "fea-legend-title",
+                        span { "Displacement δ" }
+                        span { class: "tabular-nums", "{load_case}" }
+                    }
+                    div { class: "fea-legend-bar" }
+                    div { class: "fea-legend-ticks tabular-nums",
+                        span { "0.0 mm" }
+                        span { "2.5 mm" }
+                        span { "5.0 mm" }
+                    }
                 }
-                span { class: "tabular-nums", "Dist {distance:.2} m" }
-                span { class: "tabular-nums", "{tri_count} tris" }
-                span { "Selected: {selected_label}" }
             }
         }
     }
 }
 
-fn seg_btn_class(active: bool) -> &'static str {
-    if active {
-        "seg-btn seg-btn-active"
-    } else {
-        "seg-btn"
-    }
-}
-
-fn authoring_status_label(
-    tool: AuthoringTool,
-    pending_start: Option<[f64; 3]>,
-    last_measure: Option<MeasureResult>,
-) -> Option<String> {
-    match tool {
-        AuthoringTool::Select => None,
-        AuthoringTool::DrawWall => Some(if pending_start.is_some() {
-            "TOOL: WALL · Click end point".to_owned()
-        } else {
-            "TOOL: WALL · Click start point".to_owned()
-        }),
-        AuthoringTool::PlaceColumn => Some("TOOL: COLUMN · Click to place".to_owned()),
-        AuthoringTool::PlaceBeam => Some("TOOL: BEAM · Click to place".to_owned()),
-        AuthoringTool::PlaceDoor => Some("TOOL: DOOR · Click to place".to_owned()),
-        AuthoringTool::PlaceWindow => Some("TOOL: WINDOW · Click to place".to_owned()),
-        AuthoringTool::Measure => {
-            if pending_start.is_some() {
-                Some("TOOL: MEASURE · Click end point".to_owned())
-            } else if let Some(measure) = last_measure {
-                Some(format!(
-                    "TOOL: MEASURE · {:.3} m (horiz {:.3} m)",
-                    measure.distance_m, measure.horizontal_m
-                ))
-            } else {
-                Some("TOOL: MEASURE · Click start point".to_owned())
-            }
+/// Projects two 3D world-space points `[x, y, z]` into 2D viewport pixel coordinates
+/// `(x0, y0, x1, y1)` using `camera.view_proj_f64(aspect)`.
+fn project_world_segment(
+    camera: &OrbitCamera,
+    vp_w: f64,
+    vp_h: f64,
+    a: [f64; 3],
+    b: [f64; 3],
+) -> Option<(f64, f64, f64, f64)> {
+    let aspect = vp_w / vp_h.max(1.0);
+    let vp = camera.view_proj_f64(aspect).ok()?;
+    let project = |p: [f64; 3]| -> Option<(f64, f64)> {
+        let cx = vp[0][0] * p[0] + vp[1][0] * p[1] + vp[2][0] * p[2] + vp[3][0];
+        let cy = vp[0][1] * p[0] + vp[1][1] * p[1] + vp[2][1] * p[2] + vp[3][1];
+        let cw = vp[0][3] * p[0] + vp[1][3] * p[1] + vp[2][3] * p[2] + vp[3][3];
+        if !cw.is_finite() || cw <= 1e-5 {
+            return None;
         }
-        AuthoringTool::Move => Some(if pending_start.is_some() {
-            "TOOL: MOVE · Click target point".to_owned()
-        } else {
-            "TOOL: MOVE · Click base point".to_owned()
-        }),
-    }
+        let sx = (cx / cw * 0.5 + 0.5) * vp_w;
+        let sy = (0.5 - cy / cw * 0.5) * vp_h;
+        (sx.is_finite() && sy.is_finite()).then_some((sx, sy))
+    };
+    let (x0, y0) = project(a)?;
+    let (x1, y1) = project(b)?;
+    Some((x0, y0, x1, y1))
 }

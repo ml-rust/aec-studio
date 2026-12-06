@@ -11,7 +11,7 @@ use aecr_sync::{
 
 use crate::error::AppError;
 
-const DEFAULT_CONTAINER_ID: &str = "AECR-ARC-ZZ-00-M3-A-0001";
+const DEFAULT_CONTAINER_ID: &str = "AECR-STR-ZZ-00-M3-S-0001";
 const DEFAULT_WIP_REVISION: &str = "P01.01";
 pub(crate) const DEFAULT_ACTOR: &str = "local-engineer";
 

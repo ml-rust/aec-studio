@@ -1,37 +1,32 @@
-//! Unified top header (`48px`) with ISO 19650 container pill, interactive command palette,
-//! physics execution, theme switcher, and actor badge.
+//! Top studio header (`44px`) with brand mark, ISO 19650 project pill, discipline selector,
+//! command search (`Ctrl+K`), undo/redo, `Run Analysis`, and theme toggle.
 
 use aecr_sync::CdeState;
 use dioxus_native::prelude::*;
 
 use crate::command_bar::execute_command_line;
-use crate::components::icons::{IconMoon, IconPlay, IconRedo, IconSearch, IconSun, IconUndo};
-use crate::state::{AppState, ThemeMode};
+use crate::components::icons::{
+    IconCube, IconMoon, IconPlay, IconRedo, IconSearch, IconSun, IconUndo,
+};
+use crate::state::{AppState, BottomDrawerTab, InspectorTab, ThemeMode, WorkspaceRole};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
-/// Unified top studio header (`48px`).
+/// Canonical `44px` top studio bar.
 #[component]
 pub fn Header() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mut command_draft = use_signal(String::new);
 
-    let (container_code, cde_state, can_undo, can_redo, theme, actor_initial) = {
+    let (container_code, cde_state, active_role, can_undo, can_redo, theme) = {
         let app = state.read();
-        let initial = app
-            .cde
-            .actor
-            .as_str()
-            .chars()
-            .next()
-            .map_or('A', |ch| ch.to_ascii_uppercase());
         (
             app.cde.container_id().canonical_code(),
             app.cde.state(),
+            app.workspace_role,
             app.bus.can_undo(),
             app.bus.can_redo(),
             app.theme,
-            initial,
         )
     };
 
@@ -46,17 +41,50 @@ pub fn Header() -> Element {
         CdeState::Archived => ("pill-badge badge-muted", "ARCHIVED", "status-dot dot-muted"),
     };
 
+    let disciplines = [
+        (WorkspaceRole::Architecture, "Architecture"),
+        (WorkspaceRole::Structure, "Structure"),
+        (WorkspaceRole::Mep, "MEP"),
+        (WorkspaceRole::Civil, "Civil"),
+    ];
+
     let draft_val = command_draft.read().clone();
 
     rsx! {
         header { class: "studio-header",
             div { class: "header-left",
+                div { class: "header-brand",
+                    div { class: "brand-mark-sm",
+                        IconCube {}
+                    }
+                    span { class: "brand-title", "AEC Studio" }
+                }
+
                 div { class: "container-pill",
                     span { class: "{dot_class}" }
-                    span { class: "container-project", "Office Block" }
+                    span { class: "container-project", "Meridian Office" }
                     span { class: "container-sep", "·" }
                     span { class: "container-code", "{container_code}" }
                     span { class: "{cde_pill_class}", "{cde_short}" }
+                }
+
+                div { class: "discipline-seg",
+                    for (role, label) in disciplines {
+                        button {
+                            key: "{label}",
+                            class: if active_role == role {
+                                "disc-btn disc-btn-active"
+                            } else {
+                                "disc-btn"
+                            },
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.set_workspace_role(role);
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "{label}"
+                        }
+                    }
                 }
             }
 
@@ -67,7 +95,7 @@ pub fn Header() -> Element {
                         input {
                             class: "command-pill-input",
                             r#type: "text",
-                            placeholder: "Search or run command...",
+                            placeholder: "Search commands, elements, views...",
                             value: "{draft_val}",
                             oninput: move |evt| command_draft.set(evt.value()),
                             onkeydown: move |evt| {
@@ -86,17 +114,17 @@ pub fn Header() -> Element {
                             },
                         }
                         if draft_val.is_empty() {
-                            span { class: "header-search-placeholder", "Search or run command..." }
+                            span { class: "header-search-placeholder", "Search commands, elements..." }
                         }
                     }
                     button {
                         class: "kbd-chip kbd-chip-btn",
                         r#type: "button",
-                        title: "Open Command Palette (Cmd+K)",
+                        title: "Open Command Palette (Ctrl+K)",
                         onclick: move |_| {
                             state.write().toggle_command_palette();
                         },
-                        "Cmd K"
+                        "Ctrl+K"
                     }
                 }
             }
@@ -104,7 +132,7 @@ pub fn Header() -> Element {
             div { class: "header-right",
                 button {
                     class: "icon-btn",
-                    title: "Undo",
+                    title: "Undo (Ctrl+Z)",
                     disabled: !can_undo,
                     onclick: move |_| {
                         let mut app = state.write();
@@ -117,7 +145,7 @@ pub fn Header() -> Element {
                 }
                 button {
                     class: "icon-btn",
-                    title: "Redo",
+                    title: "Redo (Ctrl+Y)",
                     disabled: !can_redo,
                     onclick: move |_| {
                         let mut app = state.write();
@@ -133,16 +161,24 @@ pub fn Header() -> Element {
                     onclick: move |_| {
                         let mut app = state.write();
                         if let Err(err) = app.run_tier2_verification() {
-                            app.status_message = format!("Physics error: {err}");
+                            app.status_message = format!("Analysis error: {err}");
+                        } else {
+                            app.set_analysis_overlay(true);
+                            app.set_inspector_tab(InspectorTab::Results);
+                            app.set_bottom_drawer_tab(Some(BottomDrawerTab::AnalysisResults));
                         }
                         sync_bridge(&bridge.read(), &app);
                     },
                     IconPlay {}
-                    span { "Run Physics" }
+                    span { "Run Analysis" }
                 }
                 button {
                     class: "icon-btn",
-                    title: if theme == ThemeMode::Dark { "Switch to Light Theme" } else { "Switch to Dark Theme" },
+                    title: if theme == ThemeMode::Dark {
+                        "Switch to Light Theme"
+                    } else {
+                        "Switch to Dark Theme"
+                    },
                     onclick: move |_| {
                         let mut app = state.write();
                         app.toggle_theme();
@@ -154,7 +190,6 @@ pub fn Header() -> Element {
                         IconMoon {}
                     }
                 }
-                div { class: "actor-avatar", title: "Active Author", "{actor_initial}" }
             }
         }
     }
