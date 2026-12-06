@@ -7,6 +7,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-06
+
+### Added
+
+- `mep`: add 3D `MEP` viewport mode (`studio-mep-systems.png`) backed by `mepr::duct::size_duct_tree` and `darcy_weisbach_headloss` rendering rooftop `AHU-01`, `600x400` vertical supply shaft, `500x300` plenum trunks, `300x200` zone branches, 8 unobstructed `600x600` supply diffusers, `CHW-S`/`CHW-R` loops, orthogonal `FIRE-R` wet riser, and `ASHRAE 90.1 / MS 1525` telemetry.
+- `civil`: add 3D `Civil` viewport mode (`studio-civil-site.png`) backed by `aecr::civil` (`TinSurface`, `GradingPad`, `compute_cut_fill_tin`, `Alignment3D`, `evaluate_detention_pond`) rendering smooth hypsometric terrain with `0.5 m` and `1.0 m` marching-triangles iso-elevation contours, curved asphalt road corridor, East OSD stormwater pond with safety berm, and `MSMA / HDS-5` telemetry.
+- `fea`: add Eurocode 2 hogging flexural resistance (`M_Rd- = 184.3 kN·m`, `M D/C 0.35 PASS`) from scheduled `3 B20` top reinforcement and dashed amber `±V_Rd,s = ±149.8 kN` shear capacity envelopes on the SFD chart.
+
+### Changed
+
+- `release`: extract GitHub Release descriptions automatically from the matching Keep a Changelog 1.1.0 section in `CHANGELOG.md`.
+
 ## [0.3.0] - 2026-12-06
 
 ### Added
@@ -41,7 +53,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `authoring`: add click-to-draw tool session (`Select`, `Wall`, `Column`, `Beam`, `Measure`, `Move`, etc.) with precision `SnapEngine` snaps, `PinRegistry`, parametric starter families, Rhino-style command bar, and `Cmd+K` palette.
 - `deliverables`: add ISO A3 `S-101` framing plan export (`PDF/A-2b`, `DXF`, `SVG`), virtualized 5D BOQ with BS 8666:2020 Bar Bending Schedule reconciliation, split 3D Clash Coordination with BCF 3.0 export, ISO 19650 CDE push/pull, `DRAFT_WAL` crash recovery, and 13-tool live open-session MCP server.
 
-[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/ml-rust/aec-studio/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ml-rust/aec-studio/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ml-rust/aec-studio/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ml-rust/aec-studio/releases/tag/v0.1.0
