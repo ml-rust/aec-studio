@@ -7,6 +7,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-06
+
+### Added
+
+- `file-io`: add native OS Open, Save, Save As, Import IFC, and Export file dialogs via `rfd` (`Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`, header Open/Save buttons, `FILE & PROJECT` `Cmd+K` actions, and `new-blank` empty metric project template) with headless test/CI fallback.
+- `recovery`: add `DRAFT_WAL` crash-recovery startup banner (`Recover Draft` / `Discard Draft`) when reopening a project with an unrecovered in-flight draft.
+- `geodesy`: add dynamic `origin_shift_m` subtraction in `f64` across `SceneBuilder`, `CachedCpuScene`, and `GpuCompositor` preserving sub-0.1 mm `f32` precision at Malaysian GDM2000/RSO coordinates.
+
+### Changed
+
+- `deps`: upgrade workspace engine dependencies to `aecr 0.11` (`UndoDeltaFrame`, incremental dirty Merkle hashing, persistent `redb` `aecr-sync`, Deflate `.bcfzip`), `ifcr 0.4`, `solvr 0.6.1`, and `numr 1.1`.
+
+### Fixed
+
+- `shortcuts`: add `text_input_focused` guard on `GlobalShortcutsHost` so bare keys (`Backspace`, `Delete`, `f`, `x`, `p`, `1`–`4`) never delete 3D elements or trigger camera actions while typing in inputs.
+
 ## [0.9.0] - 2026-12-06
 
 ### Added
@@ -105,7 +121,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `authoring`: add click-to-draw tool session (`Select`, `Wall`, `Column`, `Beam`, `Measure`, `Move`, etc.) with precision `SnapEngine` snaps, `PinRegistry`, parametric starter families, Rhino-style command bar, and `Cmd+K` palette.
 - `deliverables`: add ISO A3 `S-101` framing plan export (`PDF/A-2b`, `DXF`, `SVG`), virtualized 5D BOQ with BS 8666:2020 Bar Bending Schedule reconciliation, split 3D Clash Coordination with BCF 3.0 export, ISO 19650 CDE push/pull, `DRAFT_WAL` crash recovery, and 13-tool live open-session MCP server.
 
-[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/ml-rust/aec-studio/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/ml-rust/aec-studio/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/ml-rust/aec-studio/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/ml-rust/aec-studio/compare/v0.6.0...v0.7.0
