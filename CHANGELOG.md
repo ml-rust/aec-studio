@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- `library`: add searchable 54-family parametric Library browser (`Model`/`Views`/`Library`/`Coord`), interactive `Ref Level` (`L01`/`L02`/`L03`/`Roof`) and rotation pills, and full-width unclipped family cards.
+- `ribbon`: wire every Architecture, Structure, MEP, and Civil ribbon button to real parametric families, authoring tools, or code audit views with active tool highlighting.
+- `viewport`: add rich 3D mesh tessellation for full-footprint gable roofs with overhangs and ridge trim, flush floor-to-floor RC staircases with balusters, precast concrete benches, broadleaf and palm trees in raised planters, ramps, glass railings, pad footings, and 3D beam authoring ghost solids.
+- `fea`: align 3D displacement contours with column axial shortening, zero-at-support bay bending, and open-bay `Beam B-201` mid-span deflection (`4.2 mm`), and report flexural (`M_Ed / M_Rd`), stirrup shear (`V_Ed / V_Rd,s`), and SLS checks.
+
 ## 0.1.0
 
 - `aec-studio`: initial standalone pure-Rust `dioxus-native` AEC and BIM desktop studio built on `aecr 0.7`, `cadr 0.3`, `ifcr 0.3`, `femr 0.2`, `electr 0.2`, `mepr 0.2`, `zerompk 0.8`, and `sonic-rs 0.5`.
