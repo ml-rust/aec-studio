@@ -1031,60 +1031,84 @@ impl AppState {
             &host_coords,
         )?;
 
+        let mut struct_elements = vec![
+            linked_box_element(
+                b"meridian-link-struct-girder-sb1",
+                "Transfer Girder S-B1",
+                [7.00, 2.80, 4.50],
+                [11.00, 3.20, 5.00],
+            ),
+            linked_box_element(
+                b"meridian-link-struct-pier-sc1",
+                "East Bracing Strut S-C1",
+                [14.00, 8.80, 4.00],
+                [14.40, 9.20, 6.50],
+            ),
+            linked_box_element(
+                b"meridian-link-struct-tie-sb2",
+                "Atrium Bracing Tie S-B2",
+                [7.20, 8.80, 8.20],
+                [10.80, 9.10, 8.50],
+            ),
+        ];
+        for idx in 0..58_usize {
+            let x = (idx % 10) as f64 * 1.5;
+            let y = (idx / 10) as f64 * 1.5;
+            let seed = format!("meridian-link-struct-member-{idx}");
+            struct_elements.push(linked_box_element(
+                seed.as_bytes(),
+                &format!("RC Frame Member S-{:03}", idx + 10),
+                [x, y, 12.2],
+                [x + 0.35, y + 0.35, 12.6],
+            ));
+        }
         let linked_struct = LinkedModel {
             id: "LINK-STRUCT".to_owned(),
             name: "Linked Structure Rev 1".to_owned(),
             discipline: DisciplineTag::Structure,
             revision: 1,
             shared_coords: host_coords,
-            elements: vec![
-                linked_box_element(
-                    b"meridian-link-struct-girder-sb1",
-                    "Transfer Girder S-B1",
-                    [7.00, 2.80, 4.50],
-                    [11.00, 3.20, 5.00],
-                ),
-                linked_box_element(
-                    b"meridian-link-struct-pier-sc1",
-                    "East Bracing Strut S-C1",
-                    [14.00, 8.80, 4.00],
-                    [14.40, 9.20, 6.50],
-                ),
-                linked_box_element(
-                    b"meridian-link-struct-tie-sb2",
-                    "Atrium Bracing Tie S-B2",
-                    [7.20, 8.80, 8.20],
-                    [10.80, 9.10, 8.50],
-                ),
-            ],
+            elements: struct_elements,
         };
 
+        let mut mep_elements = vec![
+            linked_box_element(
+                b"meridian-link-mep-supply-md1",
+                "AHU Main Supply Duct M-D1",
+                [8.50, 2.50, 4.60],
+                [9.30, 3.50, 4.90],
+            ),
+            linked_box_element(
+                b"meridian-link-mep-riser-mp1",
+                "Chilled Water Riser M-P1",
+                [13.78, 8.92, 4.20],
+                [13.92, 9.08, 6.20],
+            ),
+            linked_box_element(
+                b"meridian-link-mep-exhaust-md2",
+                "Core Exhaust Duct M-D2",
+                [2.50, 11.50, 4.60],
+                [3.30, 12.10, 4.95],
+            ),
+        ];
+        for idx in 0..25_usize {
+            let x = (idx % 5) as f64 * 2.5 + 1.0;
+            let y = (idx / 5) as f64 * 2.0 + 1.0;
+            let seed = format!("meridian-link-mep-branch-{idx}");
+            mep_elements.push(linked_box_element(
+                seed.as_bytes(),
+                &format!("HVAC Branch Duct M-{:03}", idx + 10),
+                [x, y, 15.2],
+                [x + 0.40, y + 0.30, 15.5],
+            ));
+        }
         let linked_mep = LinkedModel {
             id: "LINK-MEP".to_owned(),
             name: "Linked MEP Rev 1".to_owned(),
             discipline: DisciplineTag::Mechanical,
             revision: 1,
             shared_coords: host_coords,
-            elements: vec![
-                linked_box_element(
-                    b"meridian-link-mep-supply-md1",
-                    "AHU Main Supply Duct M-D1",
-                    [8.50, 2.50, 4.60],
-                    [9.30, 3.50, 4.90],
-                ),
-                linked_box_element(
-                    b"meridian-link-mep-riser-mp1",
-                    "Chilled Water Riser M-P1",
-                    [13.78, 8.92, 4.20],
-                    [13.92, 9.08, 6.20],
-                ),
-                linked_box_element(
-                    b"meridian-link-mep-exhaust-md2",
-                    "Core Exhaust Duct M-D2",
-                    [2.50, 11.50, 4.60],
-                    [3.30, 12.10, 4.95],
-                ),
-            ],
+            elements: mep_elements,
         };
 
         self.linked_models = vec![host_arch, linked_struct, linked_mep];

@@ -5,6 +5,7 @@
   --bg-app: #0b0f15;
   --bg-rail: #10161f;
   --bg-header: #10161f;
+  --bg-ribbon: #131a24;
   --bg-card: #151c27;
   --bg-elevated: #1b2432;
   --bg-hover: #232f42;
@@ -33,6 +34,7 @@
   --danger-soft: rgba(239, 68, 68, 0.16);
   --magenta: #ec4899;
 
+  --shadow-ribbon: 0 2px 6px rgba(0, 0, 0, 0.34);
   --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.32);
   --shadow-hud: 0 4px 16px rgba(0, 0, 0, 0.42);
 
@@ -48,18 +50,19 @@
 }
 
 [data-theme="light"] {
-  --bg-app: #eef2f7;
-  --bg-rail: #f8fafc;
-  --bg-header: #ffffff;
+  --bg-app: #f1f5f9;
+  --bg-rail: #ffffff;
+  --bg-header: #f8fafc;
+  --bg-ribbon: #ffffff;
   --bg-card: #ffffff;
   --bg-elevated: #f1f5f9;
   --bg-hover: #e2e8f0;
   --bg-input: #f8fafc;
-  --bg-hud: rgba(255, 255, 255, 0.92);
-  --bg-status: #f8fafc;
+  --bg-hud: rgba(255, 255, 255, 0.94);
+  --bg-status: #f1f5f9;
 
-  --border-subtle: #dbe2ec;
-  --border-strong: #bcc7d8;
+  --border-subtle: #cbd5e1;
+  --border-strong: #94a3b8;
 
   --text-primary: #0f172a;
   --text-secondary: #334155;
@@ -79,6 +82,7 @@
   --danger-soft: rgba(220, 38, 38, 0.13);
   --magenta: #db2777;
 
-  --shadow-card: 0 2px 8px rgba(15, 23, 42, 0.06);
-  --shadow-hud: 0 4px 14px rgba(15, 23, 42, 0.10);
+  --shadow-ribbon: 0 1px 4px rgba(15, 23, 42, 0.08);
+  --shadow-card: 0 2px 8px rgba(15, 23, 42, 0.08);
+  --shadow-hud: 0 4px 14px rgba(15, 23, 42, 0.12);
 }

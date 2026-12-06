@@ -4,6 +4,7 @@
 use aecr_ai::DiffReviewStatus;
 use dioxus_native::prelude::*;
 
+use crate::authoring::AuthoringTool;
 use crate::state::{AppState, BottomDrawerTab};
 
 /// Bottom `28px` studio status bar.
@@ -21,6 +22,7 @@ pub fn StatusBar() -> Element {
         ortho_enabled,
         units,
         scale,
+        active_tool,
     ) = {
         let app = state.read();
         let diffs = app
@@ -44,6 +46,7 @@ pub fn StatusBar() -> Element {
             app.ortho_enabled,
             app.display_units.clone(),
             app.view_scale.clone(),
+            app.authoring.active_tool,
         )
     };
 
@@ -101,6 +104,10 @@ pub fn StatusBar() -> Element {
                 span { class: "status-sep", "|" }
                 span { class: "status-dot dot-success" }
                 span { class: "tabular-nums", "Connected · Rev {rev}" }
+                if active_tool != AuthoringTool::Select {
+                    span { class: "status-sep", "|" }
+                    span { class: "status-tool-chip", "{active_tool.label()}" }
+                }
             }
 
             div { class: "status-group",

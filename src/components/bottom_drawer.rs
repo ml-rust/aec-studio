@@ -106,64 +106,75 @@ pub fn BottomDrawer() -> Element {
                         div { class: "drawer-fea-grid",
                             div { class: "drawer-fea-chart-card",
                                 div { class: "drawer-chart-header",
-                                    span { class: "field-value-mono", "BMD — M_ed (kN·m) · {selected_name}" }
+                                    span { class: "field-value-mono", "BMD — M_Ed (kN·m) · {selected_name}" }
                                     span { class: "pill-badge badge-accent", "{load_case}" }
                                 }
                                 svg {
                                     class: "drawer-svg-chart",
                                     width: "360",
-                                    height: "112",
-                                    view_box: "0 0 360 112",
+                                    height: "96",
+                                    view_box: "0 0 360 96",
                                     fill: "none",
-                                    // Baseline axis
-                                    line { x1: "28", y1: "56", x2: "344", y2: "56", stroke: "#475569", stroke_width: "1", stroke_dasharray: "3 3" }
-                                    line { x1: "28", y1: "16", x2: "28", y2: "98", stroke: "#475569", stroke_width: "1" }
-                                    line { x1: "344", y1: "16", x2: "344", y2: "98", stroke: "#475569", stroke_width: "1" }
-                                    // Filled parabolic bending moment diagram
+                                    // Baseline axis + station ticks (0 m, 3 m, 6 m)
+                                    line { x1: "28", y1: "46", x2: "344", y2: "46", stroke: "#475569", stroke_width: "1", stroke_dasharray: "3 3" }
+                                    line { x1: "28", y1: "12", x2: "28", y2: "86", stroke: "#475569", stroke_width: "1" }
+                                    line { x1: "186", y1: "42", x2: "186", y2: "86", stroke: "#475569", stroke_width: "0.8", stroke_dasharray: "2 2" }
+                                    line { x1: "344", y1: "12", x2: "344", y2: "86", stroke: "#475569", stroke_width: "1" }
+                                    // Exact equilibrium parabola: M_Ed,neg = -64.2 kN·m, M_Ed,pos = +74.7 kN·m (sum = 138.9 = wL²/8)
                                     path {
-                                        d: "M 28 32 Q 186 122 344 32 L 344 56 L 28 56 Z",
+                                        d: "M 28 20 Q 186 132 344 20 L 344 46 L 28 46 Z",
                                         fill: "rgba(59, 130, 246, 0.22)",
                                         stroke: "#3b82f6",
                                         stroke_width: "2",
                                     }
-                                    // Peak markers
-                                    circle { cx: "186", cy: "77", r: "3.5", fill: "#3b82f6" }
-                                    circle { cx: "28", cy: "32", r: "3", fill: "#f59e0b" }
-                                    circle { cx: "344", cy: "32", r: "3", fill: "#f59e0b" }
+                                    circle { cx: "186", cy: "76", r: "3.5", fill: "#3b82f6" }
+                                    circle { cx: "28", cy: "20", r: "3", fill: "#f59e0b" }
+                                    circle { cx: "344", cy: "20", r: "3", fill: "#f59e0b" }
+                                }
+                                div { class: "drawer-station-ticks tabular-nums",
+                                    span { "0 m" }
+                                    span { "3 m" }
+                                    span { "6 m" }
                                 }
                                 div { class: "drawer-chart-metrics tabular-nums",
-                                    span { "M_neg = -64.2 kN·m" }
-                                    span { "M_pos = +118.4 kN·m" }
-                                    span { "δ_max = 4.2 mm (L/1428)" }
+                                    span { "M_Ed,neg = -64.2 kN·m" }
+                                    span { "M_Ed,pos = +74.7 kN·m" }
+                                    span { "SLS 01: δ = 4.2 mm" }
                                 }
                             }
                             div { class: "drawer-fea-chart-card",
                                 div { class: "drawer-chart-header",
-                                    span { class: "field-value-mono", "SFD — V_ed (kN) · {selected_name}" }
+                                    span { class: "field-value-mono", "SFD — V_Ed (kN) · {selected_name}" }
                                     span { class: "pill-badge badge-success", "D/C 0.84 PASS" }
                                 }
                                 svg {
                                     class: "drawer-svg-chart",
                                     width: "360",
-                                    height: "112",
-                                    view_box: "0 0 360 112",
+                                    height: "96",
+                                    view_box: "0 0 360 96",
                                     fill: "none",
-                                    line { x1: "28", y1: "56", x2: "344", y2: "56", stroke: "#475569", stroke_width: "1", stroke_dasharray: "3 3" }
-                                    line { x1: "28", y1: "16", x2: "28", y2: "98", stroke: "#475569", stroke_width: "1" }
-                                    line { x1: "344", y1: "16", x2: "344", y2: "98", stroke: "#475569", stroke_width: "1" }
-                                    // Linear shear force diagram (positive left, negative right)
+                                    line { x1: "28", y1: "46", x2: "344", y2: "46", stroke: "#475569", stroke_width: "1", stroke_dasharray: "3 3" }
+                                    line { x1: "28", y1: "12", x2: "28", y2: "86", stroke: "#475569", stroke_width: "1" }
+                                    line { x1: "186", y1: "42", x2: "186", y2: "86", stroke: "#475569", stroke_width: "0.8", stroke_dasharray: "2 2" }
+                                    line { x1: "344", y1: "12", x2: "344", y2: "86", stroke: "#475569", stroke_width: "1" }
+                                    // Linear shear force diagram (+92.6 kN left, -92.6 kN right)
                                     path {
-                                        d: "M 28 56 L 28 20 L 186 56 L 344 92 L 344 56 Z",
+                                        d: "M 28 46 L 28 14 L 186 46 L 344 78 L 344 46 Z",
                                         fill: "rgba(16, 185, 129, 0.20)",
                                         stroke: "#10b981",
                                         stroke_width: "2",
                                     }
-                                    circle { cx: "28", cy: "20", r: "3.5", fill: "#10b981" }
-                                    circle { cx: "344", cy: "92", r: "3.5", fill: "#10b981" }
+                                    circle { cx: "28", cy: "14", r: "3.5", fill: "#10b981" }
+                                    circle { cx: "344", cy: "78", r: "3.5", fill: "#10b981" }
+                                }
+                                div { class: "drawer-station-ticks tabular-nums",
+                                    span { "0 m" }
+                                    span { "3 m" }
+                                    span { "6 m" }
                                 }
                                 div { class: "drawer-chart-metrics tabular-nums",
-                                    span { "V_max = +92.6 kN" }
-                                    span { "V_min = -92.6 kN" }
+                                    span { "V_Ed,max = +92.6 kN" }
+                                    span { "V_Ed,min = -92.6 kN" }
                                     span { "V_Rd,c = 138.0 kN" }
                                 }
                             }

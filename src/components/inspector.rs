@@ -60,23 +60,40 @@ pub fn Inspector() -> Element {
                     div { class: "section-subtitle", "Placement Parameters" }
                     div { class: "form-grid",
                         span { class: "field-label", "Family" }
-                        span { class: "field-value-mono", "{family}" }
+                        div { class: "inspector-select-field",
+                            span { class: "truncate", "{family}" }
+                            span { class: "inspector-select-caret", "▾" }
+                        }
                         span { class: "field-label", "Type" }
-                        span { class: "field-value-mono", "{type_name}" }
+                        div { class: "inspector-select-field",
+                            span { class: "truncate", "{type_name}" }
+                            span { class: "inspector-select-caret", "▾" }
+                        }
                         span { class: "field-label", "Material" }
-                        span { class: "field-value-mono", "{material}" }
+                        div { class: "inspector-select-field",
+                            span { class: "truncate", "{material}" }
+                            span { class: "inspector-select-caret", "▾" }
+                        }
                         span { class: "field-label", "Ref Level" }
-                        span { class: "field-value-mono", "{ref_level}" }
+                        div { class: "inspector-select-field",
+                            span { class: "truncate", "{ref_level}" }
+                            span { class: "inspector-select-caret", "▾" }
+                        }
                         span { class: "field-label", "Offset" }
-                        span { class: "field-value-mono tabular-nums", "{offset_mm}" }
+                        div { class: "inspector-input-field tabular-nums", "{offset_mm}" }
                         span { class: "field-label", "Chain" }
-                        button {
-                            class: if is_chain { "btn btn-active" } else { "btn" },
-                            onclick: move |_| {
-                                let next = !*chain_enabled.read();
-                                chain_enabled.set(next);
-                            },
-                            if is_chain { "Enabled" } else { "Single" }
+                        div { class: "inspector-switch-row",
+                            button {
+                                class: if is_chain { "pill-switch pill-switch-on" } else { "pill-switch" },
+                                onclick: move |_| {
+                                    let next = !*chain_enabled.read();
+                                    chain_enabled.set(next);
+                                },
+                                span { class: "pill-switch-thumb" }
+                            }
+                            span { class: "field-value-mono",
+                                if is_chain { "On" } else { "Off" }
+                            }
                         }
                     }
 
@@ -204,32 +221,42 @@ pub fn Inspector() -> Element {
                                     span { class: "field-value-mono", "{load_case}" }
                                     span { class: "field-label", "Clear Span" }
                                     span { class: "field-value-mono tabular-nums", "6,000 mm" }
-                                    span { class: "field-label", "M_ed,pos" }
-                                    span { class: "field-value-mono tabular-nums", "+118.4 kN·m" }
-                                    span { class: "field-label", "M_ed,neg" }
+                                    span { class: "field-label", "M_Ed,pos" }
+                                    span { class: "field-value-mono tabular-nums", "+74.7 kN·m" }
+                                    span { class: "field-label", "M_Ed,neg" }
                                     span { class: "field-value-mono tabular-nums", "-64.2 kN·m" }
-                                    span { class: "field-label", "V_ed,max" }
+                                    span { class: "field-label", "V_Ed,max" }
                                     span { class: "field-value-mono tabular-nums", "92.6 kN" }
                                     span { class: "field-label", "V_Rd,c" }
                                     span { class: "field-value-mono tabular-nums", "138.0 kN" }
-                                    span { class: "field-label", "δ max" }
+                                }
+                                div { class: "section-subtitle", "Serviceability (SLS 01)" }
+                                div { class: "form-grid",
+                                    span { class: "field-label", "Load Case" }
+                                    span { class: "field-value-mono", "SLS 01" }
+                                    span { class: "field-label", "δ_SLS" }
                                     span { class: "field-value-mono tabular-nums", "4.2 mm (L/1428)" }
                                 }
                             } else {
                                 div { class: "form-grid",
                                     span { class: "field-label", "Load Case" }
                                     span { class: "field-value-mono", "{load_case}" }
-                                    span { class: "field-label", "N_ed" }
+                                    span { class: "field-label", "N_Ed" }
                                     span { class: "field-value-mono tabular-nums", "-1,420.0 kN" }
-                                    span { class: "field-label", "M_ed,y" }
+                                    span { class: "field-label", "M_Ed,y" }
                                     span { class: "field-value-mono tabular-nums", "68.5 kN·m" }
-                                    span { class: "field-label", "M_ed,z" }
+                                    span { class: "field-label", "M_Ed,z" }
                                     span { class: "field-value-mono tabular-nums", "42.6 kN·m" }
-                                    span { class: "field-label", "V_ed,y" }
+                                    span { class: "field-label", "V_Ed,y" }
                                     span { class: "field-value-mono tabular-nums", "48.2 kN" }
-                                    span { class: "field-label", "V_ed,z" }
+                                    span { class: "field-label", "V_Ed,z" }
                                     span { class: "field-value-mono tabular-nums", "31.2 kN" }
-                                    span { class: "field-label", "δ max" }
+                                }
+                                div { class: "section-subtitle", "Serviceability (SLS 01)" }
+                                div { class: "form-grid",
+                                    span { class: "field-label", "Load Case" }
+                                    span { class: "field-value-mono", "SLS 01" }
+                                    span { class: "field-label", "δ_SLS" }
                                     span { class: "field-value-mono tabular-nums", "1.8 mm (H/2000)" }
                                 }
                             }
@@ -448,6 +475,142 @@ fn tool_placement_defaults(
             "Translation",
             "—",
             "Active Plane",
+            "0 mm",
+        ),
+        AuthoringTool::PlaceBrace => (
+            "Place Brace",
+            "Steel SHS Diagonal",
+            "150 × 150 × 8 mm",
+            "Steel S355",
+            "Level 02 (+3.6 m)",
+            "0 mm",
+        ),
+        AuthoringTool::PlaceSlab => (
+            "Place Slab",
+            "RC Two-Way Slab",
+            "220 mm Structural",
+            "Concrete C30/37",
+            "Level 02 (+3.6 m)",
+            "0 mm",
+        ),
+        AuthoringTool::PlaceFooting => (
+            "Place Footing",
+            "Isolated Pad Footing",
+            "1,800 × 1,800 × 500 mm",
+            "Concrete C30/37",
+            "Level 01 (0.0 m)",
+            "-500 mm",
+        ),
+        AuthoringTool::PlaceRebar => (
+            "Place Rebar",
+            "Reinforcement Cage",
+            "8B20 / B10@150",
+            "Rebar B500B",
+            "Host Member",
+            "35 mm cover",
+        ),
+        AuthoringTool::PlaceOpening => (
+            "Place Opening",
+            "Slab / Wall Opening",
+            "1,200 × 1,200 mm",
+            "Void Cut",
+            "Level 02 (+3.6 m)",
+            "0 mm",
+        ),
+        AuthoringTool::Copy => (
+            "Copy Elements",
+            "Modify",
+            "Base-to-Target Copy",
+            "—",
+            "Active Plane",
+            "0 mm",
+        ),
+        AuthoringTool::Rotate => (
+            "Rotate Elements",
+            "Modify",
+            "Pivot + Angle",
+            "—",
+            "Active Plane",
+            "0 deg",
+        ),
+        AuthoringTool::Mirror => (
+            "Mirror Elements",
+            "Modify",
+            "Pick Mirror Axis",
+            "—",
+            "Active Plane",
+            "0 mm",
+        ),
+        AuthoringTool::Array => (
+            "Parametric Array",
+            "Modify",
+            "Linear · 4× @ 6,000 mm",
+            "—",
+            "Active Plane",
+            "6,000 mm",
+        ),
+        AuthoringTool::Align => (
+            "Align Elements",
+            "Modify",
+            "Face / Grid Reference",
+            "—",
+            "Active Plane",
+            "0 mm",
+        ),
+        AuthoringTool::Trim => (
+            "Trim / Extend",
+            "Modify",
+            "Corner / Boundary",
+            "—",
+            "Active Plane",
+            "0 mm",
+        ),
+        AuthoringTool::Split => (
+            "Split Element",
+            "Modify",
+            "Split at Pick Point",
+            "—",
+            "Active Plane",
+            "0 mm",
+        ),
+        AuthoringTool::Pin => (
+            "Pin / Lock",
+            "Constraint",
+            "Pin Registry Toggle",
+            "—",
+            "Selection",
+            "—",
+        ),
+        AuthoringTool::PlaceGrid => (
+            "Place Grid Axis",
+            "Datum",
+            "Bubble Head 6.5 mm",
+            "—",
+            "All Levels",
+            "0 mm",
+        ),
+        AuthoringTool::PlaceLevel => (
+            "Place Level Datum",
+            "Datum",
+            "Elevation Head",
+            "—",
+            "Global Z",
+            "+3,600 mm",
+        ),
+        AuthoringTool::AssignSupports => (
+            "Assign Supports",
+            "Boundary Condition",
+            "Fixed (Ux,Uy,Uz,Rx,Ry,Rz)",
+            "—",
+            "Level 01 (0.0 m)",
+            "0 mm",
+        ),
+        AuthoringTool::AssignLoads => (
+            "Assign Loads",
+            "Area / Line Load",
+            "Gk 2.0 + Qk 3.0 kN/m²",
+            "ULS 01",
+            "Level 02 (+3.6 m)",
             "0 mm",
         ),
         AuthoringTool::Select => ("Select", "—", "—", "—", "—", "—"),

@@ -5,7 +5,7 @@
 //! Zero floating authoring toolbars on the canvas — all tools live in the single docked
 //! `40px` Action Toolstrip.
 
-use aecr_view::OrbitCamera;
+use aecr_view::{OrbitCamera, ProjectionMode};
 use dioxus_native::CustomWidgetAttr;
 use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
 use dioxus_native::prelude::*;
@@ -42,21 +42,12 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         CustomWidgetAttr::new(widget)
     });
 
-    let (
-        active_tool,
-        pending_start,
-        analysis_overlay,
-        load_case,
-        section_enabled,
-        camera,
-        viewport_size,
-    ) = {
+    let (active_tool, pending_start, analysis_overlay, section_enabled, camera, viewport_size) = {
         let app = state.read();
         (
             app.authoring.active_tool,
             app.authoring.pending_start,
             app.analysis_overlay,
-            app.active_load_case.clone(),
             app.section_enabled,
             app.camera,
             app.viewport_size,
@@ -85,6 +76,12 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         project_world_segment(&camera, vp_wf, vp_hf, p0, p1)
     } else {
         None
+    };
+
+    let datum_overlay = if !compact {
+        project_datum_callouts(&camera, vp_wf, vp_hf)
+    } else {
+        DatumCallouts::default()
     };
 
     let mut set_preset_view = move |azimuth: f64, elevation: f64, label: &'static str| {
@@ -185,6 +182,83 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                 object {
                     class: "viewport-surface",
                     data: widget_attr,
+                }
+
+                // 3D Projected Grid Bubbles (1-4, A-C) & Level Elevation Tags (L01..Roof)
+                if !compact && (!datum_overlay.grids.is_empty() || !datum_overlay.levels.is_empty()) {
+                    {
+                        let vb = format!("0 0 {vp_wf:.1} {vp_hf:.1}");
+                        rsx! {
+                            div { class: "viewport-datum-overlay",
+                                svg {
+                                    class: "datum-leader-svg",
+                                    width: "{vp_w}",
+                                    height: "{vp_h}",
+                                    view_box: "{vb}",
+                                    fill: "none",
+                                    for g in &datum_overlay.grids {
+                                        line {
+                                            key: "gl-{g.label}",
+                                            x1: "{g.anchor_x:.1}",
+                                            y1: "{g.anchor_y:.1}",
+                                            x2: "{g.bubble_x:.1}",
+                                            y2: "{g.bubble_y:.1}",
+                                            stroke: "currentColor",
+                                            stroke_width: "1.1",
+                                            stroke_dasharray: "3 2.5",
+                                            opacity: "0.55",
+                                        }
+                                    }
+                                    for l in &datum_overlay.levels {
+                                        line {
+                                            key: "ll-{l.label}",
+                                            x1: "{l.anchor_x:.1}",
+                                            y1: "{l.anchor_y:.1}",
+                                            x2: "{l.tag_x:.1}",
+                                            y2: "{l.tag_y:.1}",
+                                            stroke: "currentColor",
+                                            stroke_width: "1.1",
+                                            stroke_dasharray: "4 2.5",
+                                            opacity: "0.60",
+                                        }
+                                    }
+                                }
+                                for g in &datum_overlay.grids {
+                                    {
+                                        let left_pct = (g.bubble_x / vp_wf) * 100.0;
+                                        let top_pct = (g.bubble_y / vp_hf) * 100.0;
+                                        let style = format!("left: {left_pct:.2}%; top: {top_pct:.2}%;");
+                                        rsx! {
+                                            span {
+                                                key: "gb-{g.label}",
+                                                class: "grid-bubble-3d tabular-nums",
+                                                style: "{style}",
+                                                "{g.label}"
+                                            }
+                                        }
+                                    }
+                                }
+                                for l in &datum_overlay.levels {
+                                    {
+                                        let clamped_left_px =
+                                            (l.tag_x - 76.0).clamp(16.0, (vp_wf - 96.0).max(16.0));
+                                        let left_pct = (clamped_left_px / vp_wf) * 100.0;
+                                        let top_pct = (l.tag_y / vp_hf) * 100.0;
+                                        let style = format!("left: {left_pct:.2}%; top: {top_pct:.2}%;");
+                                        rsx! {
+                                            span {
+                                                key: "lt-{l.label}",
+                                                class: "level-tag-3d tabular-nums",
+                                                style: "{style}",
+                                                span { class: "level-tag-dot" }
+                                                "{l.label}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Interactive ghost preview line + Endpoint snap pill + live temporary dimension
@@ -294,23 +368,27 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                 }
             }
 
-            // Bottom-left scale bar (plus active section chip when clipping is on)
-            div { class: "viewport-bottom-left-hud",
-                div { class: "scale-bar-chip",
-                    span { class: "scale-bar-line" }
-                    span { class: "tabular-nums", "5 m" }
-                }
-                if section_enabled {
-                    div { class: "section-active-chip", "SECTION BOX ACTIVE · Z CUT" }
+            // Bottom-left linear scale bar ONLY in Orthographic mode (plus active section chip)
+            if matches!(camera.projection, ProjectionMode::Orthographic { .. }) || section_enabled {
+                div { class: "viewport-bottom-left-hud",
+                    if matches!(camera.projection, ProjectionMode::Orthographic { .. }) {
+                        div { class: "scale-bar-chip",
+                            span { class: "scale-bar-line" }
+                            span { class: "tabular-nums", "5 m" }
+                        }
+                    }
+                    if section_enabled {
+                        div { class: "section-active-chip", "SECTION BOX ACTIVE · Z CUT" }
+                    }
                 }
             }
 
-            // Bottom-right FEA displacement/utilization legend when Analysis overlay is active
+            // Bottom-right FEA displacement legend when Analysis overlay is active
             if analysis_overlay {
                 div { class: "fea-legend-hud",
                     div { class: "fea-legend-title",
                         span { "Displacement δ" }
-                        span { class: "tabular-nums", "{load_case}" }
+                        span { class: "tabular-nums", "SLS 01" }
                     }
                     div { class: "fea-legend-bar" }
                     div { class: "fea-legend-ticks tabular-nums",
@@ -335,18 +413,115 @@ fn project_world_segment(
 ) -> Option<(f64, f64, f64, f64)> {
     let aspect = vp_w / vp_h.max(1.0);
     let vp = camera.view_proj_f64(aspect).ok()?;
-    let project = |p: [f64; 3]| -> Option<(f64, f64)> {
-        let cx = vp[0][0] * p[0] + vp[1][0] * p[1] + vp[2][0] * p[2] + vp[3][0];
-        let cy = vp[0][1] * p[0] + vp[1][1] * p[1] + vp[2][1] * p[2] + vp[3][1];
-        let cw = vp[0][3] * p[0] + vp[1][3] * p[1] + vp[2][3] * p[2] + vp[3][3];
-        if !cw.is_finite() || cw <= 1e-5 {
-            return None;
-        }
-        let sx = (cx / cw * 0.5 + 0.5) * vp_w;
-        let sy = (0.5 - cy / cw * 0.5) * vp_h;
-        (sx.is_finite() && sy.is_finite()).then_some((sx, sy))
-    };
-    let (x0, y0) = project(a)?;
-    let (x1, y1) = project(b)?;
+    let (x0, y0) = project_with_vp(&vp, vp_w, vp_h, a)?;
+    let (x1, y1) = project_with_vp(&vp, vp_w, vp_h, b)?;
     Some((x0, y0, x1, y1))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProjectedGridBubble {
+    label: &'static str,
+    anchor_x: f64,
+    anchor_y: f64,
+    bubble_x: f64,
+    bubble_y: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProjectedLevelTag {
+    label: &'static str,
+    anchor_x: f64,
+    anchor_y: f64,
+    tag_x: f64,
+    tag_y: f64,
+}
+
+#[derive(Debug, Default)]
+struct DatumCallouts {
+    grids: Vec<ProjectedGridBubble>,
+    levels: Vec<ProjectedLevelTag>,
+}
+
+fn project_with_vp(vp: &[[f64; 4]; 4], vp_w: f64, vp_h: f64, p: [f64; 3]) -> Option<(f64, f64)> {
+    let cx = vp[0][0] * p[0] + vp[1][0] * p[1] + vp[2][0] * p[2] + vp[3][0];
+    let cy = vp[0][1] * p[0] + vp[1][1] * p[1] + vp[2][1] * p[2] + vp[3][1];
+    let cw = vp[0][3] * p[0] + vp[1][3] * p[1] + vp[2][3] * p[2] + vp[3][3];
+    if !cw.is_finite() || cw <= 1e-5 {
+        return None;
+    }
+    let sx = (cx / cw * 0.5 + 0.5) * vp_w;
+    let sy = (0.5 - cy / cw * 0.5) * vp_h;
+    (sx.is_finite() && sy.is_finite()).then_some((sx, sy))
+}
+
+fn project_datum_callouts(camera: &OrbitCamera, vp_w: f64, vp_h: f64) -> DatumCallouts {
+    let aspect = vp_w / vp_h.max(1.0);
+    let Ok(vp) = camera.view_proj_f64(aspect) else {
+        return DatumCallouts::default();
+    };
+
+    let in_safe_frame = |x: f64, y: f64, right_margin: f64| -> bool {
+        let in_bounds = x >= 22.0 && x <= vp_w - right_margin && y >= 18.0 && y <= vp_h - 38.0;
+        let hits_viewcube = x > vp_w - 138.0 && y < 112.0;
+        in_bounds && !hits_viewcube
+    };
+
+    let grid_defs: [(&str, [f64; 3], [f64; 3]); 7] = [
+        ("1", [0.0, -0.35, 0.0], [0.0, -1.85, 0.0]),
+        ("2", [6.0, -0.35, 0.0], [6.0, -1.85, 0.0]),
+        ("3", [12.0, -0.35, 0.0], [12.0, -1.85, 0.0]),
+        ("4", [18.0, -0.35, 0.0], [18.0, -1.85, 0.0]),
+        ("A", [-0.35, 0.0, 0.0], [-1.65, 0.0, 0.0]),
+        ("B", [-0.35, 6.0, 0.0], [-1.65, 6.0, 0.0]),
+        ("C", [-0.35, 12.0, 0.0], [-1.65, 12.0, 0.0]),
+    ];
+
+    let mut grids = Vec::with_capacity(grid_defs.len());
+    for (label, anchor, bubble) in grid_defs {
+        if let (Some((ax, ay)), Some((bx, by))) = (
+            project_with_vp(&vp, vp_w, vp_h, anchor),
+            project_with_vp(&vp, vp_w, vp_h, bubble),
+        ) && in_safe_frame(bx, by, 24.0)
+        {
+            grids.push(ProjectedGridBubble {
+                label,
+                anchor_x: ax,
+                anchor_y: ay,
+                bubble_x: bx,
+                bubble_y: by,
+            });
+        }
+    }
+
+    let level_defs: [(&str, f64); 4] = [
+        ("L01 +0.0", 0.0),
+        ("L02 +3.6", 3.6),
+        ("L03 +7.2", 7.2),
+        ("Roof +10.8", 10.8),
+    ];
+
+    let mut levels = Vec::with_capacity(level_defs.len());
+    for (label, z) in level_defs {
+        let anchor = [-0.35, 12.4, z];
+        let tag = [-2.4, 12.4, z];
+        if let (Some((ax, ay)), Some((tx, ty))) = (
+            project_with_vp(&vp, vp_w, vp_h, anchor),
+            project_with_vp(&vp, vp_w, vp_h, tag),
+        ) && ty >= 18.0
+            && ty <= vp_h - 38.0
+            && ax >= 0.0
+            && ax <= vp_w
+        {
+            let clamped_tag_right = tx.clamp(92.0, (vp_w - 20.0).max(92.0));
+            levels.push(ProjectedLevelTag {
+                label,
+                anchor_x: ax,
+                anchor_y: ay,
+                tag_x: clamped_tag_right,
+                tag_y: ty,
+            });
+        }
+    }
+
+    DatumCallouts { grids, levels }
 }

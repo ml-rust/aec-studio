@@ -115,6 +115,10 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 s.set_inspector_tab(initial_inspector_tab);
                 s.set_bottom_drawer_tab(initial_bottom_drawer);
                 s.set_multiview_split(initial_multiview_split);
+                if initial_multiview_split {
+                    s.camera.distance = 42.0;
+                    s.bump_overlay_revision_pub();
+                }
                 if let Some(target_name) = initial_selected_name
                     && let Some(found_id) = s
                         .bus
@@ -160,7 +164,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         }
     };
 
-    let state = use_context_provider(|| Signal::new(initial_state));
+    let mut state = use_context_provider(|| Signal::new(initial_state));
     let bridge: CopyValue<SharedViewportBridge> = use_context_provider(|| {
         let snapshot = state.read();
         CopyValue::new(new_shared_bridge(&snapshot))
@@ -210,14 +214,53 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                             div { class: "multiview-pane",
                                                 div { class: "multiview-pane-header",
                                                     span { class: "field-value-mono", "Level 02 Plan (+3.6 m)" }
-                                                    span { class: "pill-badge badge-muted", "1:100" }
+                                                    div { class: "multiview-pane-actions",
+                                                        span { class: "pill-badge badge-muted", "1:100" }
+                                                        button {
+                                                            class: "pane-icon-btn",
+                                                            title: "Maximize Plan Sheet",
+                                                            onclick: move |_| {
+                                                                let mut app = state.write();
+                                                                app.set_multiview_split(false);
+                                                                app.set_studio_view(StudioView::PlanSheet2D);
+                                                                sync_bridge(&bridge.read(), &app);
+                                                            },
+                                                            "⤢"
+                                                        }
+                                                        button {
+                                                            class: "pane-icon-btn",
+                                                            title: "Close Split Pane",
+                                                            onclick: move |_| {
+                                                                let mut app = state.write();
+                                                                app.set_multiview_split(false);
+                                                                app.camera.distance = 28.0;
+                                                                app.bump_overlay_revision_pub();
+                                                                sync_bridge(&bridge.read(), &app);
+                                                            },
+                                                            "×"
+                                                        }
+                                                    }
                                                 }
                                                 PlanViewportPane {}
                                             }
                                             div { class: "multiview-pane",
                                                 div { class: "multiview-pane-header",
                                                     span { class: "field-value-mono", "3D Structure — Meridian Office" }
-                                                    span { class: "pill-badge badge-accent", "3D" }
+                                                    div { class: "multiview-pane-actions",
+                                                        span { class: "pill-badge badge-accent", "3D" }
+                                                        button {
+                                                            class: "pane-icon-btn",
+                                                            title: "Maximize 3D View",
+                                                            onclick: move |_| {
+                                                                let mut app = state.write();
+                                                                app.set_multiview_split(false);
+                                                                app.camera.distance = 28.0;
+                                                                app.bump_overlay_revision_pub();
+                                                                sync_bridge(&bridge.read(), &app);
+                                                            },
+                                                            "⤢"
+                                                        }
+                                                    }
                                                 }
                                                 Viewport {}
                                             }

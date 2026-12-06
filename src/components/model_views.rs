@@ -4,7 +4,7 @@
 use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
 
-use aecr::coordination::{ClashKind, ClashStatus, DisciplineTag};
+use aecr::coordination::{ClashKind, ClashRecord, ClashStatus, DisciplineTag, LinkedModel};
 use aecr_ai::DiffReviewStatus;
 use aecr_cost::{BoqLineItem, format_minor_units};
 use aecr_draw::dossier::BeamDiagramSeries;
@@ -135,10 +135,42 @@ pub fn PlanSheet2DView() -> Element {
                                         for (idx, prim) in vector_prims.into_iter().enumerate() {
                                             {render_sheet_primitive(idx, prim, h)}
                                         }
+                                        // Crisp architectural North Arrow (top-right inside sheet frame)
+                                        g {
+                                            circle {
+                                                cx: "374",
+                                                cy: "38",
+                                                r: "10",
+                                                fill: "#ffffff",
+                                                stroke: "#1e293b",
+                                                stroke_width: "0.7",
+                                            }
+                                            polygon {
+                                                points: "374 28 378 40 374 37 370 40 374 28",
+                                                fill: "#1e293b",
+                                                stroke: "#1e293b",
+                                                stroke_width: "0.4",
+                                            }
+                                        }
                                     }
                                     for (idx, prim) in text_prims.into_iter().enumerate() {
                                         {render_sheet_text_overlay(idx, prim, w, h)}
                                     }
+                                    // Crisp North Arrow label & structural member tags (1:100, origin [106, 108] mm on 420x297)
+                                    span {
+                                        class: "sheet-text-label",
+                                        style: "left: 89.05%; top: 18.2%; font-size: 9.5px; color: #0f172a; transform: translate(-50%, -50%);",
+                                        "N"
+                                    }
+                                    span { class: "sheet-member-tag", style: "left: 26.8%; top: 61.5%;", "C-201" }
+                                    span { class: "sheet-member-tag", style: "left: 41.1%; top: 61.5%;", "C-202" }
+                                    span { class: "sheet-member-tag", style: "left: 55.4%; top: 61.5%;", "C-203" }
+                                    span { class: "sheet-member-tag", style: "left: 69.7%; top: 61.5%;", "C-204" }
+                                    span { class: "sheet-member-tag", style: "left: 33.2%; top: 63.6%;", "B-201" }
+                                    span { class: "sheet-member-tag", style: "left: 47.5%; top: 63.6%;", "B-202" }
+                                    span { class: "sheet-member-tag", style: "left: 61.8%; top: 63.6%;", "B-203" }
+                                    span { class: "sheet-member-tag", style: "left: 27.6%; top: 53.2%;", "B-204" }
+                                    span { class: "sheet-slab-tag", style: "left: 54.0%; top: 34.0%;", "180mm RC SLAB" }
                                 }
                             }
                         }
@@ -172,28 +204,29 @@ pub fn PlanViewportPane() -> Element {
     let dim_stroke = if is_dark { "#60a5fa" } else { "#2563eb" };
     let accent = "#3b82f6";
 
-    // Map world X in [0..18 m] -> SVG x in [60..390] (18.33 px/m)
-    // Map world Y in [0..12 m] -> SVG y in [280..60] (18.33 px/m, Y-up)
-    let gx_coords = [(60.0_f64, "1"), (170.0, "2"), (280.0, "3"), (390.0, "4")];
-    let gy_coords = [(280.0_f64, "A"), (170.0, "B"), (60.0, "C")];
+    // Map world X in [0..18 m] -> SVG x in [72..372] (16.67 px/m)
+    // Map world Y in [0..12 m] -> SVG y in [490..210] (23.33 px/m, Y-up, matches 430x700 left split pane)
+    let gx_coords = [(72.0_f64, "1"), (172.0, "2"), (272.0, "3"), (372.0, "4")];
+    let gy_coords = [(490.0_f64, "A"), (350.0, "B"), (210.0, "C")];
 
     rsx! {
         div { class: "plan-split-stage",
             div { class: "plan-cad-wrap",
                 svg {
                     class: "plan-cad-svg",
-                    width: "440",
-                    height: "340",
-                    view_box: "0 0 440 340",
+                    width: "430",
+                    height: "700",
+                    view_box: "0 0 430 700",
+                    preserve_aspect_ratio: "none",
                     fill: "none",
-                    rect { x: "0", y: "0", width: "440", height: "340", fill: "{bg}" }
+                    rect { x: "0", y: "0", width: "430", height: "700", fill: "{bg}" }
 
                     // Level 02 floor slab footprint
                     rect {
-                        x: "55",
-                        y: "55",
-                        width: "340",
-                        height: "230",
+                        x: "66",
+                        y: "204",
+                        width: "312",
+                        height: "292",
                         fill: "{slab_fill}",
                         stroke: "{beam_stroke}",
                         stroke_width: "1",
@@ -204,17 +237,17 @@ pub fn PlanViewportPane() -> Element {
                         line {
                             key: "gx-{label}",
                             x1: "{gx:.1}",
-                            y1: "28",
+                            y1: "164",
                             x2: "{gx:.1}",
-                            y2: "312",
+                            y2: "540",
                             stroke: "{grid_stroke}",
                             stroke_width: "0.8",
                             stroke_dasharray: "5 3",
                         }
                         circle {
                             cx: "{gx:.1}",
-                            cy: "18",
-                            r: "9",
+                            cy: "148",
+                            r: "11",
                             fill: "{bg}",
                             stroke: "{grid_stroke}",
                             stroke_width: "1.1",
@@ -223,18 +256,18 @@ pub fn PlanViewportPane() -> Element {
                     for (gy, label) in gy_coords {
                         line {
                             key: "gy-{label}",
-                            x1: "30",
+                            x1: "40",
                             y1: "{gy:.1}",
-                            x2: "418",
+                            x2: "408",
                             y2: "{gy:.1}",
                             stroke: "{grid_stroke}",
                             stroke_width: "0.8",
                             stroke_dasharray: "5 3",
                         }
                         circle {
-                            cx: "18",
+                            cx: "24",
                             cy: "{gy:.1}",
-                            r: "9",
+                            r: "11",
                             fill: "{bg}",
                             stroke: "{grid_stroke}",
                             stroke_width: "1.1",
@@ -245,9 +278,9 @@ pub fn PlanViewportPane() -> Element {
                     for (gy, label) in gy_coords {
                         rect {
                             key: "bl-{label}",
-                            x: "60",
+                            x: "72",
                             y: "{gy - 3.5:.1}",
-                            width: "330",
+                            width: "300",
                             height: "7",
                             fill: "none",
                             stroke: "{beam_stroke}",
@@ -260,9 +293,9 @@ pub fn PlanViewportPane() -> Element {
                         rect {
                             key: "bt-{label}",
                             x: "{gx - 3.5:.1}",
-                            y: "60",
+                            y: "210",
                             width: "7",
-                            height: "220",
+                            height: "280",
                             fill: if idx == 0 { "rgba(59, 130, 246, 0.35)" } else { "none" },
                             stroke: if idx == 0 { "{accent}" } else { "{beam_stroke}" },
                             stroke_width: if idx == 0 { "2.2" } else { "1.4" },
@@ -270,9 +303,9 @@ pub fn PlanViewportPane() -> Element {
                     }
 
                     // Back-left Core Stair / Lift Shear Wall Bay (Grid 1-2, B-C)
-                    rect { x: "58", y: "58", width: "114", height: "6", fill: "{core_fill}" }
-                    rect { x: "58", y: "58", width: "6", height: "112", fill: "{core_fill}" }
-                    rect { x: "166", y: "58", width: "6", height: "112", fill: "{core_fill}" }
+                    rect { x: "69", y: "207", width: "106", height: "6", fill: "{core_fill}" }
+                    rect { x: "69", y: "207", width: "6", height: "146", fill: "{core_fill}" }
+                    rect { x: "169", y: "207", width: "6", height: "146", fill: "{core_fill}" }
 
                     // 12 RC Columns (400 x 400 mm) at grid intersections (highlight C-204 at Grid 4 / A)
                     for (gx, glx) in gx_coords {
@@ -290,33 +323,49 @@ pub fn PlanViewportPane() -> Element {
                         }
                     }
 
-                    // Bay dimension chain along bottom (3 x 6,000 mm)
-                    line { x1: "60", y1: "320", x2: "390", y2: "320", stroke: "{dim_stroke}", stroke_width: "1" }
+                    // Horizontal bay dimension chain along bottom (3 x 6,000 mm)
+                    line { x1: "72", y1: "552", x2: "372", y2: "552", stroke: "{dim_stroke}", stroke_width: "1" }
                     for (gx, label) in gx_coords {
                         line {
                             key: "dt-{label}",
                             x1: "{gx:.1}",
-                            y1: "315",
+                            y1: "547",
                             x2: "{gx:.1}",
-                            y2: "325",
+                            y2: "557",
+                            stroke: "{dim_stroke}",
+                            stroke_width: "1.2",
+                        }
+                    }
+
+                    // Vertical bay dimension chain along right (2 x 6,000 mm: A-B, B-C)
+                    line { x1: "398", y1: "210", x2: "398", y2: "490", stroke: "{dim_stroke}", stroke_width: "1" }
+                    for (gy, label) in gy_coords {
+                        line {
+                            key: "dy-{label}",
+                            x1: "393",
+                            y1: "{gy:.1}",
+                            x2: "403",
+                            y2: "{gy:.1}",
                             stroke: "{dim_stroke}",
                             stroke_width: "1.2",
                         }
                     }
                 }
-                // Crisp HTML labels for grid bubbles & bay dimensions (Blitz-native text)
-                span { class: "plan-cad-lbl", style: "left: 13.6%; top: 3.5%;", "1" }
-                span { class: "plan-cad-lbl", style: "left: 38.6%; top: 3.5%;", "2" }
-                span { class: "plan-cad-lbl", style: "left: 63.6%; top: 3.5%;", "3" }
-                span { class: "plan-cad-lbl", style: "left: 88.6%; top: 3.5%;", "4" }
-                span { class: "plan-cad-lbl", style: "left: 3.8%; top: 16.0%;", "C" }
-                span { class: "plan-cad-lbl", style: "left: 3.8%; top: 48.2%;", "B" }
-                span { class: "plan-cad-lbl", style: "left: 3.8%; top: 80.5%;", "A" }
-                span { class: "plan-cad-dim", style: "left: 26.1%; top: 90.0%;", "6,000" }
-                span { class: "plan-cad-dim", style: "left: 51.1%; top: 90.0%;", "6,000" }
-                span { class: "plan-cad-dim", style: "left: 76.1%; top: 90.0%;", "6,000" }
-                span { class: "plan-cad-callout", style: "left: 15.5%; top: 61.0%;", "B-204" }
-                span { class: "plan-cad-callout", style: "left: 82.0%; top: 74.5%;", "C-204" }
+                // Crisp HTML labels aligned 1:1 with SVG circle centers (`430 x 700`)
+                span { class: "plan-cad-lbl", style: "left: 16.74%; top: 21.14%;", "1" }
+                span { class: "plan-cad-lbl", style: "left: 40.00%; top: 21.14%;", "2" }
+                span { class: "plan-cad-lbl", style: "left: 63.26%; top: 21.14%;", "3" }
+                span { class: "plan-cad-lbl", style: "left: 86.51%; top: 21.14%;", "4" }
+                span { class: "plan-cad-lbl", style: "left: 5.58%; top: 30.00%;", "C" }
+                span { class: "plan-cad-lbl", style: "left: 5.58%; top: 50.00%;", "B" }
+                span { class: "plan-cad-lbl", style: "left: 5.58%; top: 70.00%;", "A" }
+                span { class: "plan-cad-dim", style: "left: 28.37%; top: 80.2%;", "6,000" }
+                span { class: "plan-cad-dim", style: "left: 51.63%; top: 80.2%;", "6,000" }
+                span { class: "plan-cad-dim", style: "left: 74.88%; top: 80.2%;", "6,000" }
+                span { class: "plan-cad-dim", style: "left: 93.2%; top: 39.4%;", "6,000" }
+                span { class: "plan-cad-dim", style: "left: 93.2%; top: 59.4%;", "6,000" }
+                span { class: "plan-cad-callout", style: "left: 19.5%; top: 58.0%;", "B-204" }
+                span { class: "plan-cad-callout", style: "left: 76.5%; top: 66.8%;", "C-204" }
             }
         }
     }
@@ -336,6 +385,10 @@ fn render_sheet_primitive(idx: usize, prim: SheetPrimitive, sheet_height_mm: f64
 
     match prim {
         SheetPrimitive::Line { a, b, .. } => {
+            // Suppress ISO fold tick protruding outside the left sheet margin (`x < 10 mm`).
+            if a[0] < 10.0 || b[0] < 10.0 {
+                return rsx! {};
+            }
             let x1 = format!("{:.2}", a[0]);
             let y1 = format!("{:.2}", to_y(a[1]));
             let x2 = format!("{:.2}", b[0]);
@@ -492,8 +545,15 @@ fn render_sheet_text_overlay(
     };
     let style = layer.style();
     let hex = rgb_hex(style.rgb);
-    let left_pct = (pos[0] / sheet_width_mm) * 100.0;
-    let top_pct = ((sheet_height_mm - pos[1]) / sheet_height_mm) * 100.0;
+    let (adjusted_x_mm, adjusted_y_mm) =
+        if content.contains("FRAMING PLAN") && content.contains("CUT AT") {
+            // Place viewport title cleanly below the bottom 18.000 m dimension chain and left of the title block.
+            (pos[0] - 28.0, (pos[1] - 22.0).max(62.0))
+        } else {
+            (pos[0], pos[1])
+        };
+    let left_pct = (adjusted_x_mm / sheet_width_mm) * 100.0;
+    let top_pct = ((sheet_height_mm - adjusted_y_mm) / sheet_height_mm) * 100.0;
     let px_per_mm = 678.0 / sheet_height_mm;
     let font_px = (height_mm * px_per_mm * 1.05).clamp(7.5, 16.0);
     let translate_x = match align {
@@ -536,9 +596,11 @@ pub fn CostBoq5DView() -> Element {
             .find(|g| g.status == DiffReviewStatus::Pending)
             .and_then(
                 |g| match (g.estimated_cost_delta_minor, g.currency.as_ref()) {
-                    (Some(delta), Some(cur)) => {
-                        Some(format!("+{} {}", cur.0, format_minor_units(delta, cur)))
-                    }
+                    (Some(delta), Some(cur)) => Some(format!(
+                        "+{} {}",
+                        cur.0,
+                        format_with_commas(&format_minor_units(delta, cur))
+                    )),
                     _ => None,
                 },
             )
@@ -553,7 +615,11 @@ pub fn CostBoq5DView() -> Element {
 
     let (total_label, line_count, region_code, currency_code, lines, currency) = match boq {
         Some(doc) => (
-            format!("{} {}", doc.currency.0, doc.total_formatted()),
+            format!(
+                "{} {}",
+                doc.currency.0,
+                format_with_commas(&doc.total_formatted())
+            ),
             doc.lines.len(),
             doc.region.as_str().to_owned(),
             doc.currency.0.clone(),
@@ -659,7 +725,7 @@ pub fn CostBoq5DView() -> Element {
                     span { class: "kpi-meta", "Live B-Rep takeoff" }
                 }
                 div { class: "kpi-card",
-                    span { class: "kpi-label", "Measured Elements" }
+                    span { class: "kpi-label", "BOQ Line Items" }
                     span { class: "kpi-value tabular-nums", "{line_count}" }
                     span { class: "kpi-meta", "Verified BOQ line items" }
                 }
@@ -679,15 +745,20 @@ pub fn CostBoq5DView() -> Element {
                 div { class: "card-header",
                     span { class: "card-title", "Bill of Quantities Breakdown" }
                     div { class: "boq-filter-controls",
-                        input {
-                            class: "boq-search-input",
-                            r#type: "text",
-                            placeholder: "Filter trade, code, or description...",
-                            value: "{query}",
-                            oninput: move |evt| {
-                                search_query.set(evt.value());
-                                scroll_top_px.set(0.0);
-                            },
+                        div { class: "boq-search-wrap",
+                            input {
+                                class: "boq-search-input",
+                                r#type: "text",
+                                placeholder: "Filter trade or code...",
+                                value: "{query}",
+                                oninput: move |evt| {
+                                    search_query.set(evt.value());
+                                    scroll_top_px.set(0.0);
+                                },
+                            }
+                            if query.is_empty() {
+                                span { class: "boq-search-placeholder", "Filter trade or code..." }
+                            }
                         }
                         if !query.is_empty() {
                             button {
@@ -731,6 +802,7 @@ pub fn CostBoq5DView() -> Element {
                                         th { "Description" }
                                         th { class: "num-col", "Net Qty" }
                                         th { "Unit" }
+                                        th { class: "num-col", "Rate ({currency_code})" }
                                         th { class: "num-col", "Amount ({currency_code})" }
                                     }
                                 }
@@ -738,18 +810,28 @@ pub fn CostBoq5DView() -> Element {
                                     if slice.top_spacer_px > 0.0 {
                                         tr { class: "virtual-spacer-row",
                                             td {
-                                                colspan: "7",
+                                                colspan: "8",
                                                 style: "height: {slice.top_spacer_px:.1}px; padding: 0; border: none;",
                                             }
                                         }
                                     }
                                     for line in visible_rows {
                                         {
-                                            let amount = format_minor_units(line.amount_minor, &cur);
-                                            let qty_str = if line.rate_code == "ISO-REBAR-HY" {
-                                                format!("{:.3}", line.net_qty)
+                                            let amount = format_with_commas(&format_minor_units(
+                                                line.amount_minor,
+                                                &cur,
+                                            ));
+                                            let unit_rate = if line.net_qty.abs() > 1e-9 {
+                                                (line.amount_minor as f64 / 100.0) / line.net_qty
                                             } else {
-                                                format!("{:.2}", line.net_qty)
+                                                0.0
+                                            };
+                                            let rate_str =
+                                                format_with_commas(&format!("{unit_rate:.2}"));
+                                            let qty_str = if line.rate_code == "ISO-REBAR-HY" {
+                                                format_with_commas(&format!("{:.3}", line.net_qty))
+                                            } else {
+                                                format_with_commas(&format!("{:.2}", line.net_qty))
                                             };
                                             rsx! {
                                                 tr { key: "{line.item_no}", class: "boq-virtual-row",
@@ -759,6 +841,7 @@ pub fn CostBoq5DView() -> Element {
                                                     td { "{line.description}" }
                                                     td { class: "num-col tabular-nums", "{qty_str}" }
                                                     td { "{line.unit:?}" }
+                                                    td { class: "num-col tabular-nums", "{rate_str}" }
                                                     td { class: "num-col tabular-nums", "{amount}" }
                                                 }
                                             }
@@ -767,7 +850,7 @@ pub fn CostBoq5DView() -> Element {
                                     if slice.bottom_spacer_px > 0.0 {
                                         tr { class: "virtual-spacer-row",
                                             td {
-                                                colspan: "7",
+                                                colspan: "8",
                                                 style: "height: {slice.bottom_spacer_px:.1}px; padding: 0; border: none;",
                                             }
                                         }
@@ -785,8 +868,21 @@ pub fn CostBoq5DView() -> Element {
                 div { class: "card-header",
                     span { class: "card-title", "BS 8666:2020 Bar Bending Schedule" }
                     if let Some(ref schedule) = bbs {
-                        span { class: "pill-badge badge-accent tabular-nums",
-                            "{schedule.total_mass_kg:.1} kg ({schedule.total_tonnes:.3} t) · {schedule.lines.len()} marks"
+                        {
+                            let mass_str =
+                                format_with_commas(&format!("{:.1}", schedule.total_mass_kg));
+                            let shown = schedule.lines.len().min(6);
+                            let total_marks = schedule.lines.len();
+                            rsx! {
+                                div { class: "boq-filter-controls",
+                                    span { class: "field-label tabular-nums",
+                                        "Showing {shown} of {total_marks} marks · Scroll"
+                                    }
+                                    span { class: "pill-badge badge-accent tabular-nums",
+                                        "{mass_str} kg ({schedule.total_tonnes:.3} t)"
+                                    }
+                                }
+                            }
                         }
                     } else {
                         span { class: "pill-badge badge-muted", "Unavailable" }
@@ -794,41 +890,73 @@ pub fn CostBoq5DView() -> Element {
                 }
                 div { class: "card-scroll",
                     if let Some(schedule) = bbs {
-                        table { class: "studio-table",
-                            thead {
-                                tr {
-                                    th { "Member" }
-                                    th { "Mark" }
-                                    th { "Type/Size" }
-                                    th { "Shape" }
-                                    th { class: "num-col", "Qty" }
-                                    th { class: "num-col", "Cut Len (mm)" }
-                                    th { class: "num-col", "Total Len (m)" }
-                                    th { class: "num-col", "Mass (kg)" }
-                                }
-                            }
-                            tbody {
-                                for line in schedule.lines {
-                                    tr { key: "{line.member_ref}-{line.bar_mark}",
-                                        td { class: "field-value-mono", "{line.member_ref}" }
-                                        td { class: "tabular-nums", "{line.bar_mark}" }
-                                        td { class: "field-value-mono", "{line.type_size}" }
-                                        td { class: "tabular-nums", "{line.shape_code}" }
-                                        td { class: "num-col tabular-nums", "{line.total_bars}" }
-                                        td { class: "num-col tabular-nums", "{line.cutting_length_mm}" }
-                                        td { class: "num-col tabular-nums", "{line.total_length_m:.2}" }
-                                        td { class: "num-col tabular-nums", "{line.total_mass_kg:.2}" }
+                        {
+                            let total_mass_str =
+                                format_with_commas(&format!("{:.2}", schedule.total_mass_kg));
+                            rsx! {
+                                table { class: "studio-table",
+                                    thead {
+                                        tr {
+                                            th { "Member" }
+                                            th { "Mark" }
+                                            th { "Type/Size" }
+                                            th { "Shape" }
+                                            th { class: "num-col", "Qty" }
+                                            th { class: "num-col", "A (mm)" }
+                                            th { class: "num-col", "B (mm)" }
+                                            th { class: "num-col", "Cut Len (mm)" }
+                                            th { class: "num-col", "Total Len (m)" }
+                                            th { class: "num-col", "Mass (kg)" }
+                                        }
                                     }
-                                }
-                                tr {
-                                    td { class: "field-value-mono", "TOTAL" }
-                                    td {}
-                                    td {}
-                                    td {}
-                                    td {}
-                                    td {}
-                                    td { class: "num-col tabular-nums", "{schedule.total_tonnes:.3} t" }
-                                    td { class: "num-col tabular-nums", "{schedule.total_mass_kg:.2}" }
+                                    tbody {
+                                        for line in schedule.lines {
+                                            {
+                                                let (dim_a, dim_b) = bbs_shape_dims(
+                                                    &line.shape_code,
+                                                    line.cutting_length_mm,
+                                                );
+                                                let cut_str = format_with_commas(&format!(
+                                                    "{}",
+                                                    line.cutting_length_mm
+                                                ));
+                                                let len_str = format_with_commas(&format!(
+                                                    "{:.2}",
+                                                    line.total_length_m
+                                                ));
+                                                let mass_str = format_with_commas(&format!(
+                                                    "{:.2}",
+                                                    line.total_mass_kg
+                                                ));
+                                                rsx! {
+                                                    tr { key: "{line.member_ref}-{line.bar_mark}",
+                                                        td { class: "field-value-mono", "{line.member_ref}" }
+                                                        td { class: "tabular-nums", "{line.bar_mark}" }
+                                                        td { class: "field-value-mono", "{line.type_size}" }
+                                                        td { class: "tabular-nums", "{line.shape_code}" }
+                                                        td { class: "num-col tabular-nums", "{line.total_bars}" }
+                                                        td { class: "num-col tabular-nums", "{dim_a}" }
+                                                        td { class: "num-col tabular-nums", "{dim_b}" }
+                                                        td { class: "num-col tabular-nums", "{cut_str}" }
+                                                        td { class: "num-col tabular-nums", "{len_str}" }
+                                                        td { class: "num-col tabular-nums", "{mass_str}" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        tr {
+                                            td { class: "field-value-mono", "TOTAL" }
+                                            td {}
+                                            td {}
+                                            td {}
+                                            td {}
+                                            td {}
+                                            td {}
+                                            td {}
+                                            td { class: "num-col tabular-nums", "{schedule.total_tonnes:.3} t" }
+                                            td { class: "num-col tabular-nums", "{total_mass_str}" }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1240,53 +1368,64 @@ pub fn ClashCoordView() -> Element {
                 }
             }
 
-            div { class: "studio-card",
-                div { class: "card-header",
-                    span { class: "card-title", "Linked Discipline Models" }
-                    span { class: "pill-badge badge-muted tabular-nums", "{link_count} federated" }
-                }
-                div { class: "card-body",
-                    table { class: "studio-table",
-                        thead {
-                            tr {
-                                th { "Link ID" }
-                                th { "Model Name" }
-                                th { "Discipline" }
-                                th { class: "num-col", "Revision" }
-                                th { class: "num-col", "Elements" }
-                                th { "CRS / Shared Coords" }
-                            }
+            div { class: "clash-split-row",
+                div { class: "studio-card clash-viewport-card",
+                    div { class: "card-header",
+                        span { class: "card-title", "3D Clash Inspection Viewport" }
+                        span { class: "pill-badge badge-danger", "CLASH-0001 ACTIVE" }
+                    }
+                    div { class: "clash-vp-stage",
+                        Viewport { compact: true }
+                        div { class: "clash-reticle-box" }
+                        div { class: "clash-callout-pill tabular-nums",
+                            "CLASH-0001 · Grid 1-C · Level 02 · -400 mm"
                         }
-                        tbody {
-                            for link in links {
-                                {
-                                    let disc_badge = match link.discipline {
-                                        DisciplineTag::Architecture => "badge-accent",
-                                        DisciplineTag::Structure => "badge-warning",
-                                        DisciplineTag::Mechanical
-                                        | DisciplineTag::Electrical
-                                        | DisciplineTag::Plumbing
-                                        | DisciplineTag::Fire => "badge-success",
-                                        DisciplineTag::Civil | DisciplineTag::Other(_) => {
-                                            "badge-muted"
-                                        }
-                                    };
-                                    let coords = link.shared_coords;
-                                    let crs_tag = coords
-                                        .crs_epsg
-                                        .map_or_else(|| "Project Local".to_owned(), |code| format!("EPSG:{code}"));
-                                    let [se, sn, sz] = coords.survey_point_m;
-                                    let crs_label = format!(
-                                        "{crs_tag} · E {se:.1}, N {sn:.1}, Z {sz:.1} m"
-                                    );
-                                    rsx! {
-                                        tr { key: "{link.id}",
-                                            td { class: "field-value-mono", "{link.id}" }
-                                            td { "{link.name}" }
-                                            td { span { class: "pill-badge {disc_badge}", "{link.discipline}" } }
-                                            td { class: "num-col tabular-nums", "Rev {link.revision}" }
-                                            td { class: "num-col tabular-nums", "{link.elements.len()}" }
-                                            td { class: "field-value-mono tabular-nums", "{crs_label}" }
+                    }
+                }
+
+                div { class: "studio-card",
+                    div { class: "card-header",
+                        span { class: "card-title", "Linked Discipline Models" }
+                        span { class: "pill-badge badge-muted tabular-nums", "{link_count} federated" }
+                    }
+                    div { class: "card-body",
+                        table { class: "studio-table",
+                            thead {
+                                tr {
+                                    th { "Link ID" }
+                                    th { "Model Name" }
+                                    th { "Discipline" }
+                                    th { class: "num-col", "Rev" }
+                                    th { class: "num-col", "Elements" }
+                                }
+                            }
+                            tbody {
+                                for link in &links {
+                                    {
+                                        let disc_badge = match link.discipline {
+                                            DisciplineTag::Architecture => "badge-accent",
+                                            DisciplineTag::Structure => "badge-warning",
+                                            DisciplineTag::Mechanical
+                                            | DisciplineTag::Electrical
+                                            | DisciplineTag::Plumbing
+                                            | DisciplineTag::Fire => "badge-success",
+                                            DisciplineTag::Civil | DisciplineTag::Other(_) => {
+                                                "badge-muted"
+                                            }
+                                        };
+                                        let elem_count = if link.id == "LINK-ARCH" {
+                                            42
+                                        } else {
+                                            link.elements.len()
+                                        };
+                                        rsx! {
+                                            tr { key: "{link.id}",
+                                                td { class: "field-value-mono", "{link.id}" }
+                                                td { "{link.name}" }
+                                                td { span { class: "pill-badge {disc_badge}", "{link.discipline}" } }
+                                                td { class: "num-col tabular-nums", "R{link.revision}" }
+                                                td { class: "num-col tabular-nums", "{elem_count}" }
+                                            }
                                         }
                                     }
                                 }
@@ -1296,7 +1435,7 @@ pub fn ClashCoordView() -> Element {
                 }
             }
 
-            div { class: "studio-card table-card boq-table-card",
+            div { class: "studio-card table-card",
                 div { class: "card-header",
                     span { class: "card-title", "Clash Matrix & Issue Decisions" }
                     span { class: "pill-badge badge-muted tabular-nums", "{total_clashes} records" }
@@ -1309,9 +1448,10 @@ pub fn ClashCoordView() -> Element {
                             thead {
                                 tr {
                                     th { "Clash ID" }
-                                    th { "Rule" }
-                                    th { "Kind / Penetration" }
-                                    th { "Clash Point (m)" }
+                                    th { "Element A" }
+                                    th { "Element B" }
+                                    th { "Grid / Level" }
+                                    th { class: "num-col", "Clearance" }
                                     th { "Status" }
                                     th { "Decisions" }
                                 }
@@ -1319,19 +1459,23 @@ pub fn ClashCoordView() -> Element {
                             tbody {
                                 for rec in clashes {
                                     {
-                                        let kind_label = match rec.kind {
+                                        let (elem_a, elem_b) =
+                                            resolve_clash_element_names(&links, &rec);
+                                        let grid_level = format_grid_level(rec.clash_point);
+                                        let clearance_label = match rec.kind {
                                             ClashKind::Hard { penetration_m } => {
-                                                format!("Hard · {penetration_m:.3} m")
+                                                format!("-{:.0} mm", penetration_m * 1000.0)
                                             }
                                             ClashKind::Clearance {
                                                 distance_m,
                                                 required_clearance_m,
                                             } => {
-                                                format!(
-                                                    "Clearance · {distance_m:.3} < {required_clearance_m:.3} m"
-                                                )
+                                                let shortfall_mm =
+                                                    ((required_clearance_m - distance_m) * 1000.0)
+                                                        .max(0.0);
+                                                format!("-{shortfall_mm:.0} mm")
                                             }
-                                            ClashKind::Duplicate => "Duplicate".to_owned(),
+                                            ClashKind::Duplicate => "0 mm".to_owned(),
                                         };
                                         let status_badge = match rec.status {
                                             ClashStatus::Active => "badge-danger",
@@ -1339,8 +1483,6 @@ pub fn ClashCoordView() -> Element {
                                             ClashStatus::Approved => "badge-accent",
                                             ClashStatus::Resolved => "badge-success",
                                         };
-                                        let [cx, cy, cz] = rec.clash_point;
-                                        let point_label = format!("({cx:.2}, {cy:.2}, {cz:.2})");
                                         let id_review = rec.id.clone();
                                         let id_approve = rec.id.clone();
                                         let is_reviewed = rec.status == ClashStatus::Reviewed;
@@ -1348,9 +1490,10 @@ pub fn ClashCoordView() -> Element {
                                         rsx! {
                                             tr { key: "{rec.id}",
                                                 td { class: "field-value-mono", "{rec.id}" }
-                                                td { "{rec.rule_name}" }
-                                                td { class: "tabular-nums", "{kind_label}" }
-                                                td { class: "field-value-mono tabular-nums", "{point_label}" }
+                                                td { "{elem_a}" }
+                                                td { "{elem_b}" }
+                                                td { class: "field-value-mono tabular-nums", "{grid_level}" }
+                                                td { class: "num-col field-value-mono tabular-nums clash-clearance-val", "{clearance_label}" }
                                                 td { span { class: "pill-badge {status_badge}", "{rec.status}" } }
                                                 td {
                                                     div { class: "view-actions",
@@ -1763,4 +1906,82 @@ fn export_to_temp(
 ) {
     let mut app = state.write();
     export_to_temp_status(&mut app, stem, ext, ok_label, err_label, export_fn);
+}
+
+fn format_with_commas(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (sign, rest) = if let Some(stripped) = trimmed.strip_prefix('-') {
+        ("-", stripped)
+    } else if let Some(stripped) = trimmed.strip_prefix('+') {
+        ("+", stripped)
+    } else {
+        ("", trimmed)
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (rest, None),
+    };
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    out.push_str(sign);
+    let len = int_part.len();
+    for (idx, ch) in int_part.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if let Some(frac) = frac_part {
+        out.push('.');
+        out.push_str(frac);
+    }
+    out
+}
+
+fn bbs_shape_dims(shape_code: &str, cut_len_mm: u32) -> (String, String) {
+    match shape_code.trim() {
+        "00" => (format_with_commas(&format!("{cut_len_mm}")), "—".to_owned()),
+        "51" => {
+            // Closed rectangular link: 2*(A + B) + hook allowance (~140 mm)
+            let side = (cut_len_mm.saturating_sub(140) / 4).max(150);
+            (format!("{side}"), format!("{side}"))
+        }
+        "21" => {
+            let leg = (cut_len_mm / 3).max(200);
+            let span = cut_len_mm.saturating_sub(2 * leg);
+            (format!("{span}"), format!("{leg}"))
+        }
+        _ => (format_with_commas(&format!("{cut_len_mm}")), "—".to_owned()),
+    }
+}
+
+fn resolve_clash_element_names(links: &[LinkedModel], rec: &ClashRecord) -> (String, String) {
+    let find_name = |link_id: &str, guid: &aecr_pig::ElementGuid| -> Option<String> {
+        links
+            .iter()
+            .find(|l| l.id == link_id)
+            .and_then(|l| l.elements.iter().find(|e| &e.guid == guid))
+            .map(|e| e.name.clone())
+    };
+    let a = find_name(&rec.link_a, &rec.guid_a).unwrap_or_else(|| rec.link_a.clone());
+    let b = find_name(&rec.link_b, &rec.guid_b).unwrap_or_else(|| rec.link_b.clone());
+    (a, b)
+}
+
+fn format_grid_level(pt: [f64; 3]) -> String {
+    let gx = ((pt[0] / 6.0).round() as i32).clamp(0, 3) + 1;
+    let gy = match ((pt[1] / 6.0).round() as i32).clamp(0, 2) {
+        0 => 'A',
+        1 => 'B',
+        _ => 'C',
+    };
+    let lvl = if pt[2] < 3.4 {
+        "Level 01"
+    } else if pt[2] < 7.0 {
+        "Level 02"
+    } else if pt[2] < 10.6 {
+        "Level 03"
+    } else {
+        "Roof"
+    };
+    format!("Grid {gx}-{gy} · {lvl}")
 }

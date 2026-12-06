@@ -201,7 +201,7 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
         section: Some(SectionVolume::half_space(section_plane)),
         hlr_config: HlrConfig::default(),
         scale: DrawingScale::scale_1_100(),
-        sheet_origin_mm: [100.0, 96.0],
+        sheet_origin_mm: [106.0, 108.0],
         default_hatch: HatchPattern::Diagonal45 { spacing_mm: 2.5 },
         hatch_by_solid: BTreeMap::new(),
         layer_by_solid: BTreeMap::new(),
@@ -256,10 +256,32 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
             DimensionChain {
                 id: "dim-south".to_owned(),
                 ticks: x_ticks,
-                offset_mm: -16.0,
+                offset_mm: -14.0,
                 layer: DrawingLayer::Dim,
             },
         );
+        if (max_x - min_x) >= 17.5 {
+            sheet.add_dimension(
+                "plan-main",
+                DimensionChain {
+                    id: "dim-south-overall".to_owned(),
+                    ticks: vec![
+                        DimensionTick {
+                            label: None,
+                            world_point: [0.0, 0.0, 0.0],
+                            anchor: None,
+                        },
+                        DimensionTick {
+                            label: None,
+                            world_point: [18.0, 0.0, 0.0],
+                            anchor: None,
+                        },
+                    ],
+                    offset_mm: -23.0,
+                    layer: DrawingLayer::Dim,
+                },
+            );
+        }
 
         let y_ticks = if (max_y - min_y) >= 11.5 {
             vec![
@@ -298,10 +320,32 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
             DimensionChain {
                 id: "dim-west".to_owned(),
                 ticks: y_ticks,
-                offset_mm: 16.0,
+                offset_mm: 14.0,
                 layer: DrawingLayer::Dim,
             },
         );
+        if (max_y - min_y) >= 11.5 {
+            sheet.add_dimension(
+                "plan-main",
+                DimensionChain {
+                    id: "dim-west-overall".to_owned(),
+                    ticks: vec![
+                        DimensionTick {
+                            label: None,
+                            world_point: [0.0, 0.0, 0.0],
+                            anchor: None,
+                        },
+                        DimensionTick {
+                            label: None,
+                            world_point: [0.0, 12.0, 0.0],
+                            anchor: None,
+                        },
+                    ],
+                    offset_mm: 24.0,
+                    layer: DrawingLayer::Dim,
+                },
+            );
+        }
     }
 
     Ok(sheet)

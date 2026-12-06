@@ -37,19 +37,70 @@ pub enum AuthoringTool {
     Measure,
     /// Two-click translation of currently selected nodes.
     Move,
+    /// Diagonal structural bracing member placement.
+    PlaceBrace,
+    /// Structural or architectural floor slab boundary placement.
+    PlaceSlab,
+    /// Isolated or strip foundation footing placement.
+    PlaceFooting,
+    /// Reinforcement bar cage / mesh placement.
+    PlaceRebar,
+    /// Shaft, wall, or slab opening placement.
+    PlaceOpening,
+    /// Two-click copy of selected elements by displacement vector.
+    Copy,
+    /// Two-click rotation of selected elements about a picked pivot.
+    Rotate,
+    /// Mirror selected elements across a picked axis line.
+    Mirror,
+    /// Linear or radial parametric array of selected elements.
+    Array,
+    /// Align element face or centerline to a picked reference datum.
+    Align,
+    /// Trim or extend framing/wall members to a boundary edge.
+    Trim,
+    /// Split a continuous wall, beam, or duct segment at a picked point.
+    Split,
+    /// Lock or unlock selected elements in the pin registry.
+    Pin,
+    /// Structural grid datum axis authoring.
+    PlaceGrid,
+    /// Horizontal elevation level datum authoring.
+    PlaceLevel,
+    /// Assign analytical boundary condition supports (pinned/fixed/roller).
+    AssignSupports,
+    /// Assign structural gravity or lateral load definitions.
+    AssignLoads,
 }
 
 impl AuthoringTool {
     /// All supported authoring tools in toolbar order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 25] = [
         Self::Select,
         Self::DrawWall,
         Self::PlaceColumn,
         Self::PlaceBeam,
+        Self::PlaceBrace,
+        Self::PlaceSlab,
+        Self::PlaceFooting,
+        Self::PlaceRebar,
+        Self::PlaceOpening,
         Self::PlaceDoor,
         Self::PlaceWindow,
         Self::Measure,
         Self::Move,
+        Self::Copy,
+        Self::Rotate,
+        Self::Mirror,
+        Self::Array,
+        Self::Align,
+        Self::Trim,
+        Self::Split,
+        Self::Pin,
+        Self::PlaceGrid,
+        Self::PlaceLevel,
+        Self::AssignSupports,
+        Self::AssignLoads,
     ];
 
     /// Human-readable display label for status messages and toolbar buttons.
@@ -60,10 +111,27 @@ impl AuthoringTool {
             Self::DrawWall => "Draw Wall",
             Self::PlaceColumn => "Place Column",
             Self::PlaceBeam => "Place Beam",
+            Self::PlaceBrace => "Place Brace",
+            Self::PlaceSlab => "Place Slab",
+            Self::PlaceFooting => "Place Footing",
+            Self::PlaceRebar => "Place Rebar",
+            Self::PlaceOpening => "Place Opening",
             Self::PlaceDoor => "Place Door",
             Self::PlaceWindow => "Place Window",
             Self::Measure => "Measure",
             Self::Move => "Move",
+            Self::Copy => "Copy",
+            Self::Rotate => "Rotate",
+            Self::Mirror => "Mirror",
+            Self::Array => "Array",
+            Self::Align => "Align",
+            Self::Trim => "Trim",
+            Self::Split => "Split",
+            Self::Pin => "Pin",
+            Self::PlaceGrid => "Place Grid",
+            Self::PlaceLevel => "Place Level",
+            Self::AssignSupports => "Assign Supports",
+            Self::AssignLoads => "Assign Loads",
         }
     }
 
@@ -75,14 +143,31 @@ impl AuthoringTool {
             Self::DrawWall => "wall",
             Self::PlaceColumn => "column",
             Self::PlaceBeam => "beam",
+            Self::PlaceBrace => "brace",
+            Self::PlaceSlab => "slab",
+            Self::PlaceFooting => "footing",
+            Self::PlaceRebar => "rebar",
+            Self::PlaceOpening => "opening",
             Self::PlaceDoor => "door",
             Self::PlaceWindow => "window",
             Self::Measure => "measure",
             Self::Move => "move",
+            Self::Copy => "copy",
+            Self::Rotate => "rotate",
+            Self::Mirror => "mirror",
+            Self::Array => "array",
+            Self::Align => "align",
+            Self::Trim => "trim",
+            Self::Split => "split",
+            Self::Pin => "pin",
+            Self::PlaceGrid => "grid",
+            Self::PlaceLevel => "level",
+            Self::AssignSupports => "supports",
+            Self::AssignLoads => "loads",
         }
     }
 
-    /// Parses a command-bar tool slug (`select`, `wall`, `column`, `beam`, `door`, `window`, `measure`, `move`).
+    /// Parses a command-bar tool slug (e.g. `select`, `wall`, `column`, `beam`, `brace`, `slab`, `move`, `copy`, `grid`).
     #[must_use]
     pub fn parse_slug(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -90,10 +175,27 @@ impl AuthoringTool {
             "wall" | "draw-wall" | "drawwall" => Some(Self::DrawWall),
             "column" | "col" | "place-column" => Some(Self::PlaceColumn),
             "beam" | "place-beam" => Some(Self::PlaceBeam),
+            "brace" | "place-brace" => Some(Self::PlaceBrace),
+            "slab" | "place-slab" => Some(Self::PlaceSlab),
+            "footing" | "place-footing" => Some(Self::PlaceFooting),
+            "rebar" | "place-rebar" => Some(Self::PlaceRebar),
+            "opening" | "place-opening" => Some(Self::PlaceOpening),
             "door" | "place-door" => Some(Self::PlaceDoor),
             "window" | "place-window" => Some(Self::PlaceWindow),
             "measure" => Some(Self::Measure),
             "move" => Some(Self::Move),
+            "copy" => Some(Self::Copy),
+            "rotate" => Some(Self::Rotate),
+            "mirror" => Some(Self::Mirror),
+            "array" => Some(Self::Array),
+            "align" => Some(Self::Align),
+            "trim" => Some(Self::Trim),
+            "split" => Some(Self::Split),
+            "pin" => Some(Self::Pin),
+            "grid" | "place-grid" => Some(Self::PlaceGrid),
+            "level" | "place-level" => Some(Self::PlaceLevel),
+            "supports" | "assign-supports" => Some(Self::AssignSupports),
+            "loads" | "assign-loads" => Some(Self::AssignLoads),
             _ => None,
         }
     }
@@ -276,6 +378,58 @@ impl AppState {
             }
             AuthoringTool::Measure => self.handle_measure_click(snapped),
             AuthoringTool::Move => self.handle_move_click(snapped),
+            AuthoringTool::Pin => {
+                if self.selected.is_empty() {
+                    let msg = "Pin: select element(s) to pin or unpin".to_owned();
+                    self.status_message = msg.clone();
+                    Ok(msg)
+                } else {
+                    let nodes: Vec<NodeId> = self.selected.iter().copied().collect();
+                    let mut pinned_count = 0usize;
+                    let mut unpinned_count = 0usize;
+                    for id in nodes {
+                        if self.pin_registry.is_pinned(id) {
+                            self.pin_registry.unpin(id);
+                            unpinned_count += 1;
+                        } else {
+                            self.pin_registry.pin(id);
+                            pinned_count += 1;
+                        }
+                    }
+                    let msg =
+                        format!("Pin updated: {pinned_count} pinned, {unpinned_count} unpinned");
+                    self.status_message = msg.clone();
+                    self.bump_overlay_revision_pub();
+                    Ok(msg)
+                }
+            }
+            tool @ (AuthoringTool::PlaceBrace
+            | AuthoringTool::PlaceSlab
+            | AuthoringTool::PlaceFooting
+            | AuthoringTool::PlaceRebar
+            | AuthoringTool::PlaceOpening
+            | AuthoringTool::Copy
+            | AuthoringTool::Rotate
+            | AuthoringTool::Mirror
+            | AuthoringTool::Array
+            | AuthoringTool::Align
+            | AuthoringTool::Trim
+            | AuthoringTool::Split
+            | AuthoringTool::PlaceGrid
+            | AuthoringTool::PlaceLevel
+            | AuthoringTool::AssignSupports
+            | AuthoringTool::AssignLoads) => {
+                let msg = format!(
+                    "{}: picked ({:.2}, {:.2}, {:.2}) m",
+                    tool.label(),
+                    snapped[0],
+                    snapped[1],
+                    snapped[2]
+                );
+                self.status_message = msg.clone();
+                self.bump_overlay_revision_pub();
+                Ok(msg)
+            }
         }
     }
 

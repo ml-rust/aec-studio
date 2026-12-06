@@ -132,6 +132,8 @@ struct CachedCpuScene {
     vertex_instance: Vec<i32>,
     instance_transforms: Vec<f32>,
     instance_nodes: Vec<NodeId>,
+    /// World-space sharp dihedral / boundary structural edges `(a, b)` for shaded-with-edges outlines.
+    feature_edges: Vec<([f32; 3], [f32; 3])>,
 }
 
 impl CachedCpuScene {
@@ -152,23 +154,125 @@ impl CachedCpuScene {
                 vertex_instance: Vec::new(),
                 instance_transforms: Vec::new(),
                 instance_nodes: Vec::new(),
+                feature_edges: Vec::new(),
             });
         }
 
+        let positions: Vec<f32> = mesh.positions.try_to_vec().ok()?;
+        let normals: Vec<f32> = mesh.normals.try_to_vec().ok()?;
+        let indices: Vec<i32> = mesh.indices.try_to_vec().ok()?;
+        let vertex_instance: Vec<i32> = mesh.vertex_instance.try_to_vec().ok()?;
+        let instance_transforms: Vec<f32> = mesh.instance_transforms.try_to_vec().ok()?;
+        let feature_edges =
+            extract_feature_edges(&positions, &indices, &vertex_instance, &instance_transforms);
+
         Some(Self {
             geometry_revision: snap.geometry_revision,
-            positions: mesh.positions.try_to_vec().ok()?,
-            normals: mesh.normals.try_to_vec().ok()?,
-            indices: mesh.indices.try_to_vec().ok()?,
-            vertex_instance: mesh.vertex_instance.try_to_vec().ok()?,
-            instance_transforms: mesh.instance_transforms.try_to_vec().ok()?,
+            positions,
+            normals,
+            indices,
+            vertex_instance,
+            instance_transforms,
             instance_nodes: mesh.instance_nodes,
+            feature_edges,
         })
     }
 
     fn is_empty(&self) -> bool {
         self.indices.is_empty()
     }
+}
+
+/// Extracts sharp structural/architectural edges (dihedral angle > ~31 deg or boundary) in world
+/// space while suppressing coplanar face-split diagonals.
+fn extract_feature_edges(
+    positions: &[f32],
+    indices: &[i32],
+    vertex_instance: &[i32],
+    instance_transforms: &[f32],
+) -> Vec<([f32; 3], [f32; 3])> {
+    type QuantPos = [i32; 3];
+    type EdgeKey = (usize, QuantPos, QuantPos);
+    type EdgeRecord = ([f32; 3], [f32; 3], Vec<[f32; 3]>);
+
+    let transform_point = |vert_idx: usize| -> Option<(usize, [f32; 3])> {
+        let p_off = vert_idx.checked_mul(3)?;
+        let lp = [
+            *positions.get(p_off)?,
+            *positions.get(p_off + 1)?,
+            *positions.get(p_off + 2)?,
+        ];
+        let inst_idx = usize::try_from(*vertex_instance.get(vert_idx)?).ok()?;
+        let mat_off = inst_idx.checked_mul(16)?;
+        let m = instance_transforms.get(mat_off..mat_off + 16)?;
+        let wx = m[0] * lp[0] + m[4] * lp[1] + m[8] * lp[2] + m[12];
+        let wy = m[1] * lp[0] + m[5] * lp[1] + m[9] * lp[2] + m[13];
+        let wz = m[2] * lp[0] + m[6] * lp[1] + m[10] * lp[2] + m[14];
+        let ww = m[3] * lp[0] + m[7] * lp[1] + m[11] * lp[2] + m[15];
+        let inv_w = if ww.abs() > 1e-6 { 1.0 / ww } else { 1.0 };
+        Some((inst_idx, [wx * inv_w, wy * inv_w, wz * inv_w]))
+    };
+
+    let quantize = |p: [f32; 3]| -> QuantPos {
+        [
+            (p[0] * 1000.0).round() as i32,
+            (p[1] * 1000.0).round() as i32,
+            (p[2] * 1000.0).round() as i32,
+        ]
+    };
+
+    let mut edge_faces: BTreeMap<EdgeKey, EdgeRecord> = BTreeMap::new();
+
+    for tri in indices.as_chunks::<3>().0 {
+        let (Ok(i0), Ok(i1), Ok(i2)) = (
+            usize::try_from(tri[0]),
+            usize::try_from(tri[1]),
+            usize::try_from(tri[2]),
+        ) else {
+            continue;
+        };
+        let (Some((inst0, p0)), Some((_, p1)), Some((_, p2))) = (
+            transform_point(i0),
+            transform_point(i1),
+            transform_point(i2),
+        ) else {
+            continue;
+        };
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let face_nrm = normalize3_f32(cross3_f32(e1, e2));
+
+        let q0 = quantize(p0);
+        let q1 = quantize(p1);
+        let q2 = quantize(p2);
+
+        for (qa, qb, pa, pb) in [(q0, q1, p0, p1), (q1, q2, p1, p2), (q2, q0, p2, p0)] {
+            if qa == qb {
+                continue;
+            }
+            let (key, a, b) = if qa < qb {
+                ((inst0, qa, qb), pa, pb)
+            } else {
+                ((inst0, qb, qa), pb, pa)
+            };
+            let entry = edge_faces.entry(key).or_insert_with(|| (a, b, Vec::new()));
+            entry.2.push(face_nrm);
+        }
+    }
+
+    let mut out = Vec::with_capacity(edge_faces.len() / 2);
+    for (_, (a, b, normals)) in edge_faces {
+        let keep = if normals.len() < 2 {
+            true
+        } else {
+            let n0 = normals[0];
+            normals.iter().skip(1).any(|&n| dot3_f32(n0, n) < 0.85)
+        };
+        if keep {
+            out.push((a, b));
+        }
+    }
+    out
 }
 
 /// Custom `dioxus-native` [`Widget`] using [`GpuCompositor`] with a depth-buffered CPU rasterizer fallback.
@@ -443,18 +547,18 @@ fn rasterize_cpu_scene(
         .iter()
         .enumerate()
         .map(|(idx, node_id)| {
-            if snap.analysis_overlay {
-                analysis_utilization_color(&snap.snapshot, *node_id, idx)
-            } else {
-                architectural_material_color(&snap.snapshot, *node_id, idx, snap.theme)
-            }
+            architectural_material_color(&snap.snapshot, *node_id, idx, snap.theme)
         })
         .collect();
 
     let section_planes = snap.section_box.to_gpu_planes([0.0; 3]);
     let eye = snap.camera.eye().map(|v| v as f32);
-    let light_dir = normalize3_f32([0.42, -0.52, 0.74]);
-    let fill_dir = normalize3_f32([-0.55, 0.45, 0.35]);
+    let light_dir = normalize3_f32([0.48, -0.58, 0.66]);
+    let fill_dir = normalize3_f32([-0.58, 0.48, 0.42]);
+
+    // Ground contact shadow beneath the building footprint (`0..18m x 0..12m`) so the frame sits
+    // grounded on the datum grid rather than floating.
+    draw_ground_contact_shadow(&mut color_buf, w_usize, h_usize, &vp, snap.theme);
 
     let ctx = RasterContext {
         width: w_usize,
@@ -465,6 +569,7 @@ fn rasterize_cpu_scene(
         fill_dir,
         section_planes,
         section_enabled: snap.section_enabled,
+        analysis_overlay: snap.analysis_overlay,
         render_mode: snap.render_mode,
         theme: snap.theme,
         instance_colors: &instance_colors,
@@ -487,6 +592,7 @@ fn rasterize_cpu_scene(
             &scene.instance_transforms,
             &instance_states,
             &ctx.vp,
+            ctx.analysis_overlay,
         ) else {
             continue;
         };
@@ -498,6 +604,7 @@ fn rasterize_cpu_scene(
             &scene.instance_transforms,
             &instance_states,
             &ctx.vp,
+            ctx.analysis_overlay,
         ) else {
             continue;
         };
@@ -509,6 +616,7 @@ fn rasterize_cpu_scene(
             &scene.instance_transforms,
             &instance_states,
             &ctx.vp,
+            ctx.analysis_overlay,
         ) else {
             continue;
         };
@@ -538,6 +646,28 @@ fn rasterize_cpu_scene(
         }
     }
 
+    // Crisp 1px silhouette & structural edge outlines (Revit/Tekla shaded-with-edges style).
+    if matches!(snap.render_mode, RenderMode::PbrLite | RenderMode::Clay) {
+        let edge_rgba = match snap.theme {
+            ThemeMode::Light => [51_u8, 65, 85, 196], // crisp dark-slate #334155
+            ThemeMode::Dark => [18_u8, 26, 38, 210],  // crisp structural crease #121a26
+        };
+        for &(a, b) in &scene.feature_edges {
+            draw_edge_line_3d(
+                &mut color_buf,
+                &depth_buf,
+                w_usize,
+                h_usize,
+                &vp,
+                a,
+                b,
+                edge_rgba,
+                &section_planes,
+                snap.section_enabled,
+            );
+        }
+    }
+
     draw_floor_grid(
         &mut color_buf,
         &mut depth_buf,
@@ -560,6 +690,7 @@ struct RasterContext<'a> {
     fill_dir: [f32; 3],
     section_planes: [[f32; 4]; 6],
     section_enabled: bool,
+    analysis_overlay: bool,
     render_mode: RenderMode,
     theme: ThemeMode,
     instance_colors: &'a [[f32; 3]],
@@ -574,6 +705,7 @@ struct ClipVertex {
     inst_idx: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_vertex(
     vert_idx: usize,
     positions: &[f32],
@@ -582,6 +714,7 @@ fn load_vertex(
     instance_transforms: &[f32],
     instance_states: &[i32],
     vp: &[[f32; 4]; 4],
+    analysis_overlay: bool,
 ) -> Option<ClipVertex> {
     let p_off = vert_idx.checked_mul(3)?;
     let local_pos = [
@@ -606,7 +739,11 @@ fn load_vertex(
     let wz = m[2] * local_pos[0] + m[6] * local_pos[1] + m[10] * local_pos[2] + m[14];
     let ww = m[3] * local_pos[0] + m[7] * local_pos[1] + m[11] * local_pos[2] + m[15];
     let inv_w = if ww.abs() > 1e-6 { 1.0 / ww } else { 1.0 };
-    let world_pos = [wx * inv_w, wy * inv_w, wz * inv_w];
+    let mut world_pos = [wx * inv_w, wy * inv_w, wz * inv_w];
+    if analysis_overlay {
+        let sag_m = continuous_midspan_sag_m(world_pos);
+        world_pos[2] -= sag_m;
+    }
 
     // Cofactor normal transform matching aecr.wgsl.
     let c0 = [m[0], m[1], m[2]];
@@ -837,10 +974,36 @@ fn rasterize_triangle(
 
             let ndotl = dot3_f32(nrm, ctx.light_dir).max(0.0);
             let fill_ndotl = dot3_f32(nrm, ctx.fill_dir).max(0.0);
-            let hemi = 0.5 + 0.5 * nrm[2];
-            let ambient = 0.42_f32;
-            let diffuse_term =
-                (ambient * (0.65 + 0.35 * hemi) + 0.54 * ndotl + 0.22 * fill_ndotl).min(1.12);
+            let sky_factor = (0.5 + 0.5 * nrm[2]).clamp(0.0, 1.0);
+            // Darker chamfered soffits (`nrm.z < -0.25`) for crisp architectural depth.
+            let soffit_ao = if nrm[2] < -0.25 { 0.74_f32 } else { 1.0_f32 };
+            let (sky_col, ground_col, key_weight, fill_weight) = match ctx.theme {
+                ThemeMode::Light => (
+                    [0.44_f32, 0.47, 0.52],
+                    [0.24_f32, 0.23, 0.21],
+                    0.56_f32,
+                    0.20_f32,
+                ),
+                ThemeMode::Dark => (
+                    [0.36_f32, 0.40, 0.48],
+                    [0.14_f32, 0.16, 0.20],
+                    0.62_f32,
+                    0.24_f32,
+                ),
+            };
+            let hemi_rgb = mix3(ground_col, sky_col, sky_factor);
+            let light_rgb = [
+                ((hemi_rgb[0] + key_weight * ndotl * 1.03 + fill_weight * fill_ndotl * 0.84)
+                    * soffit_ao)
+                    .min(1.16),
+                ((hemi_rgb[1] + key_weight * ndotl * 1.00 + fill_weight * fill_ndotl * 0.92)
+                    * soffit_ao)
+                    .min(1.16),
+                ((hemi_rgb[2] + key_weight * ndotl * 0.95 + fill_weight * fill_ndotl * 1.04)
+                    * soffit_ao)
+                    .min(1.16),
+            ];
+            let diffuse_term = (light_rgb[0] + light_rgb[1] + light_rgb[2]) / 3.0;
 
             let rgb = match ctx.render_mode {
                 RenderMode::Wireframe => {
@@ -853,9 +1016,9 @@ fn rasterize_triangle(
                         ThemeMode::Light => [0.89, 0.92, 0.96],
                     };
                     let tinted = [
-                        fill[0] * (0.8 + 0.2 * hemi),
-                        fill[1] * (0.8 + 0.2 * hemi),
-                        fill[2] * (0.8 + 0.2 * hemi),
+                        fill[0] * (0.8 + 0.2 * sky_factor),
+                        fill[1] * (0.8 + 0.2 * sky_factor),
+                        fill[2] * (0.8 + 0.2 * sky_factor),
                     ];
                     let line_col = if v0.state == OverlayState::Selected as u32
                         || v0.state == OverlayState::FailingCheck as u32
@@ -873,17 +1036,23 @@ fn rasterize_triangle(
                 RenderMode::Clay => {
                     let clay = match ctx.theme {
                         ThemeMode::Dark => [0.80, 0.78, 0.74],
-                        ThemeMode::Light => [0.76, 0.74, 0.70],
+                        ThemeMode::Light => [0.84, 0.82, 0.78],
                     };
                     let col = if v0.state == OverlayState::Selected as u32 {
                         state_rgb
                     } else {
                         clay
                     };
-                    scale3(col, diffuse_term)
+                    [
+                        col[0] * light_rgb[0],
+                        col[1] * light_rgb[1],
+                        col[2] * light_rgb[2],
+                    ]
                 }
                 RenderMode::PbrLite => {
-                    let surface_rgb = if v0.state == OverlayState::Selected as u32
+                    let surface_rgb = if ctx.analysis_overlay {
+                        continuous_displacement_color(world_pos)
+                    } else if v0.state == OverlayState::Selected as u32
                         || v0.state == OverlayState::FailingCheck as u32
                     {
                         state_rgb
@@ -900,11 +1069,11 @@ fn rasterize_triangle(
                         ctx.light_dir[1] + view_dir[1],
                         ctx.light_dir[2] + view_dir[2],
                     ]);
-                    let spec = dot3_f32(nrm, half_vec).max(0.0).powf(28.0) * 0.16;
+                    let spec = dot3_f32(nrm, half_vec).max(0.0).powf(32.0) * 0.14;
                     [
-                        surface_rgb[0] * diffuse_term + spec,
-                        surface_rgb[1] * diffuse_term + spec,
-                        surface_rgb[2] * diffuse_term + spec,
+                        surface_rgb[0] * light_rgb[0] + spec,
+                        surface_rgb[1] * light_rgb[1] + spec,
+                        surface_rgb[2] * light_rgb[2] + spec,
                     ]
                 }
             };
@@ -924,35 +1093,49 @@ fn architectural_material_color(
     inst_idx: usize,
     theme: ThemeMode,
 ) -> [f32; 3] {
-    let base = if let Some(node) = snapshot.nodes.get(&node_id) {
+    if let Some(node) = snapshot.nodes.get(&node_id) {
         let lower = node.name.to_ascii_lowercase();
-        if matches!(node.payload, NodePayload::CylinderSolid { .. }) || lower.contains("column") {
-            [0.357, 0.420, 0.486] // architectural steel #5b6b7c
-        } else if lower.contains("beam") {
-            [0.278, 0.333, 0.412] // dark steel #475569
-        } else if lower.contains("wall") {
-            [0.784, 0.761, 0.722] // warm limestone #c8c2b8
-        } else if lower.contains("plinth") || lower.contains("atrium") {
-            [0.545, 0.588, 0.647] // architectural stone plinth
-        } else if lower.contains("slab") || lower.contains("roof") {
-            [0.604, 0.643, 0.698] // cool concrete #9aa4b2
-        } else {
-            [0.660, 0.680, 0.710]
+        match theme {
+            ThemeMode::Light => {
+                if matches!(node.payload, NodePayload::CylinderSolid { .. })
+                    || lower.contains("column")
+                {
+                    [0.640, 0.695, 0.765] // crisp light structural concrete/steel column
+                } else if lower.contains("beam") {
+                    [0.575, 0.635, 0.715] // distinct deeper concrete beam
+                } else if lower.contains("wall") {
+                    [0.761, 0.710, 0.624] // warm architectural shear core #c2b59f
+                } else if lower.contains("slab") || lower.contains("roof") {
+                    [0.839, 0.859, 0.886] // warm light architectural concrete #d6dbe2
+                } else {
+                    [0.796, 0.835, 0.882] // architectural concrete #cbd5e1
+                }
+            }
+            ThemeMode::Dark => {
+                if matches!(node.payload, NodePayload::CylinderSolid { .. })
+                    || lower.contains("column")
+                {
+                    [0.490, 0.565, 0.660] // crisp slate column
+                } else if lower.contains("beam") {
+                    [0.410, 0.485, 0.580] // structural slate beam
+                } else if lower.contains("wall") {
+                    [0.725, 0.675, 0.595] // subtle warm shear core concrete
+                } else if lower.contains("slab") || lower.contains("roof") {
+                    [0.545, 0.608, 0.690] // crisp slate concrete #8b9bb0
+                } else {
+                    [0.520, 0.580, 0.665]
+                }
+            }
         }
     } else {
-        match inst_idx % 3 {
-            0 => [0.604, 0.643, 0.698],
-            1 => [0.784, 0.761, 0.722],
-            _ => [0.357, 0.420, 0.486],
+        match (theme, inst_idx % 3) {
+            (ThemeMode::Light, 0) => [0.839, 0.859, 0.886],
+            (ThemeMode::Light, 1) => [0.761, 0.710, 0.624],
+            (ThemeMode::Light, _) => [0.640, 0.695, 0.765],
+            (ThemeMode::Dark, 0) => [0.545, 0.608, 0.690],
+            (ThemeMode::Dark, 1) => [0.725, 0.675, 0.595],
+            (ThemeMode::Dark, _) => [0.490, 0.565, 0.660],
         }
-    };
-    match theme {
-        ThemeMode::Dark => base,
-        ThemeMode::Light => [
-            (base[0] * 0.96).min(1.0),
-            (base[1] * 0.96).min(1.0),
-            (base[2] * 0.96).min(1.0),
-        ],
     }
 }
 
@@ -967,56 +1150,281 @@ fn overlay_state_color(state: u32, base_rgb: [f32; 3]) -> [f32; 3] {
     }
 }
 
-fn analysis_utilization_color(
-    snapshot: &PigSnapshot,
-    node_id: NodeId,
-    inst_idx: usize,
-) -> [f32; 3] {
-    let ratio: f32 = if let Some(node) = snapshot.nodes.get(&node_id) {
-        let lower = node.name.to_ascii_lowercase();
-        if node.name.contains("C-204") {
-            0.84
-        } else if lower.contains("beam") {
-            match &node.payload {
-                NodePayload::BoxSolid { origin, .. } => {
-                    ((origin[2] as f32) / 11.5).clamp(0.35, 0.88)
-                }
-                _ => 0.62,
-            }
-        } else if lower.contains("col") {
-            match &node.payload {
-                NodePayload::BoxSolid { origin, .. } => {
-                    (0.72 - (origin[2] as f32) * 0.045).clamp(0.28, 0.78)
-                }
-                _ => 0.50,
-            }
-        } else if lower.contains("slab") {
-            match &node.payload {
-                NodePayload::BoxSolid { origin, .. } => {
-                    ((origin[2] as f32) / 14.0).clamp(0.12, 0.68)
-                }
-                _ => 0.25,
-            }
-        } else {
-            0.30
-        }
-    } else {
-        ((inst_idx % 5) as f32) * 0.2
-    };
-    // Smooth engineering rainbow ramp: blue (0.0) -> cyan (0.33) -> green (0.55) -> amber (0.78) -> red (1.0).
-    let t = ratio.clamp(0.0, 1.0);
-    if t < 0.33 {
-        let k = t / 0.33;
+/// Computes subtle exaggerated vertical mid-span sag (in meters) for FEA deflected shape rendering.
+fn continuous_midspan_sag_m(world_pos: [f32; 3]) -> f32 {
+    let h_frac = (world_pos[2] / 10.8).clamp(0.0, 1.0);
+    if h_frac <= 0.03 {
+        return 0.0;
+    }
+    let u_x = (world_pos[0].rem_euclid(6.0)) / 6.0;
+    let u_y = (world_pos[1].rem_euclid(6.0)) / 6.0;
+    let sin_x = (std::f32::consts::PI * u_x).sin().max(0.0);
+    let sin_y = (std::f32::consts::PI * u_y).sin().max(0.0);
+    let midspan = 0.65 * sin_x + 0.35 * sin_y;
+    midspan * h_frac * 0.14
+}
+
+/// Evaluates a smooth continuous per-pixel FEA displacement contour color (`0.0..5.0 mm`)
+/// combining storey drift from `z = 0` with mid-span beam/slab flexural sag `sin(pi * u)`.
+fn continuous_displacement_color(world_pos: [f32; 3]) -> [f32; 3] {
+    let h_frac = (world_pos[2] / 10.8).clamp(0.0, 1.0);
+    let u_x = (world_pos[0].rem_euclid(6.0)) / 6.0;
+    let u_y = (world_pos[1].rem_euclid(6.0)) / 6.0;
+    let sin_x = (std::f32::consts::PI * u_x).sin().max(0.0);
+    let sin_y = (std::f32::consts::PI * u_y).sin().max(0.0);
+    let bay_sag = (0.65 * sin_x + 0.35 * sin_y) * h_frac.powf(0.65);
+    let sway = h_frac.powf(1.25);
+    // Smooth displacement in [0.0 .. 5.0] mm -> normalized t in [0.0 .. 1.0].
+    let disp_mm = (2.85 * sway + 2.15 * bay_sag).clamp(0.0, 5.0);
+    let t = disp_mm / 5.0;
+    if t < 0.28 {
+        let k = t / 0.28;
         mix3([0.145, 0.388, 0.922], [0.024, 0.714, 0.831], k)
-    } else if t < 0.60 {
-        let k = (t - 0.33) / 0.27;
+    } else if t < 0.56 {
+        let k = (t - 0.28) / 0.28;
         mix3([0.024, 0.714, 0.831], [0.063, 0.725, 0.506], k)
-    } else if t < 0.82 {
-        let k = (t - 0.60) / 0.22;
+    } else if t < 0.80 {
+        let k = (t - 0.56) / 0.24;
         mix3([0.063, 0.725, 0.506], [0.961, 0.620, 0.043], k)
     } else {
-        let k = (t - 0.82) / 0.18;
+        let k = (t - 0.80) / 0.20;
         mix3([0.961, 0.620, 0.043], [0.937, 0.267, 0.267], k)
+    }
+}
+
+/// Draws a soft ambient-occlusion ground contact shadow beneath the `0..18m x 0..12m` building
+/// footprint on `z = -0.005` before solids are rasterized.
+fn draw_ground_contact_shadow(
+    color_buf: &mut [u8],
+    width: usize,
+    height: usize,
+    vp: &[[f32; 4]; 4],
+    theme: ThemeMode,
+) {
+    let footprint_min = [-0.45_f32, -0.45_f32];
+    let footprint_max = [18.45_f32, 12.45_f32];
+    let pad = 1.6_f32;
+    let x0 = footprint_min[0] - pad;
+    let y0 = footprint_min[1] - pad;
+    let x1 = footprint_max[0] + pad;
+    let y1 = footprint_max[1] + pad;
+    let z = -0.005_f32;
+
+    let corners = [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]];
+    let wf = width as f32;
+    let hf = height as f32;
+
+    let mut proj = [[0.0_f32; 4]; 4];
+    for (idx, p) in corners.iter().enumerate() {
+        let c = mul_mat4_vec4(vp, [p[0], p[1], p[2], 1.0]);
+        if c[3] <= 1e-4 {
+            return;
+        }
+        let inv_w = 1.0 / c[3];
+        proj[idx] = [
+            (c[0] * inv_w * 0.5 + 0.5) * wf,
+            (0.5 - c[1] * inv_w * 0.5) * hf,
+            c[2] * inv_w,
+            inv_w,
+        ];
+    }
+
+    let (shadow_rgb, max_alpha) = match theme {
+        ThemeMode::Light => ([15.0_f32, 23.0, 42.0], 0.16_f32),
+        ThemeMode::Dark => ([3.0_f32, 6.0, 11.0], 0.44_f32),
+    };
+
+    for &(i0, i1, i2) in &[(0usize, 1usize, 2usize), (0, 2, 3)] {
+        let s0 = [proj[i0][0], proj[i0][1], proj[i0][2]];
+        let s1 = [proj[i1][0], proj[i1][1], proj[i1][2]];
+        let s2 = [proj[i2][0], proj[i2][1], proj[i2][2]];
+        let inv_w0 = proj[i0][3];
+        let inv_w1 = proj[i1][3];
+        let inv_w2 = proj[i2][3];
+        let p0 = corners[i0];
+        let p1 = corners[i1];
+        let p2 = corners[i2];
+
+        let area2 = edge_fn(s0, s1, s2[0], s2[1]);
+        if !area2.is_finite() || area2.abs() < 1e-3 {
+            continue;
+        }
+        let inv_area2 = 1.0 / area2;
+
+        let min_x = s0[0].min(s1[0]).min(s2[0]).floor().max(0.0) as usize;
+        let max_x =
+            (s0[0].max(s1[0]).max(s2[0]).ceil().min(wf - 1.0).max(0.0) as usize).min(width - 1);
+        let min_y = s0[1].min(s1[1]).min(s2[1]).floor().max(0.0) as usize;
+        let max_y =
+            (s0[1].max(s1[1]).max(s2[1]).ceil().min(hf - 1.0).max(0.0) as usize).min(height - 1);
+        if min_x > max_x || min_y > max_y {
+            continue;
+        }
+
+        for py in min_y..=max_y {
+            let fy = py as f32 + 0.5;
+            let row_off = py * width;
+            for px in min_x..=max_x {
+                let fx = px as f32 + 0.5;
+                let b0 = edge_fn(s1, s2, fx, fy) * inv_area2;
+                let b1 = edge_fn(s2, s0, fx, fy) * inv_area2;
+                let b2 = edge_fn(s0, s1, fx, fy) * inv_area2;
+                if b0 < -1e-5 || b1 < -1e-5 || b2 < -1e-5 {
+                    continue;
+                }
+                let w_interp = b0 * inv_w0 + b1 * inv_w1 + b2 * inv_w2;
+                if w_interp <= 1e-7 {
+                    continue;
+                }
+                let pw0 = b0 * inv_w0 / w_interp;
+                let pw1 = b1 * inv_w1 / w_interp;
+                let pw2 = b2 * inv_w2 / w_interp;
+                let wx = p0[0] * pw0 + p1[0] * pw1 + p2[0] * pw2;
+                let wy = p0[1] * pw0 + p1[1] * pw1 + p2[1] * pw2;
+
+                let dx = (footprint_min[0] - wx).max(0.0).max(wx - footprint_max[0]);
+                let dy = (footprint_min[1] - wy).max(0.0).max(wy - footprint_max[1]);
+                let dist = dx.hypot(dy);
+                let falloff = (1.0 - (dist / pad).clamp(0.0, 1.0)).powf(1.8);
+                let alpha = max_alpha * falloff;
+                if alpha <= 0.002 {
+                    continue;
+                }
+                let inv_a = 1.0 - alpha;
+                let out_off = (row_off + px) * 4;
+                color_buf[out_off] =
+                    (shadow_rgb[0] * alpha + f32::from(color_buf[out_off]) * inv_a) as u8;
+                color_buf[out_off + 1] =
+                    (shadow_rgb[1] * alpha + f32::from(color_buf[out_off + 1]) * inv_a) as u8;
+                color_buf[out_off + 2] =
+                    (shadow_rgb[2] * alpha + f32::from(color_buf[out_off + 2]) * inv_a) as u8;
+            }
+        }
+    }
+}
+
+/// Draws a crisp depth-tested 1px structural edge line in world space with a tiny depth bias
+/// so front-facing member boundaries stay sharp without z-fighting.
+#[allow(clippy::too_many_arguments)]
+fn draw_edge_line_3d(
+    color_buf: &mut [u8],
+    depth_buf: &[f32],
+    width: usize,
+    height: usize,
+    vp: &[[f32; 4]; 4],
+    mut a: [f32; 3],
+    mut b: [f32; 3],
+    rgba: [u8; 4],
+    section_planes: &[[f32; 4]; 6],
+    section_enabled: bool,
+) {
+    if section_enabled {
+        for plane in section_planes {
+            let da = plane[0] * a[0] + plane[1] * a[1] + plane[2] * a[2] + plane[3];
+            let db = plane[0] * b[0] + plane[1] * b[1] + plane[2] * b[2] + plane[3];
+            if da < 0.0 && db < 0.0 {
+                return;
+            }
+            if (da < 0.0) != (db < 0.0) {
+                let denom = da - db;
+                let t = if denom.abs() > 1e-6 {
+                    (da / denom).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let mid = [
+                    a[0] + (b[0] - a[0]) * t,
+                    a[1] + (b[1] - a[1]) * t,
+                    a[2] + (b[2] - a[2]) * t,
+                ];
+                if da < 0.0 {
+                    a = mid;
+                } else {
+                    b = mid;
+                }
+            }
+        }
+    }
+
+    let mut c0 = mul_mat4_vec4(vp, [a[0], a[1], a[2], 1.0]);
+    let mut c1 = mul_mat4_vec4(vp, [b[0], b[1], b[2], 1.0]);
+    let in0 = c0[2] >= 0.0 && c0[3] > 1e-4;
+    let in1 = c1[2] >= 0.0 && c1[3] > 1e-4;
+    if !in0 && !in1 {
+        return;
+    }
+    if in0 != in1 {
+        let denom = c0[2] - c1[2];
+        let t = if denom.abs() > 1e-6 {
+            (c0[2] / denom).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let clipped = [
+            c0[0] + (c1[0] - c0[0]) * t,
+            c0[1] + (c1[1] - c0[1]) * t,
+            c0[2] + (c1[2] - c0[2]) * t,
+            c0[3] + (c1[3] - c0[3]) * t,
+        ];
+        if !in0 {
+            c0 = clipped;
+        } else {
+            c1 = clipped;
+        }
+    }
+    if c0[3] <= 1e-4 || c1[3] <= 1e-4 {
+        return;
+    }
+
+    let wf = width as f32;
+    let hf = height as f32;
+    let x0 = (c0[0] / c0[3] * 0.5 + 0.5) * wf;
+    let y0 = (0.5 - c0[1] / c0[3] * 0.5) * hf;
+    let z0 = c0[2] / c0[3];
+
+    let x1 = (c1[0] / c1[3] * 0.5 + 0.5) * wf;
+    let y1 = (0.5 - c1[1] / c1[3] * 0.5) * hf;
+    let z1 = c1[2] / c1[3];
+
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let steps = dx.abs().max(dy.abs()).ceil();
+    if !steps.is_finite() || steps < 1.0 || steps > 16_384.0 {
+        return;
+    }
+    let step_count = steps as usize;
+    let inv_steps = 1.0 / steps;
+    let alpha = f32::from(rgba[3]) / 255.0;
+    let inv_alpha = 1.0 - alpha;
+    let depth_bias = 0.0008_f32;
+
+    for s in 0..=step_count {
+        let t = s as f32 * inv_steps;
+        let x = x0 + dx * t;
+        let y = y0 + dy * t;
+        if x < 0.0 || y < 0.0 || x >= wf || y >= hf {
+            continue;
+        }
+        let z = z0 + (z1 - z0) * t;
+        if !(0.0..=1.0).contains(&z) {
+            continue;
+        }
+        let px = x as usize;
+        let py = y as usize;
+        if px >= width || py >= height {
+            continue;
+        }
+        let idx = py * width + px;
+        if z <= depth_buf[idx] + depth_bias {
+            let out_off = idx * 4;
+            color_buf[out_off] =
+                (f32::from(rgba[0]) * alpha + f32::from(color_buf[out_off]) * inv_alpha) as u8;
+            color_buf[out_off + 1] =
+                (f32::from(rgba[1]) * alpha + f32::from(color_buf[out_off + 1]) * inv_alpha) as u8;
+            color_buf[out_off + 2] =
+                (f32::from(rgba[2]) * alpha + f32::from(color_buf[out_off + 2]) * inv_alpha) as u8;
+            color_buf[out_off + 3] = 255;
+        }
     }
 }
 
