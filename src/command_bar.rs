@@ -25,7 +25,7 @@ use crate::state::{AppState, WorkspaceRole};
 const DEFAULT_WALL_THICKNESS_M: f64 = 0.2;
 const DEFAULT_SNAP_TOLERANCE_M: f64 = 5.0;
 
-const HELP_TEXT: &str = "Commands: help | undo | redo | fit | section | verify | \
+const HELP_TEXT: &str = "Commands: help | new-blank | undo | redo | fit | section | verify | \
 tool <select|wall|column|beam|door|window|measure|move> | cancel | \
 role <arch|struct|civil|mep|qs|codes> | level <name> <elev_m> | \
 box <name> <x,y,z> <dx,dy,dz> | cyl <name> <x,y,z> <r> <h> | \
@@ -45,6 +45,8 @@ export-sld <path> | clash-run | export-bcf <path>";
 pub enum ParsedCommand {
     /// Display command syntax help.
     Help,
+    /// Reset the workbench to a blank metric project with `Level 01 (0.0 m)`.
+    NewBlank,
     /// Undo the latest committed Command Bus transaction.
     Undo,
     /// Redo the most recently undone Command Bus transaction.
@@ -242,6 +244,10 @@ pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
         "help" | "?" => {
             expect_args::<0>(verb, args)?;
             Ok(ParsedCommand::Help)
+        }
+        "new-blank" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::NewBlank)
         }
         "undo" => {
             expect_args::<0>(verb, args)?;
@@ -548,6 +554,10 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
     let cmd = parse_command_line(input)?;
     let msg = match cmd {
         ParsedCommand::Help => HELP_TEXT.to_owned(),
+        ParsedCommand::NewBlank => {
+            *state = AppState::new_blank_project()?;
+            state.status_message.clone()
+        }
         ParsedCommand::Undo => {
             state.undo()?;
             state.status_message.clone()
@@ -864,6 +874,7 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
         ParsedCommand::AiJson(raw_json) => run_ai_tool_json(state, &raw_json)?,
         ParsedCommand::Save(path) => {
             save_project_store(state, &path)?;
+            state.mark_project_saved(path.clone());
             format!("Saved project store to {}", path.display())
         }
         ParsedCommand::Open(path) => {
@@ -1614,6 +1625,21 @@ mod tests {
         assert_eq!(state.authoring.active_tool, AuthoringTool::Move);
         let _ = execute_command_line(&mut state, "tool select")?;
         assert_eq!(state.authoring.active_tool, AuthoringTool::Select);
+        Ok(())
+    }
+
+    #[test]
+    fn new_blank_command_creates_empty_metric_project() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        assert!(state.bus.graph().nodes().len() > 1);
+
+        let msg = execute_command_line(&mut state, "new-blank")?;
+        assert!(msg.contains("blank metric project"));
+        assert_eq!(state.bus.graph().nodes().len(), 1);
+        assert!(state.world_bounds.is_empty());
+        assert!(state.active_project_path.is_none());
+        assert!(!state.project_dirty);
+        assert_eq!(state.display_units, "mm");
         Ok(())
     }
 }

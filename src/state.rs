@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_PI_4, PI};
+use std::path::PathBuf;
 
 use aecr::coordination::{
     ClashReconcileReport, ClashRule, ClashSession, ClashStatus, DisciplineTag, LinkedElement,
@@ -21,7 +22,7 @@ use aecr_pig::physics::{Tier2Config, Tier2Report, register_and_run_tier2_cpu};
 use aecr_pig::{
     ActorId, CadrGeometryCache, CheckKind, Command, CommandBus, ContentHash, DatumAnchor,
     Diagnostic, DiagnosticSeverity, ElementGuid, FamilyCatalog, FamilyCategory, FamilyParamValue,
-    NodeId, NodeKind, NodePayload, PigNode, PinRegistry, RevisionId, SharedCoordinates,
+    NodeId, NodeKind, NodePayload, PigGraph, PigNode, PinRegistry, RevisionId, SharedCoordinates,
     VerificationPipeline, VerificationState, VerificationTier,
 };
 use aecr_sync::CdeState;
@@ -302,6 +303,23 @@ pub enum DockTab {
     CommandLog,
 }
 
+/// Unrecovered `DRAFT_WAL` crash-recovery prompt surfaced when opening an `.aecr` store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftRecoveryBanner {
+    /// Path to the `.aecr` project store holding the `DRAFT_WAL` record.
+    pub store_path: PathBuf,
+    /// Committed graph revision upon which the in-flight draft was recorded.
+    pub base_revision: u64,
+    /// Unix epoch timestamp in milliseconds when the draft was written.
+    pub saved_at_ms: u64,
+    /// Whether the draft's base revision and Merkle root match the reopened store head.
+    pub matches_head: bool,
+    /// Raw JSON draft payload stored in `DRAFT_WAL`.
+    pub payload_json: String,
+    /// Concise human-readable summary shown in the recovery prompt.
+    pub summary: String,
+}
+
 /// Complete headless workbench state decoupled from display-server or GPU availability.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -415,6 +433,16 @@ pub struct AppState {
     pub multiview_split: bool,
     /// Whether the `Cmd+K` command palette modal overlay is currently open.
     pub command_palette_open: bool,
+    /// Whether a text `<input>` or `<textarea>` control currently holds keyboard focus.
+    pub text_input_focused: bool,
+    /// Display title for the active project shown in the header container pill.
+    pub project_title: String,
+    /// Path to the currently open/saved `.aecr` project store, if any (`None` = untitled).
+    pub active_project_path: Option<PathBuf>,
+    /// Whether the project has uncommitted in-memory edits since the last save/open.
+    pub project_dirty: bool,
+    /// Pending `DRAFT_WAL` crash-recovery prompt detected on `.aecr` store open, if any.
+    pub pending_draft_recovery: Option<DraftRecoveryBanner>,
     /// Human-readable status message shown in the status bar.
     pub status_message: String,
     /// Last known viewport dimensions `(width, height)` in pixels.
@@ -857,8 +885,38 @@ impl AppState {
             "Ready — Meridian Office 3-storey RC frame loaded",
         )?;
         state.init_demo_federation()?;
+        state.project_title = "Meridian Office".to_owned();
+        state.project_dirty = false;
         state.select_node(Some(NodeId(14)));
         state.status_message = "Ready — Meridian Office loaded (Column C-204 selected)".to_owned();
+        Ok(state)
+    }
+
+    /// Constructs a blank metric project with a single `Level 01 (0.0 m)` datum and clean
+    /// untitled save metadata.
+    pub fn new_blank_project() -> Result<Self, AppError> {
+        let mut bus = CommandBus::new();
+        let actor = ActorId::new("project-init");
+        let level_node = PigNode {
+            id: NodeId(1),
+            guid: ElementGuid::from_seed(b"blank-metric-level-01"),
+            name: "Level 01 (0.0 m)".to_owned(),
+            kind: NodeKind::Datum,
+            inputs: Vec::new(),
+            anchors: Vec::new(),
+            payload: NodePayload::Level {
+                elevation_m: 0.0,
+                name: "Level 01".to_owned(),
+            },
+            content_hash: ContentHash::ZERO,
+        };
+        let _ = bus.apply(actor, 1, Command::UpsertNode { node: level_node })?;
+        let mut state = Self::from_bus(bus, "New blank metric project (Level 01 · 0.0 m)")?;
+        state.project_title = "Untitled (Metric)".to_owned();
+        state.active_project_path = None;
+        state.project_dirty = false;
+        state.undo_depth = 0;
+        state.redo_depth = 0;
         Ok(state)
     }
 
@@ -974,6 +1032,11 @@ impl AppState {
             view_scale: "1:100".to_owned(),
             multiview_split: false,
             command_palette_open: false,
+            text_input_focused: false,
+            project_title: "Untitled".to_owned(),
+            active_project_path: None,
+            project_dirty: false,
+            pending_draft_recovery: None,
             status_message: status_message.into(),
             viewport_size: (DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H),
             geometry_revision: 1,
@@ -1018,6 +1081,7 @@ impl AppState {
     pub fn set_studio_view(&mut self, view: StudioView) {
         if self.studio_view != view {
             self.studio_view = view;
+            self.text_input_focused = false;
             if view == StudioView::AiDiff {
                 self.render_mode = RenderMode::DiffOverlay;
             }
@@ -1028,12 +1092,20 @@ impl AppState {
 
     /// Toggles the `Cmd+K` command palette modal visibility.
     pub fn toggle_command_palette(&mut self) {
-        self.command_palette_open = !self.command_palette_open;
+        self.set_command_palette_open(!self.command_palette_open);
     }
 
     /// Explicitly opens or closes the `Cmd+K` command palette modal.
     pub fn set_command_palette_open(&mut self, open: bool) {
         self.command_palette_open = open;
+        if !open {
+            self.text_input_focused = false;
+        }
+    }
+
+    /// Records whether a text `<input>` or `<textarea>` currently holds keyboard focus.
+    pub fn set_text_input_focused(&mut self, focused: bool) {
+        self.text_input_focused = focused;
     }
 
     /// Clears all mutually exclusive 3D viewport overlays and returns `true` if any changed.
@@ -1261,7 +1333,10 @@ impl AppState {
 
     /// Switches the active Left Browser tab (`Model | Views | Library | Coord`).
     pub fn set_browser_tab(&mut self, tab: BrowserTab) {
-        self.browser_tab = tab;
+        if self.browser_tab != tab {
+            self.browser_tab = tab;
+            self.text_input_focused = false;
+        }
     }
 
     /// Updates the live search query in the Left Browser `Library` tab.
@@ -1493,7 +1568,10 @@ impl AppState {
 
     /// Switches the active Right Inspector tab (`Properties | Results | Meta`).
     pub fn set_inspector_tab(&mut self, tab: InspectorTab) {
-        self.inspector_tab = tab;
+        if self.inspector_tab != tab {
+            self.inspector_tab = tab;
+            self.text_input_focused = false;
+        }
     }
 
     /// Opens or closes the collapsible bottom drawer on `tab`.
@@ -2154,16 +2232,34 @@ impl AppState {
         }
     }
 
+    /// Returns the dynamic `f64` origin shift subtracted prior to `f32` GPU/CPU tessellation
+    /// so geodetic coordinates preserve sub-millimeter precision.
+    #[must_use]
+    pub fn effective_origin_shift_m(&self) -> [f64; 3] {
+        let base = self.bus.graph().shared_coords().project_base_point_m;
+        if vec3_mag(base) > 100.0 {
+            return base;
+        }
+        if let Some(centroid) = graph_node_centroid_m(self.bus.graph())
+            && vec3_mag(centroid) > 1_000.0
+        {
+            return centroid;
+        }
+        [0.0; 3]
+    }
+
     /// Re-evaluates dirty B-Rep solids, rebuilds the CPU [`SceneBvh`], updates overlay badges, and
     /// recompiles the 5D BOQ.
     pub fn rebuild_cpu_scene(&mut self) -> Result<(), AppError> {
         let _ = self.cadr_cache.eval_dirty(self.bus.graph())?;
         let snapshot = self.bus.snapshot();
+        let origin_shift_m = self.effective_origin_shift_m();
         let cpu_dev = CpuDevice::new();
         let (mesh, bvh) = SceneBuilder::new(&snapshot, &self.cadr_cache)
             .with_diff_session(&self.diff_session)
             .with_verification(&self.verification)
             .with_selected(&self.selected)
+            .with_origin_shift(origin_shift_m)
             .build_with_bvh::<CpuRuntime>(&cpu_dev)?;
 
         self.world_bounds = mesh.world_bounds;
@@ -2452,6 +2548,9 @@ impl AppState {
 
     /// Dispatches a matched [`ShortcutAction`] against the workbench state.
     pub fn execute_shortcut(&mut self, action: ShortcutAction) -> Result<(), AppError> {
+        if self.text_input_focused && !action.allows_when_text_focused() {
+            return Ok(());
+        }
         match action {
             ShortcutAction::Undo => {
                 if self.bus.can_undo() {
@@ -2484,8 +2583,130 @@ impl AppState {
                     let _ = self.delete_selected()?;
                 }
             }
+            ShortcutAction::OpenProject => {
+                let _ = self.open_project_with_dialog()?;
+            }
+            ShortcutAction::SaveProject => {
+                let _ = self.save_active_project()?;
+            }
+            ShortcutAction::SaveProjectAs => {
+                let _ = self.save_active_project_as()?;
+            }
         }
         Ok(())
+    }
+
+    /// Marks the active project store as saved at `path` and clears dirty and recovery flags.
+    pub fn mark_project_saved(&mut self, path: PathBuf) {
+        self.project_title = project_title_from_path(&path, &self.project_title);
+        self.active_project_path = Some(path);
+        self.project_dirty = false;
+        self.pending_draft_recovery = None;
+    }
+
+    /// Returns the suggested `.aecr` filename for Save / Save As dialogs.
+    #[must_use]
+    pub fn default_project_filename(&self) -> String {
+        if let Some(ref path) = self.active_project_path
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && !name.is_empty()
+        {
+            return name.to_owned();
+        }
+        let stem: String = self
+            .project_title
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() {
+                    ch.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let trimmed = stem.trim_matches('_');
+        let base = if trimmed.is_empty() {
+            "project"
+        } else {
+            trimmed
+        };
+        format!("{base}.aecr")
+    }
+
+    /// Opens an `.aecr` project store chosen via the native OS file picker.
+    pub fn open_project_with_dialog(&mut self) -> Result<bool, AppError> {
+        let Some(path) = crate::io::pick_open_aecr_path() else {
+            self.status_message = "Open project cancelled".to_owned();
+            return Ok(false);
+        };
+        let loaded = crate::io::open_project_store(&path)?;
+        *self = loaded;
+        Ok(true)
+    }
+
+    /// Saves the active project to [`Self::active_project_path`], prompting Save As if untitled.
+    pub fn save_active_project(&mut self) -> Result<bool, AppError> {
+        let Some(path) = self.active_project_path.clone() else {
+            return self.save_active_project_as();
+        };
+        crate::io::save_project_store(self, &path)?;
+        self.mark_project_saved(path.clone());
+        self.status_message = format!("Saved {}", path.display());
+        Ok(true)
+    }
+
+    /// Prompts for a target `.aecr` path and saves the active project store.
+    pub fn save_active_project_as(&mut self) -> Result<bool, AppError> {
+        let default_name = self.default_project_filename();
+        let Some(path) = crate::io::pick_save_aecr_path(&default_name) else {
+            self.status_message = "Save cancelled".to_owned();
+            return Ok(false);
+        };
+        crate::io::save_project_store(self, &path)?;
+        self.mark_project_saved(path.clone());
+        self.status_message = format!("Saved {}", path.display());
+        Ok(true)
+    }
+
+    /// Imports an IFC4 / IFC4.3 file selected via the native OS file picker.
+    pub fn import_ifc_with_dialog(&mut self) -> Result<bool, AppError> {
+        let Some(path) = crate::io::pick_import_ifc_path() else {
+            self.status_message = "Import IFC cancelled".to_owned();
+            return Ok(false);
+        };
+        let _report = crate::io::import_ifc_file(self, &path)?;
+        Ok(true)
+    }
+
+    /// Applies any pending `DRAFT_WAL` crash-recovery payload into the active workbench state.
+    pub fn recover_pending_draft(&mut self) -> Result<bool, AppError> {
+        let Some(banner) = self.pending_draft_recovery.take() else {
+            return Ok(false);
+        };
+        let applied = apply_draft_payload_json(self, &banner.payload_json)?;
+        self.project_dirty = true;
+        self.status_message = if applied > 0 {
+            format!(
+                "Recovered crash draft ({applied} command(s) from rev {}) — press Ctrl+S to commit",
+                banner.base_revision
+            )
+        } else {
+            format!(
+                "Recovered crash draft from rev {} — press Ctrl+S to commit",
+                banner.base_revision
+            )
+        };
+        Ok(true)
+    }
+
+    /// Discards the pending `DRAFT_WAL` crash-recovery entry from both UI state and disk store.
+    pub fn discard_pending_draft(&mut self) -> Result<bool, AppError> {
+        let Some(banner) = self.pending_draft_recovery.take() else {
+            return Ok(false);
+        };
+        crate::io::clear_project_draft_wal(&banner.store_path)?;
+        self.status_message = "Discarded uncommitted crash-recovery draft".to_owned();
+        Ok(true)
     }
 
     /// Updates the tracked viewport pixel dimensions.
@@ -2566,6 +2787,7 @@ impl AppState {
         let root_hash = self.bus.graph().root_hash();
         self.cde.sync_graph_head(rev, root_hash);
         record_tier1_pass(&mut self.verification, rev);
+        self.project_dirty = true;
         self.rebuild_cpu_scene()
     }
 
@@ -2826,6 +3048,234 @@ fn linked_box_element(
 
 fn fallback_empty_plan_svg() -> String {
     r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 297"><rect width="420" height="297" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="210" y="148" text-anchor="middle" font-family="Inter, sans-serif" font-size="10" fill="#64748b">No 2D plan geometry available</text></svg>"##.to_owned()
+}
+
+pub(crate) fn project_title_from_path(path: &std::path::Path, fallback: &str) -> String {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::trim)
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+fn vec3_mag(v: [f64; 3]) -> f64 {
+    if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
+        return 0.0;
+    }
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn mul_mat4_f64(a: [[f64; 4]; 4], b: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut out = [[0.0_f64; 4]; 4];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col][row] = a[0][row] * b[0][col]
+                + a[1][row] * b[1][col]
+                + a[2][row] * b[2][col]
+                + a[3][row] * b[3][col];
+        }
+    }
+    out
+}
+
+fn transform_point3_f64(m: [[f64; 4]; 4], p: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+        m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+        m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+    ]
+}
+
+fn resolve_placement_matrices(graph: &PigGraph) -> BTreeMap<NodeId, [[f64; 4]; 4]> {
+    let mut resolved: BTreeMap<NodeId, [[f64; 4]; 4]> = BTreeMap::new();
+    let mut visited: BTreeSet<NodeId> = BTreeSet::new();
+
+    fn resolve_one(
+        id: NodeId,
+        graph: &PigGraph,
+        resolved: &mut BTreeMap<NodeId, [[f64; 4]; 4]>,
+        visited: &mut BTreeSet<NodeId>,
+    ) -> Option<[[f64; 4]; 4]> {
+        if let Some(m) = resolved.get(&id) {
+            return Some(*m);
+        }
+        if !visited.insert(id) {
+            return None;
+        }
+        let node = graph.get(id)?;
+        let NodePayload::Placement { parent, matrix } = node.payload else {
+            return None;
+        };
+        let world = match parent {
+            Some(pid) => match resolve_one(pid, graph, resolved, visited) {
+                Some(pm) => mul_mat4_f64(pm, matrix),
+                None => matrix,
+            },
+            None => matrix,
+        };
+        resolved.insert(id, world);
+        Some(world)
+    }
+
+    for &id in graph.nodes().keys() {
+        let _ = resolve_one(id, graph, &mut resolved, &mut visited);
+    }
+    resolved
+}
+
+fn graph_node_centroid_m(graph: &PigGraph) -> Option<[f64; 3]> {
+    let placements = resolve_placement_matrices(graph);
+    let mut sum = [0.0_f64; 3];
+    let mut count = 0_usize;
+
+    for node in graph.nodes().values() {
+        let placement_mat = node
+            .inputs
+            .iter()
+            .find_map(|input_id| placements.get(input_id).copied());
+
+        let center = match &node.payload {
+            NodePayload::BoxSolid { origin, size } => {
+                let local = [
+                    origin[0] + size[0] * 0.5,
+                    origin[1] + size[1] * 0.5,
+                    origin[2] + size[2] * 0.5,
+                ];
+                Some(match placement_mat {
+                    Some(m) => transform_point3_f64(m, local),
+                    None => local,
+                })
+            }
+            NodePayload::CylinderSolid {
+                origin,
+                axis,
+                height,
+                ..
+            } => {
+                let local = [
+                    origin[0] + axis[0] * height * 0.5,
+                    origin[1] + axis[1] * height * 0.5,
+                    origin[2] + axis[2] * height * 0.5,
+                ];
+                Some(match placement_mat {
+                    Some(m) => transform_point3_f64(m, local),
+                    None => local,
+                })
+            }
+            NodePayload::CustomJson(val) => val
+                .get("origin")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|arr| {
+                    if arr.len() < 3 {
+                        return None;
+                    }
+                    let ox = arr[0].as_f64()?;
+                    let oy = arr[1].as_f64()?;
+                    let oz = arr[2].as_f64()?;
+                    let dims = val
+                        .get("dimensions_m")
+                        .and_then(serde_json::Value::as_array)
+                        .filter(|d| d.len() >= 3)
+                        .and_then(|d| Some([d[0].as_f64()?, d[1].as_f64()?, d[2].as_f64()?]))
+                        .unwrap_or([0.0; 3]);
+                    let pt = [ox + dims[0] * 0.5, oy + dims[1] * 0.5, oz + dims[2] * 0.5];
+                    (pt[0].is_finite() && pt[1].is_finite() && pt[2].is_finite()).then_some(pt)
+                }),
+            _ => None,
+        };
+
+        if let Some(c) = center
+            && c[0].is_finite()
+            && c[1].is_finite()
+            && c[2].is_finite()
+        {
+            sum[0] += c[0];
+            sum[1] += c[1];
+            sum[2] += c[2];
+            count += 1;
+        }
+    }
+
+    if count > 0 {
+        let inv = 1.0 / (count as f64);
+        return Some([sum[0] * inv, sum[1] * inv, sum[2] * inv]);
+    }
+
+    if !placements.is_empty() {
+        let mut p_sum = [0.0_f64; 3];
+        let mut p_count = 0_usize;
+        for m in placements.values() {
+            let p = [m[3][0], m[3][1], m[3][2]];
+            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                p_sum[0] += p[0];
+                p_sum[1] += p[1];
+                p_sum[2] += p[2];
+                p_count += 1;
+            }
+        }
+        if p_count > 0 {
+            let inv = 1.0 / (p_count as f64);
+            return Some([p_sum[0] * inv, p_sum[1] * inv, p_sum[2] * inv]);
+        }
+    }
+
+    None
+}
+
+fn apply_draft_payload_json(state: &mut AppState, payload_json: &str) -> Result<usize, AppError> {
+    let trimmed = payload_json.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(cmds_val) = value.get("commands")
+            && let Ok(commands) = serde_json::from_value::<Vec<Command>>(cmds_val.clone())
+        {
+            if commands.is_empty() {
+                return Ok(0);
+            }
+            let count = commands.len();
+            let ts = state.alloc_timestamp();
+            let record = state
+                .bus
+                .apply_batch(ActorId::new("draft-recovery"), ts, commands)?;
+            state.record_bus_commit(1);
+            state.after_graph_mutation(&record.affected_nodes)?;
+            return Ok(count);
+        }
+        if let Some(cmd_list) = value
+            .get("pending_commands")
+            .and_then(serde_json::Value::as_array)
+        {
+            let mut applied = 0_usize;
+            for item in cmd_list {
+                if let Some(line) = item.as_str() {
+                    let line_trimmed = line.trim();
+                    if !line_trimmed.is_empty() {
+                        let _ = crate::command_bar::execute_command_line(state, line_trimmed)?;
+                        applied += 1;
+                    }
+                }
+            }
+            return Ok(applied);
+        }
+        if let Some(line) = value
+            .get("pending_command")
+            .and_then(serde_json::Value::as_str)
+        {
+            let line_trimmed = line.trim();
+            if !line_trimmed.is_empty() {
+                let _ = crate::command_bar::execute_command_line(state, line_trimmed)?;
+                return Ok(1);
+            }
+        }
+        return Ok(0);
+    }
+
+    let _ = crate::command_bar::execute_command_line(state, trimmed)?;
+    Ok(1)
 }
 
 #[cfg(test)]
@@ -3212,6 +3662,67 @@ mod tests {
                 && !state.show_civil_site
                 && !state.show_electrical
                 && !state.show_thermal_envelope
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn text_input_focus_blocks_delete_and_camera_shortcuts_but_allows_escape_and_palette()
+    -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let initial_nodes = state.bus.graph().nodes().len();
+        let initial_mode = state.render_mode;
+        let initial_cam_dist = state.camera.distance;
+        assert!(!state.selected.is_empty());
+
+        state.set_text_input_focused(true);
+        state.execute_shortcut(ShortcutAction::DeleteSelected)?;
+        state.execute_shortcut(ShortcutAction::SetRenderMode(RenderMode::Wireframe))?;
+        state.execute_shortcut(ShortcutAction::FitView)?;
+
+        assert_eq!(state.bus.graph().nodes().len(), initial_nodes);
+        assert_eq!(state.render_mode, initial_mode);
+        assert!((state.camera.distance - initial_cam_dist).abs() < 1e-12);
+
+        state.execute_shortcut(ShortcutAction::ToggleCommandPalette)?;
+        assert!(state.command_palette_open);
+
+        state.execute_shortcut(ShortcutAction::ClearSelection)?;
+        assert!(!state.command_palette_open);
+        assert!(!state.text_input_focused);
+        Ok(())
+    }
+
+    #[test]
+    fn effective_origin_shift_prefers_project_base_point_then_geodetic_centroid()
+    -> Result<(), AppError> {
+        let demo = AppState::with_demo_scene()?;
+        assert_eq!(demo.effective_origin_shift_m(), [0.0, 0.0, 0.0]);
+
+        let mut blank = AppState::new_blank_project()?;
+        assert_eq!(blank.effective_origin_shift_m(), [0.0, 0.0, 0.0]);
+
+        let beam_id = blank.create_box_solid(
+            "GDM2000 Beam",
+            [400_000.0, 4_500_000.0, 3.6],
+            [6.0, 0.30, 0.55],
+        )?;
+        assert!(blank.bus.graph().get(beam_id).is_some());
+        let centroid_shift = blank.effective_origin_shift_m();
+        assert!((centroid_shift[0] - 400_003.0).abs() < 1e-9);
+        assert!((centroid_shift[1] - 4_500_000.15).abs() < 1e-9);
+        assert!((centroid_shift[2] - 3.875).abs() < 1e-9);
+
+        let coords = aecr_pig::SharedCoordinates {
+            crs_epsg: Some(3375),
+            project_base_point_m: [400_000.0, 4_500_000.0, 0.0],
+            survey_point_m: [0.0; 3],
+            true_north_rad: 0.0,
+        };
+        blank.apply_command("coords", aecr_pig::Command::SetSharedCoordinates { coords })?;
+        assert_eq!(
+            blank.effective_origin_shift_m(),
+            [400_000.0, 4_500_000.0, 0.0]
         );
         Ok(())
     }

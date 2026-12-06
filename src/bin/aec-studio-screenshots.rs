@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    aec_studio::set_headless_file_dialogs(true);
     let out_dir = std::env::args_os()
         .nth(1)
         .map_or_else(|| PathBuf::from("screenshots"), PathBuf::from);

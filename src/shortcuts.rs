@@ -25,6 +25,27 @@ pub enum ShortcutAction {
     ClearSelection,
     /// Delete the currently selected PIG elements (`Delete` or `Backspace`).
     DeleteSelected,
+    /// Open an `.aecr` project store via native OS file dialog (`Ctrl/Cmd+O`).
+    OpenProject,
+    /// Save the active project store (`Ctrl/Cmd+S`).
+    SaveProject,
+    /// Save the active project store to a new `.aecr` file (`Ctrl/Cmd+Shift+S`).
+    SaveProjectAs,
+}
+
+impl ShortcutAction {
+    /// Returns `true` when this shortcut executes even while a text input has focus.
+    #[must_use]
+    pub const fn allows_when_text_focused(self) -> bool {
+        matches!(
+            self,
+            Self::ClearSelection
+                | Self::ToggleCommandPalette
+                | Self::OpenProject
+                | Self::SaveProject
+                | Self::SaveProjectAs
+        )
+    }
 }
 
 /// Normalized keyboard chord decoupled from any windowing or display server.
@@ -79,6 +100,9 @@ pub fn match_shortcut(chord: &KeyChord) -> Option<ShortcutAction> {
     if chord.primary_mod {
         return match (chord.key.as_str(), chord.shift) {
             ("k", false) => Some(ShortcutAction::ToggleCommandPalette),
+            ("o", false) => Some(ShortcutAction::OpenProject),
+            ("s", false) => Some(ShortcutAction::SaveProject),
+            ("s", true) => Some(ShortcutAction::SaveProjectAs),
             ("z", false) => Some(ShortcutAction::Undo),
             ("z", true) | ("y", false) => Some(ShortcutAction::Redo),
             _ => None,
@@ -103,11 +127,24 @@ pub fn match_shortcut(chord: &KeyChord) -> Option<ShortcutAction> {
     }
 }
 
+/// Resolves a [`KeyChord`] while suppressing single-key and non-file shortcuts during text focus.
+#[must_use]
+pub fn match_shortcut_for_focus(
+    chord: &KeyChord,
+    text_input_focused: bool,
+) -> Option<ShortcutAction> {
+    let action = match_shortcut(chord)?;
+    if text_input_focused && !action.allows_when_text_focused() {
+        return None;
+    }
+    Some(action)
+}
+
 #[cfg(test)]
 mod tests {
     use aecr_view::RenderMode;
 
-    use super::{KeyChord, ShortcutAction, match_shortcut};
+    use super::{KeyChord, ShortcutAction, match_shortcut, match_shortcut_for_focus};
 
     #[test]
     fn matches_undo_redo_and_viewport_chords() {
@@ -187,6 +224,55 @@ mod tests {
         assert_eq!(
             match_shortcut(&KeyChord::new(false, false, false, "q")),
             None
+        );
+    }
+
+    #[test]
+    fn matches_file_shortcuts_and_suppresses_bare_shortcuts_during_text_focus() {
+        assert_eq!(
+            match_shortcut(&KeyChord::new(true, false, false, "o")),
+            Some(ShortcutAction::OpenProject)
+        );
+        assert_eq!(
+            match_shortcut(&KeyChord::new(true, false, false, "s")),
+            Some(ShortcutAction::SaveProject)
+        );
+        assert_eq!(
+            match_shortcut(&KeyChord::new(true, true, false, "S")),
+            Some(ShortcutAction::SaveProjectAs)
+        );
+
+        for key in ["backspace", "delete", "f", "x", "p", "1", "2", "3", "4"] {
+            assert_eq!(
+                match_shortcut_for_focus(&KeyChord::new(false, false, false, key), true),
+                None,
+                "key '{key}' must be ignored when text input is focused"
+            );
+        }
+        assert_eq!(
+            match_shortcut_for_focus(&KeyChord::new(true, false, false, "z"), true),
+            None
+        );
+
+        assert_eq!(
+            match_shortcut_for_focus(&KeyChord::new(false, false, false, "escape"), true),
+            Some(ShortcutAction::ClearSelection)
+        );
+        assert_eq!(
+            match_shortcut_for_focus(&KeyChord::new(true, false, false, "k"), true),
+            Some(ShortcutAction::ToggleCommandPalette)
+        );
+        assert_eq!(
+            match_shortcut_for_focus(&KeyChord::new(true, false, false, "o"), true),
+            Some(ShortcutAction::OpenProject)
+        );
+        assert_eq!(
+            match_shortcut_for_focus(&KeyChord::new(true, false, false, "s"), true),
+            Some(ShortcutAction::SaveProject)
+        );
+        assert_eq!(
+            match_shortcut_for_focus(&KeyChord::new(true, true, false, "s"), true),
+            Some(ShortcutAction::SaveProjectAs)
         );
     }
 }

@@ -45,14 +45,16 @@ pub use fonts::{
 };
 pub use gpu_compositor::{FrameUniforms, GpuCompositor};
 pub use io::{
-    PavilionDuctSummary, SheetExportFormat, autosave_project_draft, compile_plan_sheet_bytes,
-    export_boq_csv, export_ifc_file, export_member_rebar_ifc43, export_selected_rebar_ifc43,
-    export_sheet_file, export_sld_svg_file, import_ifc_file, open_project_store,
-    pavilion_duct_summary, recover_project_store, save_project_store,
+    PavilionDuctSummary, SheetExportFormat, autosave_project_draft, clear_project_draft_wal,
+    compile_plan_sheet_bytes, export_boq_csv, export_ifc_file, export_member_rebar_ifc43,
+    export_selected_rebar_ifc43, export_sheet_file, export_sld_svg_file, import_ifc_file,
+    open_project_store, pavilion_duct_summary, pick_export_file_path, pick_import_ifc_path,
+    pick_open_aecr_path, pick_save_aecr_path, recover_project_store, save_project_store,
+    set_headless_file_dialogs,
 };
 pub use live_mcp::{handle_live_mcp_rpc, live_mcp_router, live_studio_mcp_tools};
-pub use shortcuts::{KeyChord, ShortcutAction, match_shortcut};
-pub use state::{AppState, DockTab, StudioView, ThemeMode, WorkspaceRole};
+pub use shortcuts::{KeyChord, ShortcutAction, match_shortcut, match_shortcut_for_focus};
+pub use state::{AppState, DockTab, DraftRecoveryBanner, StudioView, ThemeMode, WorkspaceRole};
 pub use sync_http::{
     sync_health, sync_remote_borrow, sync_remote_pull, sync_remote_push, sync_remote_push_as,
     sync_remote_release,

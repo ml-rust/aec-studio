@@ -5,11 +5,10 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use aecr_pig::NodeId;
-use aecr_view::{OverlayState, RenderMode, SceneBuilder};
+use aecr_view::{OverlayState, RenderMode};
 use anyrender::{RenderContext, ResourceId};
 use anyrender_vello_gpu::wgpu;
 use bytemuck::{Pod, Zeroable};
-use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 use wgpu_context::DeviceHandle;
 
 use crate::state::ThemeMode;
@@ -467,7 +466,11 @@ impl GpuCompositor {
 
         self.ensure_targets(render_ctx, width, height)?;
 
-        if self.uploaded_geometry_revision != snap.geometry_revision {
+        let origin_changed = self
+            .scene_buffers
+            .as_ref()
+            .is_some_and(|b| b.origin_shift_m != snap.origin_shift_m);
+        if self.uploaded_geometry_revision != snap.geometry_revision || origin_changed {
             self.upload_geometry(snap)?;
         } else if self.uploaded_overlay_revision != snap.overlay_revision {
             self.upload_overlay_states(snap);
@@ -610,12 +613,7 @@ impl GpuCompositor {
     }
 
     fn upload_geometry(&mut self, snap: &ViewportSnapshot) -> Option<()> {
-        let mesh = SceneBuilder::new(&snap.snapshot, &snap.cadr_cache)
-            .with_diff_session(&snap.diff_session)
-            .with_verification(&snap.verification)
-            .with_selected(&snap.selected)
-            .build::<CpuRuntime>(&CpuDevice::new())
-            .ok()?;
+        let mesh = snap.build_scene_mesh().ok()?;
 
         if mesh.is_empty() {
             self.scene_buffers = None;

@@ -7,7 +7,7 @@ use dioxus_native::prelude::*;
 use crate::authoring::AuthoringTool;
 use crate::command_bar::execute_command_line;
 use crate::components::icons::{
-    IconCube, IconMoon, IconPlay, IconRedo, IconSearch, IconSun, IconUndo,
+    IconCube, IconFolderOpen, IconMoon, IconPlay, IconRedo, IconSave, IconSearch, IconSun, IconUndo,
 };
 use crate::state::{AppState, BottomDrawerTab, InspectorTab, ThemeMode, WorkspaceRole};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -19,8 +19,24 @@ pub fn Header() -> Element {
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mut command_draft = use_signal(String::new);
 
-    let (container_code, cde_state, active_role, can_undo, can_redo, undo_depth, redo_depth, theme) = {
+    let (
+        container_code,
+        cde_state,
+        active_role,
+        can_undo,
+        can_redo,
+        undo_depth,
+        redo_depth,
+        theme,
+        project_title,
+        project_dirty,
+        active_path_label,
+    ) = {
         let app = state.read();
+        let path_label = app
+            .active_project_path
+            .as_ref()
+            .map(|p| p.display().to_string());
         (
             app.cde.container_id().canonical_code(),
             app.cde.state(),
@@ -30,7 +46,16 @@ pub fn Header() -> Element {
             app.undo_depth(),
             app.redo_depth(),
             app.theme,
+            app.project_title.clone(),
+            app.project_dirty,
+            path_label,
         )
+    };
+    let save_title = match (&active_path_label, project_dirty) {
+        (Some(path), true) => format!("Save Project (Ctrl+S · Unsaved changes -> {path})"),
+        (Some(path), false) => format!("Save Project (Ctrl+S · Saved at {path})"),
+        (None, true) => "Save Project As (Ctrl+S · Unsaved changes)".to_owned(),
+        (None, false) => "Save Project As (Ctrl+S)".to_owned(),
     };
     let undo_title = if undo_depth > 0 {
         format!(
@@ -81,7 +106,14 @@ pub fn Header() -> Element {
 
                 div { class: "container-pill",
                     span { class: "{dot_class}" }
-                    span { class: "container-project", "Meridian Office" }
+                    span { class: "container-project", "{project_title}" }
+                    if project_dirty {
+                        span {
+                            class: "project-dirty-star",
+                            title: "Unsaved changes (Ctrl+S)",
+                            "*"
+                        }
+                    }
                     span { class: "container-sep", "·" }
                     span { class: "container-code", "{container_code}" }
                     span { class: "{cde_pill_class}", "{cde_short}" }
@@ -141,6 +173,8 @@ pub fn Header() -> Element {
                             r#type: "text",
                             placeholder: "Search commands, elements, views...",
                             value: "{draft_val}",
+                            onfocusin: move |_| state.write().set_text_input_focused(true),
+                            onfocusout: move |_| state.write().set_text_input_focused(false),
                             oninput: move |evt| command_draft.set(evt.value()),
                             onkeydown: move |evt| {
                                 if evt.key() == Key::Named(NamedKey::Enter) {
@@ -174,6 +208,33 @@ pub fn Header() -> Element {
             }
 
             div { class: "header-right",
+                button {
+                    class: "icon-btn",
+                    title: "Open AECR Project (Ctrl+O)",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        if let Err(err) = app.open_project_with_dialog() {
+                            app.status_message = format!("Open error: {err}");
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    IconFolderOpen {}
+                }
+                button {
+                    class: "icon-btn icon-btn-badged",
+                    title: "{save_title}",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        if let Err(err) = app.save_active_project() {
+                            app.status_message = format!("Save error: {err}");
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    IconSave {}
+                    if project_dirty {
+                        span { class: "header-dirty-dot" }
+                    }
+                }
                 button {
                     class: "icon-btn icon-btn-badged",
                     title: "{undo_title}",

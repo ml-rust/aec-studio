@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aecr::analytical::{export_pig_to_epanet_inp, export_saf_json};
 use aecr::coordination::export_clashes_to_bcf3_zip;
@@ -32,7 +33,108 @@ use mepr::duct::{
 };
 
 use crate::error::AppError;
-use crate::state::AppState;
+use crate::state::{AppState, DraftRecoveryBanner, project_title_from_path};
+
+static HEADLESS_FILE_DIALOGS: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables headless file-dialog bypassing (used by screenshot and CLI runners).
+pub fn set_headless_file_dialogs(headless: bool) {
+    HEADLESS_FILE_DIALOGS.store(headless, Ordering::Relaxed);
+}
+
+fn file_dialogs_suppressed() -> bool {
+    if cfg!(test)
+        || HEADLESS_FILE_DIALOGS.load(Ordering::Relaxed)
+        || std::env::var_os("AECR_HEADLESS_DIALOGS").is_some()
+    {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_default_extension(mut path: PathBuf, default_ext: Option<&str>) -> PathBuf {
+    if path.extension().is_none()
+        && let Some(ext) = default_ext
+        && !ext.is_empty()
+    {
+        path.set_extension(ext);
+    }
+    path
+}
+
+/// Prompts the user with a native OS open-file dialog for `.aecr` project stores.
+///
+/// Returns `None` when cancelled or when running in test/headless mode.
+#[must_use]
+pub fn pick_open_aecr_path() -> Option<PathBuf> {
+    if file_dialogs_suppressed() {
+        return None;
+    }
+    rfd::FileDialog::new()
+        .set_title("Open AECR Project")
+        .add_filter("AECR Project", &["aecr"])
+        .pick_file()
+}
+
+/// Prompts the user with a native OS save-file dialog for `.aecr` project stores.
+///
+/// Returns `None` when cancelled or when running in test/headless mode.
+#[must_use]
+pub fn pick_save_aecr_path(default_name: &str) -> Option<PathBuf> {
+    if file_dialogs_suppressed() {
+        return None;
+    }
+    rfd::FileDialog::new()
+        .set_title("Save AECR Project")
+        .set_file_name(default_name)
+        .add_filter("AECR Project", &["aecr"])
+        .save_file()
+        .map(|p| ensure_default_extension(p, Some("aecr")))
+}
+
+/// Prompts the user with a native OS open-file dialog for IFC4 / IFC4.3 files.
+///
+/// Returns `None` when cancelled or when running in test/headless mode.
+#[must_use]
+pub fn pick_import_ifc_path() -> Option<PathBuf> {
+    if file_dialogs_suppressed() {
+        return None;
+    }
+    rfd::FileDialog::new()
+        .set_title("Import IFC4 / IFC4.3")
+        .add_filter("IFC STEP", &["ifc", "ifcxml"])
+        .pick_file()
+}
+
+/// Prompts the user with a native OS save-file dialog for exporting an engineering artifact.
+///
+/// In `#[cfg(test)]` or headless screenshot environments, returns a deterministic path under
+/// `std::env::temp_dir()` so automated checks never block on GUI modal dialogs.
+#[must_use]
+pub fn pick_export_file_path(
+    default_name: &str,
+    filter_label: &str,
+    extensions: &[&str],
+) -> Option<PathBuf> {
+    if file_dialogs_suppressed() {
+        return Some(std::env::temp_dir().join(default_name));
+    }
+    let mut dialog = rfd::FileDialog::new()
+        .set_title(format!("Export {filter_label}"))
+        .set_file_name(default_name);
+    if !extensions.is_empty() {
+        dialog = dialog.add_filter(filter_label, extensions);
+    }
+    dialog
+        .save_file()
+        .map(|p| ensure_default_extension(p, extensions.first().copied()))
+}
 
 /// Supported 2D vector drawing sheet export formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -120,7 +222,39 @@ pub fn recover_project_store(path: &Path) -> Result<(AppState, StartupRecoveryRe
     };
     let mut state = AppState::from_bus(report.bus.clone(), status_message.clone())?;
     state.status_message = status_message;
+    state.active_project_path = Some(path.to_path_buf());
+    state.project_dirty = false;
+    state.project_title = project_title_from_path(path, "AECR Project");
+    if let Some(ref draft) = report.in_flight_draft {
+        let summary = if report.draft_matches_head {
+            format!(
+                "Uncommitted crash-recovery draft found at rev {} — recover edits or discard.",
+                draft.base_revision
+            )
+        } else {
+            format!(
+                "Stale crash-recovery draft found (draft rev {}, head rev {}) — review or discard.",
+                draft.base_revision,
+                report.head_revision.get()
+            )
+        };
+        state.pending_draft_recovery = Some(DraftRecoveryBanner {
+            store_path: path.to_path_buf(),
+            base_revision: draft.base_revision,
+            saved_at_ms: draft.saved_at_ms,
+            matches_head: report.draft_matches_head,
+            payload_json: draft.payload_json.clone(),
+            summary,
+        });
+    }
     Ok((state, report))
+}
+
+/// Clears any pending `DRAFT_WAL` crash-recovery record from the `.aecr` store at `path`.
+pub fn clear_project_draft_wal(path: &Path) -> Result<(), AppError> {
+    let store = PigStore::open(path)?;
+    store.clear_in_flight_draft()?;
+    Ok(())
 }
 
 /// Opens an `.aecr` project store at `path`, verifies Merkle integrity, restores the full
@@ -556,17 +690,21 @@ pub fn publish_plan_sheet_set(
     Ok(report)
 }
 
-/// Runs `export_fn` to a deterministic temp file `<temp_dir>/<stem>.<ext>` and writes the
-/// resulting export or error message into `state.status_message`.
-pub(crate) fn export_to_temp_status(
+/// Prompts for a save location via [`pick_export_file_path`], runs `export_fn`, and writes the
+/// resulting export or cancellation/error message into `state.status_message`.
+pub(crate) fn export_with_dialog_status(
     state: &mut AppState,
-    stem: &str,
-    ext: &str,
+    default_name: &str,
+    filter_label: &str,
+    extensions: &[&str],
     ok_label: &str,
     err_label: &str,
     export_fn: impl FnOnce(&AppState, &Path) -> Result<usize, AppError>,
 ) {
-    let path = std::env::temp_dir().join(format!("{stem}.{ext}"));
+    let Some(path) = pick_export_file_path(default_name, filter_label, extensions) else {
+        state.status_message = format!("{ok_label} export cancelled");
+        return;
+    };
     state.status_message = match export_fn(state, &path) {
         Ok(bytes) => format!("Exported {ok_label} ({bytes} B) -> {}", path.display()),
         Err(err) => format!("{err_label} export error: {err}"),
@@ -1236,11 +1374,63 @@ mod tests {
         assert_eq!(recovered.bus.graph().root_hash(), expected_hash);
         assert!(report.draft_matches_head);
         assert!(report.in_flight_draft.is_some());
+        assert!(recovered.pending_draft_recovery.is_some());
         assert!(recovered.status_message.contains("in-flight draft ready"));
 
         save_project_store(&recovered, &store_path)?;
-        let (_clean, clean_report) = recover_project_store(&store_path)?;
+        let (clean, clean_report) = recover_project_store(&store_path)?;
         assert!(clean_report.in_flight_draft.is_none());
+        assert!(clean.pending_draft_recovery.is_none());
+
+        let _ = std::fs::remove_file(&store_path);
+        Ok(())
+    }
+
+    #[test]
+    fn open_project_store_surfaces_draft_recovery_and_clears_on_recover_or_discard()
+    -> Result<(), AppError> {
+        let state = AppState::with_demo_scene()?;
+        let base_count = state.bus.graph().nodes().len();
+        let store_path = temp_file("crash_banner_recovery", "aecr");
+        let _ = std::fs::remove_file(&store_path);
+
+        save_project_store(&state, &store_path)?;
+        let _draft = autosave_project_draft(
+            &state,
+            &store_path,
+            r#"{"pending_command":"wall W-99 0,0 4,0 3.2"}"#,
+        )?;
+
+        let mut reopened_for_recover = open_project_store(&store_path)?;
+        assert!(reopened_for_recover.pending_draft_recovery.is_some());
+        assert_eq!(
+            reopened_for_recover.active_project_path.as_deref(),
+            Some(store_path.as_path())
+        );
+
+        assert!(reopened_for_recover.recover_pending_draft()?);
+        assert!(reopened_for_recover.pending_draft_recovery.is_none());
+        assert!(reopened_for_recover.project_dirty);
+        assert_eq!(
+            reopened_for_recover.bus.graph().nodes().len(),
+            base_count + 1
+        );
+        assert!(
+            reopened_for_recover
+                .bus
+                .graph()
+                .nodes()
+                .values()
+                .any(|n| n.name == "W-99")
+        );
+
+        let mut reopened_for_discard = open_project_store(&store_path)?;
+        assert!(reopened_for_discard.pending_draft_recovery.is_some());
+        assert!(reopened_for_discard.discard_pending_draft()?);
+        assert!(reopened_for_discard.pending_draft_recovery.is_none());
+
+        let after_discard = open_project_store(&store_path)?;
+        assert!(after_discard.pending_draft_recovery.is_none());
 
         let _ = std::fs::remove_file(&store_path);
         Ok(())

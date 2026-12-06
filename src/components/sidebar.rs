@@ -369,6 +369,8 @@ fn FamilyLibraryPane() -> Element {
                     r#type: "text",
                     placeholder: "Search 54 families...",
                     value: "{search_query}",
+                    onfocusin: move |_| state.write().set_text_input_focused(true),
+                    onfocusout: move |_| state.write().set_text_input_focused(false),
                     oninput: move |evt| {
                         state.write().set_library_search_query(evt.value());
                     },

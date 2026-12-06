@@ -13,7 +13,7 @@ use crate::authoring::AuthoringTool;
 use crate::civil_detail::{PAD_ELEVATION_M, ROAD_WIDTH_M, meridian_civil_site};
 use crate::components::icons::IconTrash;
 use crate::electrical_detail::{ElectricalElementKind, meridian_electrical_system};
-use crate::io::{export_member_rebar_ifc43, export_to_temp_status};
+use crate::io::{export_member_rebar_ifc43, export_with_dialog_status};
 use crate::mep_detail::{MepElementKind, meridian_mep_system};
 use crate::rebar_detail::{
     BEAM_GOVERNING_M_ED_NEG_KNM, BEAM_GOVERNING_M_ED_POS_KNM, BEAM_GOVERNING_V_ED_KN,
@@ -616,14 +616,15 @@ pub fn Inspector() -> Element {
                                                     title: "Export BS 8666:2020 3D rebar cage as IFC4.3",
                                                     onclick: move |_| {
                                                         let mut app = state.write();
-                                                        let stem = format!(
-                                                            "aecr_rebar_{}",
+                                                        let default_name = format!(
+                                                            "aecr_rebar_{}.ifc",
                                                             export_ref.to_ascii_lowercase().replace('-', "")
                                                         );
-                                                        export_to_temp_status(
+                                                        export_with_dialog_status(
                                                             &mut app,
-                                                            &stem,
-                                                            "ifc",
+                                                            &default_name,
+                                                            "IFC4.3 STEP",
+                                                            &["ifc"],
                                                             "IFC4.3 Rebar",
                                                             "IFC4.3 Rebar",
                                                             |_st, path| export_member_rebar_ifc43(&export_node, path),
@@ -1785,7 +1786,7 @@ fn apply_payload_edit(
 
 #[component]
 fn PayloadEditor(node_id: NodeId, payload: NodePayload) -> Element {
-    let state = use_context::<Signal<AppState>>();
+    let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
 
     match payload {
@@ -1802,6 +1803,8 @@ fn PayloadEditor(node_id: NodeId, payload: NodePayload) -> Element {
                                 r#type: "number",
                                 step: "0.1",
                                 value: "{origin[axis]:.2}",
+                                onfocusin: move |_| state.write().set_text_input_focused(true),
+                                onfocusout: move |_| state.write().set_text_input_focused(false),
                                 onchange: move |evt| {
                                     if let Ok(v) = evt.value().trim().parse::<f64>() {
                                         let mut next = origin;
@@ -1829,6 +1832,8 @@ fn PayloadEditor(node_id: NodeId, payload: NodePayload) -> Element {
                                 r#type: "number",
                                 step: "0.1",
                                 value: "{size[axis]:.2}",
+                                onfocusin: move |_| state.write().set_text_input_focused(true),
+                                onfocusout: move |_| state.write().set_text_input_focused(false),
                                 onchange: move |evt| {
                                     if let Ok(v) = evt.value().trim().parse::<f64>() {
                                         let mut next = size;
@@ -1865,6 +1870,8 @@ fn PayloadEditor(node_id: NodeId, payload: NodePayload) -> Element {
                         r#type: "number",
                         step: "0.05",
                         value: "{radius:.3}",
+                        onfocusin: move |_| state.write().set_text_input_focused(true),
+                        onfocusout: move |_| state.write().set_text_input_focused(false),
                         onchange: move |evt| {
                             if let Ok(v) = evt.value().trim().parse::<f64>() {
                                 apply_payload_edit(
@@ -1887,6 +1894,8 @@ fn PayloadEditor(node_id: NodeId, payload: NodePayload) -> Element {
                         r#type: "number",
                         step: "0.1",
                         value: "{height:.3}",
+                        onfocusin: move |_| state.write().set_text_input_focused(true),
+                        onfocusout: move |_| state.write().set_text_input_focused(false),
                         onchange: move |evt| {
                             if let Ok(v) = evt.value().trim().parse::<f64>() {
                                 apply_payload_edit(

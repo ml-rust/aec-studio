@@ -7,7 +7,7 @@ use aecr_ai::SpatialDiffSession;
 use aecr_pig::{CadrGeometryCache, NodeId, NodePayload, PigSnapshot, VerificationPipeline};
 use aecr_view::{
     FACE_MAX_X, FACE_MAX_Y, FACE_MAX_Z, OrbitCamera, OverlayState, RenderMode, SceneBuilder,
-    SectionBox,
+    SceneMesh, SectionBox,
 };
 use anyrender::{AntiAliasing, Paint, PaintScene, RenderContext, ResourceId, Scene};
 use blitz_dom::node::ComputedStyles;
@@ -96,6 +96,8 @@ pub struct ViewportSnapshot {
     pub last_snap_point: Option<[f64; 3]>,
     /// Active `PlaceFamily` 3D placement ghost preview at the cursor.
     pub family_ghost: Option<FamilyPlacementGhost>,
+    /// Geodetic world-origin shift in meters subtracted before narrowing coordinates to `f32`.
+    pub origin_shift_m: [f64; 3],
     /// Monotonic counter bumped only when PIG geometry, nodes, or transforms change.
     pub geometry_revision: u64,
     /// Monotonic counter bumped when selection, verification, clash, or diff overlays change.
@@ -131,10 +133,21 @@ impl ViewportSnapshot {
             preview_cursor: state.authoring.preview_cursor,
             last_snap_point: state.authoring.last_snap.map(|s| s.point),
             family_ghost: build_family_ghost_from_state(state),
+            origin_shift_m: state.effective_origin_shift_m(),
             geometry_revision: state.geometry_revision,
             overlay_revision: state.overlay_revision,
             scene_revision: state.scene_revision,
         }
+    }
+
+    /// Builds a [`SceneMesh`] using this snapshot's geodetic [`Self::origin_shift_m`].
+    pub(crate) fn build_scene_mesh(&self) -> Result<SceneMesh<CpuRuntime>, aecr_view::ViewError> {
+        SceneBuilder::new(&self.snapshot, &self.cadr_cache)
+            .with_diff_session(&self.diff_session)
+            .with_verification(&self.verification)
+            .with_selected(&self.selected)
+            .with_origin_shift(self.origin_shift_m)
+            .build::<CpuRuntime>(&CpuDevice::new())
     }
 }
 
@@ -145,10 +158,15 @@ fn build_family_ghost_from_state(state: &AppState) -> Option<FamilyPlacementGhos
     let cursor = state.authoring.preview_cursor?;
     let (family_id, category, dimensions_m) = state.active_family_ghost_spec()?;
     let z_m = state.placement_level_z_m() + f64::from(state.placement_offset_mm) * 0.001;
+    let shift = state.effective_origin_shift_m();
     Some(FamilyPlacementGhost {
         family_id,
         category,
-        origin: [cursor[0] as f32, cursor[1] as f32, z_m as f32],
+        origin: [
+            (cursor[0] - shift[0]) as f32,
+            (cursor[1] - shift[1]) as f32,
+            (z_m - shift[2]) as f32,
+        ],
         dimensions_m,
         rotation_rad: f64::from(state.placement_rotation_deg % 360).to_radians() as f32,
     })
@@ -197,7 +215,8 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &AppState) {
             || guard.latest.active_tool != state.authoring.active_tool
             || guard.latest.pending_start != state.authoring.pending_start
             || guard.latest.preview_cursor != state.authoring.preview_cursor
-            || guard.latest.family_ghost != next_ghost)
+            || guard.latest.family_ghost != next_ghost
+            || guard.latest.origin_shift_m != state.effective_origin_shift_m())
     {
         guard.latest = ViewportSnapshot::from_state(state);
         guard.dirty = true;
@@ -239,6 +258,7 @@ enum RebarXrayRole {
 /// `geometry_revision`.
 struct CachedCpuScene {
     geometry_revision: u64,
+    origin_shift_m: [f64; 3],
     positions: Vec<f32>,
     normals: Vec<f32>,
     indices: Vec<i32>,
@@ -259,12 +279,7 @@ struct CachedCpuScene {
 
 impl CachedCpuScene {
     fn build(snap: &ViewportSnapshot) -> Option<Self> {
-        let mesh = SceneBuilder::new(&snap.snapshot, &snap.cadr_cache)
-            .with_diff_session(&snap.diff_session)
-            .with_verification(&snap.verification)
-            .with_selected(&snap.selected)
-            .build::<CpuRuntime>(&CpuDevice::new())
-            .ok()?;
+        let mesh = snap.build_scene_mesh().ok()?;
 
         let mut positions: Vec<f32> = if mesh.is_empty() {
             Vec::new()
@@ -302,6 +317,7 @@ impl CachedCpuScene {
         // (Roofs, Stairs, Ramps, Balustrades, Trees, Foundations, Furniture, MEP, Openings).
         append_family_custom_json_meshes(
             &snap.snapshot,
+            snap.origin_shift_m,
             &mut positions,
             &mut normals,
             &mut indices,
@@ -336,6 +352,7 @@ impl CachedCpuScene {
 
         Some(Self {
             geometry_revision: snap.geometry_revision,
+            origin_shift_m: snap.origin_shift_m,
             positions,
             normals,
             indices,
@@ -1330,6 +1347,7 @@ impl MeshBuffers<'_> {
 #[allow(clippy::too_many_arguments)]
 fn append_family_custom_json_meshes(
     snapshot: &PigSnapshot,
+    origin_shift_m: [f64; 3],
     positions: &mut Vec<f32>,
     normals: &mut Vec<f32>,
     indices: &mut Vec<i32>,
@@ -1377,9 +1395,14 @@ fn append_family_custom_json_meshes(
         let NodePayload::CustomJson(val) = &node.payload else {
             continue;
         };
-        let Some(origin) = parse_json_vec3(val.get("origin")) else {
+        let Some(origin_f64) = parse_json_vec3_f64(val.get("origin")) else {
             continue;
         };
+        let origin = [
+            (origin_f64[0] - origin_shift_m[0]) as f32,
+            (origin_f64[1] - origin_shift_m[1]) as f32,
+            (origin_f64[2] - origin_shift_m[2]) as f32,
+        ];
         let Some(dims) = parse_json_vec3(val.get("dimensions_m")) else {
             continue;
         };
@@ -1465,15 +1488,20 @@ fn append_family_custom_json_meshes(
     }
 }
 
-fn parse_json_vec3(val: Option<&serde_json::Value>) -> Option<[f32; 3]> {
+fn parse_json_vec3_f64(val: Option<&serde_json::Value>) -> Option<[f64; 3]> {
     let arr = val?.as_array()?;
     if arr.len() < 3 {
         return None;
     }
-    let x = arr[0].as_f64()? as f32;
-    let y = arr[1].as_f64()? as f32;
-    let z = arr[2].as_f64()? as f32;
+    let x = arr[0].as_f64()?;
+    let y = arr[1].as_f64()?;
+    let z = arr[2].as_f64()?;
     (x.is_finite() && y.is_finite() && z.is_finite()).then_some([x, y, z])
+}
+
+fn parse_json_vec3(val: Option<&serde_json::Value>) -> Option<[f32; 3]> {
+    let [x, y, z] = parse_json_vec3_f64(val)?;
+    Some([x as f32, y as f32, z as f32])
 }
 
 /// Extracts sharp structural/architectural edges (dihedral angle > ~31 deg or boundary) in world
@@ -1627,10 +1655,10 @@ impl AecrViewportWidget {
     }
 
     fn ensure_cpu_scene(&mut self, snap: &ViewportSnapshot) -> Option<&CachedCpuScene> {
-        let needs_rebuild = self
-            .cached_cpu_scene
-            .as_ref()
-            .is_none_or(|cached| cached.geometry_revision != snap.geometry_revision);
+        let needs_rebuild = self.cached_cpu_scene.as_ref().is_none_or(|cached| {
+            cached.geometry_revision != snap.geometry_revision
+                || cached.origin_shift_m != snap.origin_shift_m
+        });
         if needs_rebuild {
             let built = CachedCpuScene::build(snap)?;
             self.cached_cpu_scene = Some(built);
@@ -1812,17 +1840,13 @@ fn rasterize_cpu_scene(
     }
     let mut depth_buf = vec![1.0_f32; pixel_count];
 
+    let shift = scene.origin_shift_m;
     let aspect = f64::from(width) / f64::from(height);
-    let vp_f64 = snap.camera.view_proj_f64(aspect).ok()?;
-    let vp: [[f32; 4]; 4] = [
-        vp_f64[0].map(|v| v as f32),
-        vp_f64[1].map(|v| v as f32),
-        vp_f64[2].map(|v| v as f32),
-        vp_f64[3].map(|v| v as f32),
-    ];
+    let vp = snap.camera.view_proj_f32(aspect, shift).ok()?;
+    let grid_z = (0.0 - shift[2]) as f32;
 
     if scene.is_empty() {
-        draw_floor_grid(
+        draw_floor_grid_at_z(
             &mut color_buf,
             &mut depth_buf,
             w_usize,
@@ -1830,6 +1854,7 @@ fn rasterize_cpu_scene(
             &vp,
             snap.theme,
             !snap.show_mep_systems && !snap.show_electrical,
+            grid_z,
         );
         return Some(color_buf);
     }
@@ -1852,13 +1877,18 @@ fn rasterize_cpu_scene(
         })
         .collect();
 
-    let section_planes = snap.section_box.to_gpu_planes([0.0; 3]);
-    let eye = snap.camera.eye().map(|v| v as f32);
+    let section_planes = snap.section_box.to_gpu_planes(shift);
+    let eye_f64 = snap.camera.eye();
+    let eye = [
+        (eye_f64[0] - shift[0]) as f32,
+        (eye_f64[1] - shift[1]) as f32,
+        (eye_f64[2] - shift[2]) as f32,
+    ];
     let light_dir = normalize3_f32([0.48, -0.58, 0.66]);
     let fill_dir = normalize3_f32([-0.58, 0.48, 0.42]);
 
     // Ground contact shadow beneath the building footprint (`0..18m x 0..12m`) before solids.
-    if !snap.show_civil_site {
+    if !snap.show_civil_site && shift == [0.0; 3] {
         draw_ground_contact_shadow(&mut color_buf, w_usize, h_usize, &vp, snap.theme);
     }
 
@@ -1987,6 +2017,7 @@ fn rasterize_cpu_scene(
             }
             draw_rebar_cages_3d(
                 &active_cages,
+                shift,
                 &mut color_buf,
                 &mut depth_buf,
                 w_usize,
@@ -2138,6 +2169,7 @@ fn rasterize_cpu_scene(
     // Soft contact shadows beneath placed site trees and benches over ground or plaza apron (`z = 0.0015`).
     draw_family_contact_shadows(
         &snap.snapshot,
+        shift,
         &mut color_buf,
         &depth_buf,
         w_usize,
@@ -2150,7 +2182,7 @@ fn rasterize_cpu_scene(
     draw_authoring_ghost_solid(snap, &mut color_buf, &depth_buf, w_usize, h_usize, &vp);
 
     if !snap.show_civil_site {
-        draw_floor_grid(
+        draw_floor_grid_at_z(
             &mut color_buf,
             &mut depth_buf,
             w_usize,
@@ -2158,12 +2190,14 @@ fn rasterize_cpu_scene(
             &vp,
             snap.theme,
             !snap.show_mep_systems && !snap.show_electrical,
+            grid_z,
         );
     }
 
     if snap.analysis_overlay {
         draw_fea_support_symbols(
             &snap.snapshot,
+            shift,
             &mut color_buf,
             &mut depth_buf,
             w_usize,
@@ -2897,8 +2931,10 @@ fn continuous_displacement_color(world_pos: [f32; 3], profile: FeaElementProfile
 
 /// Draws soft ground contact shadow discs beneath placed trees and plaza benches at `z = 0.0015`,
 /// depth-tested so shadows appear on top of plaza paving (`z = 0.0`) while staying occluded by solids.
+#[allow(clippy::too_many_arguments)]
 fn draw_family_contact_shadows(
     snapshot: &PigSnapshot,
+    origin_shift_m: [f64; 3],
     color_buf: &mut [u8],
     depth_buf: &[f32],
     width: usize,
@@ -2906,19 +2942,25 @@ fn draw_family_contact_shadows(
     vp: &[[f32; 4]; 4],
     theme: ThemeMode,
 ) {
+    let shadow_z = (0.0015 - origin_shift_m[2]) as f32;
     for node in snapshot.nodes.values() {
         let NodePayload::CustomJson(val) = &node.payload else {
             continue;
         };
-        let Some(origin) = parse_json_vec3(val.get("origin")) else {
+        let Some(origin_f64) = parse_json_vec3_f64(val.get("origin")) else {
             continue;
         };
         let Some(dims) = parse_json_vec3(val.get("dimensions_m")) else {
             continue;
         };
-        if origin[2].abs() > 0.15 {
+        if origin_f64[2].abs() > 0.15 {
             continue;
         }
+        let origin = [
+            (origin_f64[0] - origin_shift_m[0]) as f32,
+            (origin_f64[1] - origin_shift_m[1]) as f32,
+            (origin_f64[2] - origin_shift_m[2]) as f32,
+        ];
         let family_id = val
             .get("family_id")
             .and_then(serde_json::Value::as_str)
@@ -2927,7 +2969,17 @@ fn draw_family_contact_shadows(
             let cx = origin[0] + dims[0] * 0.5;
             let cy = origin[1] + dims[1] * 0.5;
             let r = dims[0].min(dims[1]) * 0.45;
-            draw_radial_shadow_disc(color_buf, depth_buf, width, height, vp, [cx, cy], r, theme);
+            draw_radial_shadow_disc(
+                color_buf,
+                depth_buf,
+                width,
+                height,
+                vp,
+                [cx, cy],
+                shadow_z,
+                r,
+                theme,
+            );
         } else if matches!(
             family_id,
             "furn-plaza-bench" | "bench-concrete-plaza" | "furn-timber-bench"
@@ -2935,7 +2987,17 @@ fn draw_family_contact_shadows(
             let cx = origin[0] + dims[0] * 0.5;
             let cy = origin[1] + dims[1] * 0.5;
             let r = (dims[0].max(dims[1]) * 0.62).clamp(0.8, 2.2);
-            draw_radial_shadow_disc(color_buf, depth_buf, width, height, vp, [cx, cy], r, theme);
+            draw_radial_shadow_disc(
+                color_buf,
+                depth_buf,
+                width,
+                height,
+                vp,
+                [cx, cy],
+                shadow_z,
+                r,
+                theme,
+            );
         }
     }
 }
@@ -2948,6 +3010,7 @@ fn draw_radial_shadow_disc(
     height: usize,
     vp: &[[f32; 4]; 4],
     center_xy: [f32; 2],
+    z: f32,
     radius: f32,
     theme: ThemeMode,
 ) {
@@ -2955,7 +3018,6 @@ fn draw_radial_shadow_disc(
     let y0 = center_xy[1] - radius;
     let x1 = center_xy[0] + radius;
     let y1 = center_xy[1] + radius;
-    let z = 0.0015_f32;
     let corners = [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]];
     let wf = width as f32;
     let hf = height as f32;
@@ -3520,6 +3582,7 @@ fn classify_rebar_xray_role(snapshot: &PigSnapshot, node_id: NodeId) -> RebarXra
 #[allow(clippy::too_many_arguments)]
 fn draw_rebar_cages_3d(
     cages: &[MemberRebarSchedule],
+    origin_shift_m: [f64; 3],
     color_buf: &mut [u8],
     depth_buf: &mut [f32],
     width: usize,
@@ -3530,6 +3593,11 @@ fn draw_rebar_cages_3d(
     theme: ThemeMode,
 ) {
     for sched in cages {
+        let shifted_origin = [
+            sched.world_origin[0] - origin_shift_m[0],
+            sched.world_origin[1] - origin_shift_m[1],
+            sched.world_origin[2] - origin_shift_m[2],
+        ];
         for bar in &sched.cage.bars {
             let is_link = bar.shape_code == "51" || bar.diameter_mm <= 12;
             let (base_rgb, spec_rgb, half_w_px, z_bias) = if is_link {
@@ -3571,8 +3639,8 @@ fn draw_rebar_cages_3d(
 
             let pts = bar.points();
             for pair in pts.windows(2) {
-                let pa = cage_point_to_world(sched.world_origin, sched.swap_xy_axes, pair[0]);
-                let pb = cage_point_to_world(sched.world_origin, sched.swap_xy_axes, pair[1]);
+                let pa = cage_point_to_world(shifted_origin, sched.swap_xy_axes, pair[0]);
+                let pb = cage_point_to_world(shifted_origin, sched.swap_xy_axes, pair[1]);
                 draw_rebar_capsule_3d(
                     color_buf,
                     depth_buf,
@@ -4755,6 +4823,7 @@ fn draw_civil_site_3d(ctx: &RasterContext<'_>, color_buf: &mut [u8], depth_buf: 
 #[allow(clippy::too_many_arguments)]
 fn draw_fea_support_symbols(
     snapshot: &PigSnapshot,
+    origin_shift_m: [f64; 3],
     color_buf: &mut [u8],
     depth_buf: &mut [f32],
     width: usize,
@@ -4784,15 +4853,18 @@ fn draw_fea_support_symbols(
                     || (lower.contains("col") && origin[2] <= 0.35)) =>
             {
                 Some([
-                    (origin[0] + size[0] * 0.5) as f32,
-                    (origin[1] + size[1] * 0.5) as f32,
+                    (origin[0] + size[0] * 0.5 - origin_shift_m[0]) as f32,
+                    (origin[1] + size[1] * 0.5 - origin_shift_m[1]) as f32,
                 ])
             }
             NodePayload::CylinderSolid { origin, .. }
                 if (lower.starts_with("column c-1")
                     || (lower.contains("col") && origin[2] <= 0.35)) =>
             {
-                Some([origin[0] as f32, origin[1] as f32])
+                Some([
+                    (origin[0] - origin_shift_m[0]) as f32,
+                    (origin[1] - origin_shift_m[1]) as f32,
+                ])
             }
             _ => None,
         };
@@ -4801,8 +4873,9 @@ fn draw_fea_support_symbols(
         };
 
         let hw = 0.42_f32;
-        let z_base = -0.50_f32;
-        let apex = [cx, cy, 0.0_f32];
+        let z_apex = (0.0 - origin_shift_m[2]) as f32;
+        let z_base = (-0.50 - origin_shift_m[2]) as f32;
+        let apex = [cx, cy, z_apex];
         let b0 = [cx - hw, cy - hw, z_base];
         let b1 = [cx + hw, cy - hw, z_base];
         let b2 = [cx + hw, cy + hw, z_base];
@@ -5023,8 +5096,17 @@ fn draw_authoring_ghost_solid(
         start_f64[1],
         start_f64[2],
     ]);
-    let s = start_f64.map(|v| v as f32);
-    let e = end_f64.map(|v| v as f32);
+    let shift = snap.origin_shift_m;
+    let s = [
+        (start_f64[0] - shift[0]) as f32,
+        (start_f64[1] - shift[1]) as f32,
+        (start_f64[2] - shift[2]) as f32,
+    ];
+    let e = [
+        (end_f64[0] - shift[0]) as f32,
+        (end_f64[1] - shift[1]) as f32,
+        (end_f64[2] - shift[2]) as f32,
+    ];
     let dx = e[0] - s[0];
     let dy = e[1] - s[1];
     let len_xy = dx.hypot(dy);
@@ -5406,6 +5488,7 @@ fn draw_family_ghost_solid(
     }
 }
 
+#[cfg(test)]
 fn draw_floor_grid(
     color_buf: &mut [u8],
     depth_buf: &mut [f32],
@@ -5414,6 +5497,29 @@ fn draw_floor_grid(
     vp: &[[f32; 4]; 4],
     theme: ThemeMode,
     show_x_axis: bool,
+) {
+    draw_floor_grid_at_z(
+        color_buf,
+        depth_buf,
+        width,
+        height,
+        vp,
+        theme,
+        show_x_axis,
+        0.0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_floor_grid_at_z(
+    color_buf: &mut [u8],
+    depth_buf: &mut [f32],
+    width: usize,
+    height: usize,
+    vp: &[[f32; 4]; 4],
+    theme: ThemeMode,
+    show_x_axis: bool,
+    grid_z: f32,
 ) {
     let (minor_col, major_col, x_axis_col, y_axis_col) = match theme {
         ThemeMode::Dark => (
@@ -5445,8 +5551,8 @@ fn draw_floor_grid(
             width,
             height,
             vp,
-            [f, min_coord as f32, 0.0],
-            [f, max_coord as f32, 0.0],
+            [f, min_coord as f32, grid_z],
+            [f, max_coord as f32, grid_z],
             col,
             false,
         );
@@ -5456,8 +5562,8 @@ fn draw_floor_grid(
             width,
             height,
             vp,
-            [min_coord as f32, f, 0.0],
-            [max_coord as f32, f, 0.0],
+            [min_coord as f32, f, grid_z],
+            [max_coord as f32, f, grid_z],
             col,
             false,
         );
@@ -5472,8 +5578,8 @@ fn draw_floor_grid(
             width,
             height,
             vp,
-            [min_coord as f32, 0.0, 0.001],
-            [max_coord as f32, 0.0, 0.001],
+            [min_coord as f32, 0.0, grid_z + 0.001],
+            [max_coord as f32, 0.0, grid_z + 0.001],
             x_axis_col,
             true,
         );
@@ -5484,8 +5590,8 @@ fn draw_floor_grid(
             width,
             height,
             vp,
-            [min_coord as f32, 0.0, 0.0],
-            [max_coord as f32, 0.0, 0.0],
+            [min_coord as f32, 0.0, grid_z],
+            [max_coord as f32, 0.0, grid_z],
             major_col,
             false,
         );
@@ -5496,8 +5602,8 @@ fn draw_floor_grid(
         width,
         height,
         vp,
-        [0.0, min_coord as f32, 0.001],
-        [0.0, max_coord as f32, 0.001],
+        [0.0, min_coord as f32, grid_z + 0.001],
+        [0.0, max_coord as f32, grid_z + 0.001],
         y_axis_col,
         true,
     );
@@ -5860,6 +5966,7 @@ fn draw_section_cut_caps_and_edges(
     let wf = ctx.width as f32;
     let hf = ctx.height as f32;
 
+    let shift = scene.origin_shift_m;
     for face_idx in 0..6 {
         if !snap.section_box.active[face_idx] {
             continue;
@@ -5867,9 +5974,9 @@ fn draw_section_cut_caps_and_edges(
         let axis = face_idx / 2;
         let is_max = !face_idx.is_multiple_of(2);
         let cut_val = if is_max {
-            snap.section_box.max[axis]
+            snap.section_box.max[axis] - shift[axis]
         } else {
-            snap.section_box.min[axis]
+            snap.section_box.min[axis] - shift[axis]
         } as f32;
         let (u_axis, v_axis) = match axis {
             0 => (1_usize, 2_usize),
@@ -5880,9 +5987,9 @@ fn draw_section_cut_caps_and_edges(
         cut_nrm[axis] = if is_max { 1.0 } else { -1.0 };
 
         let mut face_center = [
-            0.5 * (snap.section_box.min[0] + snap.section_box.max[0]) as f32,
-            0.5 * (snap.section_box.min[1] + snap.section_box.max[1]) as f32,
-            0.5 * (snap.section_box.min[2] + snap.section_box.max[2]) as f32,
+            (0.5 * (snap.section_box.min[0] + snap.section_box.max[0]) - shift[0]) as f32,
+            (0.5 * (snap.section_box.min[1] + snap.section_box.max[1]) - shift[1]) as f32,
+            (0.5 * (snap.section_box.min[2] + snap.section_box.max[2]) - shift[2]) as f32,
         ];
         face_center[axis] = cut_val;
         let cap_faces_camera = dot3_f32(
@@ -6023,16 +6130,16 @@ fn draw_section_cut_caps_and_edges(
                     segs_2d.push(([ua, va], [ub, vb]));
                 }
                 if snap.section_box.active[2 * u_axis] {
-                    u_min = u_min.max(snap.section_box.min[u_axis] as f32);
+                    u_min = u_min.max((snap.section_box.min[u_axis] - shift[u_axis]) as f32);
                 }
                 if snap.section_box.active[2 * u_axis + 1] {
-                    u_max = u_max.min(snap.section_box.max[u_axis] as f32);
+                    u_max = u_max.min((snap.section_box.max[u_axis] - shift[u_axis]) as f32);
                 }
                 if snap.section_box.active[2 * v_axis] {
-                    v_min = v_min.max(snap.section_box.min[v_axis] as f32);
+                    v_min = v_min.max((snap.section_box.min[v_axis] - shift[v_axis]) as f32);
                 }
                 if snap.section_box.active[2 * v_axis + 1] {
-                    v_max = v_max.min(snap.section_box.max[v_axis] as f32);
+                    v_max = v_max.min((snap.section_box.max[v_axis] - shift[v_axis]) as f32);
                 }
 
                 if u_max > u_min + 1.0e-4 && v_max > v_min + 1.0e-4 {
@@ -6343,8 +6450,17 @@ fn draw_section_box_gizmo(
     width: usize,
     height: usize,
 ) {
-    let mn = snap.section_box.min.map(|v| v as f32);
-    let mx = snap.section_box.max.map(|v| v as f32);
+    let shift = snap.origin_shift_m;
+    let mn = [
+        (snap.section_box.min[0] - shift[0]) as f32,
+        (snap.section_box.min[1] - shift[1]) as f32,
+        (snap.section_box.min[2] - shift[2]) as f32,
+    ];
+    let mx = [
+        (snap.section_box.max[0] - shift[0]) as f32,
+        (snap.section_box.max[1] - shift[1]) as f32,
+        (snap.section_box.max[2] - shift[2]) as f32,
+    ];
     let corners = [
         [mn[0], mn[1], mn[2]],
         [mx[0], mn[1], mn[2]],
@@ -6432,10 +6548,18 @@ fn draw_section_box_gizmo(
     for handle in
         project_section_handles(&snap.camera, &snap.section_box, width as f64, height as f64)
     {
-        let anchor = handle.face_anchor.map(|v| v as f32);
-        let p = handle.world_pos.map(|v| v as f32);
-        let mut tip = p;
-        tip[handle.axis] += 0.90;
+        let anchor = [
+            (handle.face_anchor[0] - shift[0]) as f32,
+            (handle.face_anchor[1] - shift[1]) as f32,
+            (handle.face_anchor[2] - shift[2]) as f32,
+        ];
+        let mut tip_f64 = handle.world_pos;
+        tip_f64[handle.axis] += 0.90;
+        let tip = [
+            (tip_f64[0] - shift[0]) as f32,
+            (tip_f64[1] - shift[1]) as f32,
+            (tip_f64[2] - shift[2]) as f32,
+        ];
         draw_gizmo_line_3d(
             color_buf, depth_buf, width, height, vp, anchor, tip, cyan_front, cyan_front, true,
         );
@@ -6454,7 +6578,6 @@ fn draw_section_box_gizmo(
 
         // Bold filled screen-space directional arrowhead at the projected shaft tip.
         let aspect_f64 = (width as f64) / (height.max(1) as f64);
-        let tip_f64 = tip.map(f64::from);
         let tip_2d = snap
             .camera
             .view_proj_f64(aspect_f64)
@@ -7466,6 +7589,113 @@ mod tests {
         let therm_rgba = render_cpu_rgba8(&therm_snap, 320, 200)
             .ok_or_else(|| AppError::InvalidInput("thermal cpu render returned None".to_owned()))?;
         assert_ne!(base_rgba, therm_rgba);
+        Ok(())
+    }
+
+    #[test]
+    fn geodetic_beam_origin_shift_preserves_sub_tenth_mm_f32_precision() -> Result<(), AppError> {
+        let mut state = AppState::new_blank_project()?;
+        let beam_origin = [400_000.0_f64, 4_500_000.0, 3.6];
+        let beam_size = [6.0_f64, 0.30, 0.55];
+        let _beam_id = state.create_box_solid("GDM2000 Beam", beam_origin, beam_size)?;
+        state.fit_view()?;
+
+        let snap = ViewportSnapshot::from_state(&state);
+        assert!(
+            (snap.origin_shift_m[0] - 400_003.0).abs() < 1e-6,
+            "unexpected X origin shift: {:?}",
+            snap.origin_shift_m
+        );
+        assert!(
+            (snap.origin_shift_m[1] - 4_500_000.15).abs() < 1e-6,
+            "unexpected Y origin shift: {:?}",
+            snap.origin_shift_m
+        );
+
+        // Unshifted f32 quantization on Y = 4_500_000.30 exceeds 10 cm (0.10 m).
+        let unshifted_y_err = (f64::from((beam_origin[1] + beam_size[1]) as f32)
+            - (beam_origin[1] + beam_size[1]))
+            .abs();
+        assert!(
+            unshifted_y_err > 0.10,
+            "expected > 10 cm unshifted f32 jitter at 4.5M m, got {unshifted_y_err}"
+        );
+
+        let scene = super::CachedCpuScene::build(&snap).ok_or_else(|| {
+            AppError::InvalidInput("CachedCpuScene::build failed on GDM2000 beam".to_owned())
+        })?;
+        assert!(!scene.positions.is_empty());
+
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut min_z = f64::INFINITY;
+        let mut max_z = f64::NEG_INFINITY;
+        for v in scene.positions.as_chunks::<3>().0 {
+            let wx = f64::from(v[0]) + snap.origin_shift_m[0];
+            let wy = f64::from(v[1]) + snap.origin_shift_m[1];
+            let wz = f64::from(v[2]) + snap.origin_shift_m[2];
+            min_x = min_x.min(wx);
+            max_x = max_x.max(wx);
+            min_y = min_y.min(wy);
+            max_y = max_y.max(wy);
+            min_z = min_z.min(wz);
+            max_z = max_z.max(wz);
+        }
+
+        assert!((min_x - beam_origin[0]).abs() < 1e-4);
+        assert!((max_x - (beam_origin[0] + beam_size[0])).abs() < 1e-4);
+        assert!((min_y - beam_origin[1]).abs() < 1e-4);
+        assert!((max_y - (beam_origin[1] + beam_size[1])).abs() < 1e-4);
+        assert!((min_z - beam_origin[2]).abs() < 1e-4);
+        assert!((max_z - (beam_origin[2] + beam_size[2])).abs() < 1e-4);
+
+        let aspect = 320.0 / 200.0;
+        let vp_shifted = snap.camera.view_proj_f32(aspect, snap.origin_shift_m)?;
+        let vp_exact = snap.camera.view_proj_f64(aspect)?;
+        let c_shifted = super::mul_mat4_vec4(&vp_shifted, [3.0_f32, 0.15, 0.275, 1.0]);
+        let world_corner = [
+            beam_origin[0] + beam_size[0],
+            beam_origin[1] + beam_size[1],
+            beam_origin[2] + beam_size[2],
+        ];
+        let c_exact = [
+            vp_exact[0][0] * world_corner[0]
+                + vp_exact[1][0] * world_corner[1]
+                + vp_exact[2][0] * world_corner[2]
+                + vp_exact[3][0],
+            vp_exact[0][1] * world_corner[0]
+                + vp_exact[1][1] * world_corner[1]
+                + vp_exact[2][1] * world_corner[2]
+                + vp_exact[3][1],
+            vp_exact[0][2] * world_corner[0]
+                + vp_exact[1][2] * world_corner[1]
+                + vp_exact[2][2] * world_corner[2]
+                + vp_exact[3][2],
+            vp_exact[0][3] * world_corner[0]
+                + vp_exact[1][3] * world_corner[1]
+                + vp_exact[2][3] * world_corner[2]
+                + vp_exact[3][3],
+        ];
+        let ndc_s = [
+            f64::from(c_shifted[0] / c_shifted[3]),
+            f64::from(c_shifted[1] / c_shifted[3]),
+        ];
+        let ndc_e = [c_exact[0] / c_exact[3], c_exact[1] / c_exact[3]];
+        assert!((ndc_s[0] - ndc_e[0]).abs() < 1e-4);
+        assert!((ndc_s[1] - ndc_e[1]).abs() < 1e-4);
+
+        let rgba = render_cpu_rgba8(&snap, 320, 200).ok_or_else(|| {
+            AppError::InvalidInput("geodetic cpu render returned None".to_owned())
+        })?;
+        let non_bg = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| **px != super::DARK_CLEAR_RGBA_U8)
+            .count();
+        assert!(non_bg > 50, "expected rendered GDM2000 beam pixels");
         Ok(())
     }
 }

@@ -54,6 +54,8 @@ pub fn AiPanel() -> Element {
                         placeholder: PROMPT_PLACEHOLDER,
                         disabled: is_busy,
                         value: "{prompt_input}",
+                        onfocusin: move |_| state.write().set_text_input_focused(true),
+                        onfocusout: move |_| state.write().set_text_input_focused(false),
                         oninput: move |evt| prompt_input.set(evt.value()),
                     }
                     if prompt_empty {
@@ -153,6 +155,8 @@ pub fn AiPanel() -> Element {
                         r#type: "text",
                         placeholder: JSON_PLACEHOLDER,
                         value: "{json_input}",
+                        onfocusin: move |_| state.write().set_text_input_focused(true),
+                        onfocusout: move |_| state.write().set_text_input_focused(false),
                         oninput: move |evt| json_input.set(evt.value()),
                     }
                     if json_empty {

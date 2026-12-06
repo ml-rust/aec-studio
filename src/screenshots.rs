@@ -429,6 +429,7 @@ pub fn render_shot_png(spec: &ScreenshotSpec) -> Result<Vec<u8>, AppError> {
 /// Returns [`AppError::Io`] if directory creation or file writing fails, or
 /// [`AppError::Screenshot`] if rendering or PNG encoding fails.
 pub fn capture_all_shots(out_dir: &Path) -> Result<Vec<PathBuf>, AppError> {
+    crate::io::set_headless_file_dialogs(true);
     let dark_dir = out_dir.join("dark");
     let light_dir = out_dir.join("light");
     std::fs::create_dir_all(&dark_dir)?;

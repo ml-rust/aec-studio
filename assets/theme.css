@@ -3115,3 +3115,55 @@
 .thermal-dot-west {
   background-color: #f53d24;
 }
+
+/* Header dirty indicator & DRAFT_WAL crash recovery banner */
+.project-dirty-star {
+  color: var(--warning);
+  font-weight: 700;
+  margin-left: -3px;
+}
+
+.header-dirty-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background-color: var(--warning);
+  pointer-events: none;
+}
+
+.draft-recovery-banner {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  background-color: var(--warning-soft);
+  border-bottom: 1px solid var(--warning);
+  flex-shrink: 0;
+}
+
+.draft-recovery-info {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.draft-recovery-text {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.draft-recovery-actions {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}

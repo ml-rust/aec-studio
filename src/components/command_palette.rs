@@ -4,25 +4,28 @@
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{
-    IconCompass, IconCube, IconGitBranch, IconLayers, IconMoon, IconPlay, IconRedo, IconSearch,
-    IconShield, IconSparkles, IconSun, IconTable, IconTerminal, IconUndo,
+    IconCompass, IconCube, IconFilePlus, IconFolderOpen, IconGitBranch, IconLayers, IconMoon,
+    IconPlay, IconRedo, IconSave, IconSearch, IconShield, IconSparkles, IconSun, IconTable,
+    IconTerminal, IconUndo,
 };
 use crate::io::{
     export_bbs_csv, export_bcf3_file, export_boq_xlsx, export_dossier_pdf, export_saf_file,
-    export_selected_rebar_ifc43, export_sld_svg_file, export_to_temp_status,
+    export_selected_rebar_ifc43, export_sld_svg_file, export_with_dialog_status,
 };
 use crate::state::{AppState, StudioView, ThemeMode};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaletteCategory {
+    File,
     Navigation,
     AuthoringAndView,
     EngineeringAndExports,
 }
 
 impl PaletteCategory {
-    const ALL: [Self; 3] = [
+    const ALL: [Self; 4] = [
+        Self::File,
         Self::Navigation,
         Self::AuthoringAndView,
         Self::EngineeringAndExports,
@@ -30,6 +33,7 @@ impl PaletteCategory {
 
     const fn label(self) -> &'static str {
         match self {
+            Self::File => "FILE & PROJECT",
             Self::Navigation => "NAVIGATION",
             Self::AuthoringAndView => "AUTHORING & VIEW",
             Self::EngineeringAndExports => "ENGINEERING & EXPORTS",
@@ -39,6 +43,9 @@ impl PaletteCategory {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaletteIcon {
+    FilePlus,
+    FolderOpen,
+    Save,
     Cube,
     Layers,
     Table,
@@ -56,6 +63,11 @@ enum PaletteIcon {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaletteAction {
+    NewBlankProject,
+    OpenProject,
+    SaveProject,
+    SaveProjectAs,
+    ImportIfc,
     Navigate(StudioView),
     Undo,
     Redo,
@@ -83,6 +95,46 @@ struct PaletteEntry {
 }
 
 const PALETTE_ENTRIES: &[PaletteEntry] = &[
+    PaletteEntry {
+        id: "file-new-blank",
+        category: PaletteCategory::File,
+        label: "New Blank Metric Project",
+        shortcut: None,
+        icon: PaletteIcon::FilePlus,
+        action: PaletteAction::NewBlankProject,
+    },
+    PaletteEntry {
+        id: "file-open-aecr",
+        category: PaletteCategory::File,
+        label: "Open Project (.aecr)...",
+        shortcut: Some("Ctrl+O"),
+        icon: PaletteIcon::FolderOpen,
+        action: PaletteAction::OpenProject,
+    },
+    PaletteEntry {
+        id: "file-save-aecr",
+        category: PaletteCategory::File,
+        label: "Save Project",
+        shortcut: Some("Ctrl+S"),
+        icon: PaletteIcon::Save,
+        action: PaletteAction::SaveProject,
+    },
+    PaletteEntry {
+        id: "file-save-as-aecr",
+        category: PaletteCategory::File,
+        label: "Save Project As...",
+        shortcut: Some("Ctrl+Shift+S"),
+        icon: PaletteIcon::Save,
+        action: PaletteAction::SaveProjectAs,
+    },
+    PaletteEntry {
+        id: "file-import-ifc",
+        category: PaletteCategory::File,
+        label: "Import IFC4 / IFC4.3 STEP...",
+        shortcut: None,
+        icon: PaletteIcon::Layers,
+        action: PaletteAction::ImportIfc,
+    },
     PaletteEntry {
         id: "nav-3d-model",
         category: PaletteCategory::Navigation,
@@ -294,6 +346,8 @@ pub fn CommandPalette() -> Element {
                             r#type: "text",
                             placeholder: "Type a command or search actions...",
                             value: "{query_text}",
+                            onfocusin: move |_| state.write().set_text_input_focused(true),
+                            onfocusout: move |_| state.write().set_text_input_focused(false),
                             oninput: move |evt| query.set(evt.value()),
                             onkeydown: move |evt| {
                                 match evt.key() {
@@ -408,6 +462,9 @@ pub fn CommandPalette() -> Element {
 
 fn render_palette_icon(icon: PaletteIcon, theme: ThemeMode) -> Element {
     match icon {
+        PaletteIcon::FilePlus => rsx! { IconFilePlus {} },
+        PaletteIcon::FolderOpen => rsx! { IconFolderOpen {} },
+        PaletteIcon::Save => rsx! { IconSave {} },
         PaletteIcon::Cube => rsx! { IconCube {} },
         PaletteIcon::Layers | PaletteIcon::SectionBox => rsx! { IconLayers {} },
         PaletteIcon::Table => rsx! { IconTable {} },
@@ -442,6 +499,30 @@ fn fuzzy_matches(query: &str, candidate: &str) -> bool {
 
 fn execute_palette_action(app: &mut AppState, action: PaletteAction) {
     match action {
+        PaletteAction::NewBlankProject => match AppState::new_blank_project() {
+            Ok(blank) => *app = blank,
+            Err(err) => app.status_message = format!("New project error: {err}"),
+        },
+        PaletteAction::OpenProject => {
+            if let Err(err) = app.open_project_with_dialog() {
+                app.status_message = format!("Open error: {err}");
+            }
+        }
+        PaletteAction::SaveProject => {
+            if let Err(err) = app.save_active_project() {
+                app.status_message = format!("Save error: {err}");
+            }
+        }
+        PaletteAction::SaveProjectAs => {
+            if let Err(err) = app.save_active_project_as() {
+                app.status_message = format!("Save As error: {err}");
+            }
+        }
+        PaletteAction::ImportIfc => {
+            if let Err(err) = app.import_ifc_with_dialog() {
+                app.status_message = format!("Import IFC error: {err}");
+            }
+        }
         PaletteAction::Navigate(view) => {
             app.set_studio_view(view);
             app.status_message = format!("View: {}", view.label());
@@ -473,56 +554,77 @@ fn execute_palette_action(app: &mut AppState, action: PaletteAction) {
             }
         }
         PaletteAction::ExportBoqXlsx => {
-            export_to_temp_status(app, "aecr_boq", "xlsx", "BOQ XLSX", "XLSX", export_boq_xlsx);
+            export_with_dialog_status(
+                app,
+                "aecr_boq.xlsx",
+                "Excel Workbook",
+                &["xlsx"],
+                "BOQ XLSX",
+                "XLSX",
+                export_boq_xlsx,
+            );
         }
         PaletteAction::ExportBbsCsv => {
-            export_to_temp_status(app, "aecr_bbs", "csv", "BBS CSV", "BBS", export_bbs_csv);
+            export_with_dialog_status(
+                app,
+                "aecr_bbs.csv",
+                "CSV Schedule",
+                &["csv"],
+                "BBS CSV",
+                "BBS",
+                export_bbs_csv,
+            );
         }
         PaletteAction::ExportIfcRebar => {
-            export_to_temp_status(
+            export_with_dialog_status(
                 app,
-                "aecr_rebar",
-                "ifc",
+                "aecr_rebar.ifc",
+                "IFC4.3 STEP",
+                &["ifc"],
                 "IFC4.3 Rebar Cage",
                 "IFC4.3 Rebar",
                 export_selected_rebar_ifc43,
             );
         }
         PaletteAction::ExportDossierPdf => {
-            export_to_temp_status(
+            export_with_dialog_status(
                 app,
-                "aecr_dossier",
-                "pdf",
+                "aecr_dossier.pdf",
+                "PDF/A-2b Dossier",
+                &["pdf"],
                 "Calculation Dossier PDF/A-2b",
                 "Dossier",
                 export_dossier_pdf,
             );
         }
         PaletteAction::ExportSafJson => {
-            export_to_temp_status(
+            export_with_dialog_status(
                 app,
-                "aecr_structural",
-                "saf.json",
+                "aecr_structural.saf.json",
+                "SAF JSON",
+                &["json"],
                 "SAF JSON",
                 "SAF",
                 export_saf_file,
             );
         }
         PaletteAction::ExportSldSvg => {
-            export_to_temp_status(
+            export_with_dialog_status(
                 app,
-                "aecr_sld",
-                "svg",
+                "aecr_sld.svg",
+                "SVG Diagram",
+                &["svg"],
                 "Electrical SLD SVG",
                 "SLD",
                 export_sld_svg_file,
             );
         }
         PaletteAction::ExportBcfZip => {
-            export_to_temp_status(
+            export_with_dialog_status(
                 app,
-                "aecr_clashes",
-                "bcfzip",
+                "aecr_clashes.bcfzip",
+                "BCF 3.0 Archive",
+                &["bcfzip"],
                 "BCF 3.0 Issues",
                 "BCF",
                 export_bcf3_file,
@@ -551,8 +653,8 @@ mod tests {
     }
 
     #[test]
-    fn palette_entries_cover_all_twenty_commands() {
-        assert_eq!(PALETTE_ENTRIES.len(), 20);
+    fn palette_entries_cover_all_commands() {
+        assert_eq!(PALETTE_ENTRIES.len(), 25);
     }
 
     #[test]
@@ -606,6 +708,10 @@ mod tests {
 
         execute_palette_action(&mut state, PaletteAction::ExportBcfZip);
         assert!(state.status_message.starts_with("Exported BCF 3.0 Issues"));
+
+        execute_palette_action(&mut state, PaletteAction::NewBlankProject);
+        assert_eq!(state.bus.graph().nodes().len(), 1);
+        assert!(state.world_bounds.is_empty());
         Ok(())
     }
 }

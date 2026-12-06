@@ -21,7 +21,7 @@ use crate::components::viewport::Viewport;
 use crate::io::{
     SheetExportFormat, compile_pavilion_bbs, export_bbs_csv, export_bcf3_file, export_boq_csv,
     export_boq_xlsx, export_dossier_pdf, export_saf_file, export_sheet_file, export_sld_svg_file,
-    export_to_temp_status, is_sheet_mono_text, pavilion_duct_summary,
+    export_with_dialog_status, is_sheet_mono_text, pavilion_duct_summary,
 };
 use crate::state::AppState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -60,10 +60,20 @@ pub fn PlanSheet2DView() -> Element {
         )
     };
 
-    let run_export = move |format: SheetExportFormat, ext: &'static str, label: &'static str| {
-        export_to_temp(state, "aecr_sheet_a101", ext, label, label, |app, path| {
-            export_sheet_file(app, path, format)
-        });
+    let run_export = move |format: SheetExportFormat,
+                           ext: &'static str,
+                           filter_label: &'static str,
+                           label: &'static str| {
+        let default_name = format!("aecr_sheet_a101.{ext}");
+        export_with_dialog(
+            state,
+            &default_name,
+            filter_label,
+            &[ext],
+            label,
+            label,
+            |app, path| export_sheet_file(app, path, format),
+        );
     };
 
     rsx! {
@@ -78,17 +88,23 @@ pub fn PlanSheet2DView() -> Element {
                 div { class: "view-actions",
                     button {
                         class: "btn",
-                        onclick: move |_| run_export(SheetExportFormat::PdfA2b, "pdf", "PDF/A-2b"),
+                        onclick: move |_| {
+                            run_export(SheetExportFormat::PdfA2b, "pdf", "PDF/A-2b Document", "PDF/A-2b")
+                        },
                         "Export PDF/A-2b"
                     }
                     button {
                         class: "btn",
-                        onclick: move |_| run_export(SheetExportFormat::DxfR2000, "dxf", "DXF"),
+                        onclick: move |_| {
+                            run_export(SheetExportFormat::DxfR2000, "dxf", "AutoCAD DXF", "DXF")
+                        },
                         "Export DXF"
                     }
                     button {
                         class: "btn btn-active",
-                        onclick: move |_| run_export(SheetExportFormat::Svg, "svg", "SVG"),
+                        onclick: move |_| {
+                            run_export(SheetExportFormat::Svg, "svg", "SVG Drawing", "SVG")
+                        },
                         "Export SVG"
                     }
                 }
@@ -673,7 +689,7 @@ fn render_sheet_text_overlay(
 /// Full-canvas 5D Bill of Quantities view with 4 KPI summary cards and virtualized tabular breakdown.
 #[component]
 pub fn CostBoq5DView() -> Element {
-    let state = use_context::<Signal<AppState>>();
+    let mut state = use_context::<Signal<AppState>>();
     let mut search_query = use_signal(String::new);
     let mut scroll_top_px = use_signal(|| 0.0_f64);
 
@@ -772,10 +788,11 @@ pub fn CostBoq5DView() -> Element {
                     button {
                         class: "btn",
                         onclick: move |_| {
-                            export_to_temp(
+                            export_with_dialog(
                                 state,
-                                "aecr_bbs",
-                                "csv",
+                                "aecr_bbs.csv",
+                                "CSV Schedule",
+                                &["csv"],
                                 "BBS CSV",
                                 "BBS",
                                 export_bbs_csv,
@@ -786,10 +803,11 @@ pub fn CostBoq5DView() -> Element {
                     button {
                         class: "btn",
                         onclick: move |_| {
-                            export_to_temp(
+                            export_with_dialog(
                                 state,
-                                "aecr_boq",
-                                "xlsx",
+                                "aecr_boq.xlsx",
+                                "Excel Workbook",
+                                &["xlsx"],
                                 "BOQ XLSX",
                                 "XLSX",
                                 export_boq_xlsx,
@@ -800,10 +818,11 @@ pub fn CostBoq5DView() -> Element {
                     button {
                         class: "btn btn-active",
                         onclick: move |_| {
-                            export_to_temp(
+                            export_with_dialog(
                                 state,
-                                "aecr_boq",
-                                "csv",
+                                "aecr_boq.csv",
+                                "CSV Spreadsheet",
+                                &["csv"],
                                 "BOQ CSV",
                                 "CSV",
                                 export_boq_csv,
@@ -847,6 +866,8 @@ pub fn CostBoq5DView() -> Element {
                                 r#type: "text",
                                 placeholder: "Filter trade or code...",
                                 value: "{query}",
+                                onfocusin: move |_| state.write().set_text_input_focused(true),
+                                onfocusout: move |_| state.write().set_text_input_focused(false),
                                 oninput: move |evt| {
                                     search_query.set(evt.value());
                                     scroll_top_px.set(0.0);
@@ -1094,10 +1115,11 @@ pub fn CodeAuditView() -> Element {
                     button {
                         class: "btn",
                         onclick: move |_| {
-                            export_to_temp(
+                            export_with_dialog(
                                 state,
-                                "aecr_sld",
-                                "svg",
+                                "aecr_sld.svg",
+                                "SVG Diagram",
+                                &["svg"],
                                 "Electrical SLD SVG",
                                 "SLD SVG",
                                 export_sld_svg_file,
@@ -1108,10 +1130,11 @@ pub fn CodeAuditView() -> Element {
                     button {
                         class: "btn",
                         onclick: move |_| {
-                            export_to_temp(
+                            export_with_dialog(
                                 state,
-                                "aecr_structural",
-                                "saf.json",
+                                "aecr_structural.saf.json",
+                                "SAF JSON",
+                                &["json"],
                                 "SAF JSON",
                                 "SAF",
                                 export_saf_file,
@@ -1122,10 +1145,11 @@ pub fn CodeAuditView() -> Element {
                     button {
                         class: "btn",
                         onclick: move |_| {
-                            export_to_temp(
+                            export_with_dialog(
                                 state,
-                                "aecr_dossier",
-                                "pdf",
+                                "aecr_dossier.pdf",
+                                "PDF/A-2b Dossier",
+                                &["pdf"],
                                 "Dossier PDF/A-2b",
                                 "Dossier PDF",
                                 export_dossier_pdf,
@@ -1417,10 +1441,11 @@ pub fn ClashCoordView() -> Element {
                     button {
                         class: "btn",
                         onclick: move |_| {
-                            export_to_temp(
+                            export_with_dialog(
                                 state,
-                                "aecr_clashes",
-                                "bcfzip",
+                                "aecr_clashes.bcfzip",
+                                "BCF 3.0 Archive",
+                                &["bcfzip"],
                                 "BCF 3.0 Issues",
                                 "BCF 3.0",
                                 export_bcf3_file,
@@ -1992,16 +2017,25 @@ fn build_svg_curve(
     (poly, area, y_zero, [map_x(peak_x), map_y(peak_val)])
 }
 
-fn export_to_temp(
+fn export_with_dialog(
     mut state: Signal<AppState>,
-    stem: &str,
-    ext: &str,
+    default_name: &str,
+    filter_label: &str,
+    extensions: &[&str],
     ok_label: &str,
     err_label: &str,
     export_fn: impl FnOnce(&AppState, &std::path::Path) -> Result<usize, crate::error::AppError>,
 ) {
     let mut app = state.write();
-    export_to_temp_status(&mut app, stem, ext, ok_label, err_label, export_fn);
+    export_with_dialog_status(
+        &mut app,
+        default_name,
+        filter_label,
+        extensions,
+        ok_label,
+        err_label,
+        export_fn,
+    );
 }
 
 fn format_with_commas(raw: &str) -> String {

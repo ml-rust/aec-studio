@@ -30,9 +30,10 @@ use crate::components::sidebar::Sidebar;
 use crate::components::status_bar::StatusBar;
 use crate::components::toolstrip::Toolstrip;
 use crate::components::viewport::Viewport;
-use crate::shortcuts::{KeyChord, match_shortcut};
+use crate::shortcuts::{KeyChord, match_shortcut_for_focus};
 use crate::state::{
-    AppState, BottomDrawerTab, BrowserTab, InspectorTab, StudioView, ThemeMode, WorkspaceRole,
+    AppState, BottomDrawerTab, BrowserTab, DraftRecoveryBanner, InspectorTab, StudioView,
+    ThemeMode, WorkspaceRole,
 };
 use crate::viewport_bridge::{SharedViewportBridge, new_shared_bridge, sync_bridge};
 
@@ -339,7 +340,15 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         CopyValue::new(new_shared_bridge(&snapshot))
     });
 
-    let (active_view, active_theme, palette_open, multiview_split, has_drawer, tab_3d_title) = {
+    let (
+        active_view,
+        active_theme,
+        palette_open,
+        multiview_split,
+        has_drawer,
+        tab_3d_title,
+        pending_recovery,
+    ) = {
         let current = state.read();
         sync_bridge(&bridge.read(), &current);
         (
@@ -355,6 +364,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 current.show_thermal_envelope,
                 current.show_rebar_cages,
             ),
+            current.pending_draft_recovery.clone(),
         )
     };
 
@@ -380,6 +390,9 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             div { class: "{body_class}",
                 Sidebar {}
                 div { class: "studio-center-col",
+                    if let Some(banner) = pending_recovery {
+                        DraftRecoveryBannerBar { banner }
+                    }
                     CenterTabBar {}
                     main { class: "studio-center-main",
                         match active_view {
@@ -774,6 +787,53 @@ fn CenterTabBar() -> Element {
     }
 }
 
+/// Non-intrusive crash-recovery startup prompt rendered when `DRAFT_WAL` contains an unrecovered draft.
+#[component]
+fn DraftRecoveryBannerBar(banner: DraftRecoveryBanner) -> Element {
+    let mut state = use_context::<Signal<AppState>>();
+    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let badge_text = if banner.matches_head {
+        "CRASH DRAFT READY"
+    } else {
+        "STALE DRAFT"
+    };
+
+    rsx! {
+        div { class: "draft-recovery-banner",
+            div { class: "draft-recovery-info",
+                span { class: "pill-badge badge-warning", "{badge_text}" }
+                span { class: "draft-recovery-text truncate", "{banner.summary}" }
+            }
+            div { class: "draft-recovery-actions",
+                button {
+                    class: "btn btn-accept",
+                    r#type: "button",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        if let Err(err) = app.recover_pending_draft() {
+                            app.status_message = format!("Draft recovery error: {err}");
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    "Recover Draft"
+                }
+                button {
+                    class: "btn btn-reject",
+                    r#type: "button",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        if let Err(err) = app.discard_pending_draft() {
+                            app.status_message = format!("Discard draft error: {err}");
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    "Discard Draft"
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn GlobalShortcutsHost() -> Element {
     let mut state = use_context::<Signal<AppState>>();
@@ -787,10 +847,11 @@ fn GlobalShortcutsHost() -> Element {
         WindowEvent::KeyboardInput {
             event: key_event, ..
         } => {
+            let text_focused = state.read().text_input_focused;
             if key_event.state == ElementState::Pressed
                 && !key_event.repeat
                 && let Some(chord) = KeyChord::from_winit(key_event, *modifiers.read())
-                && let Some(action) = match_shortcut(&chord)
+                && let Some(action) = match_shortcut_for_focus(&chord, text_focused)
             {
                 let mut app = state.write();
                 if let Err(err) = app.execute_shortcut(action) {
@@ -987,6 +1048,38 @@ mod tests {
     #[test]
     fn cde_and_ai_panels_headless_vdom_rebuild_cleanly() {
         let mut dom = VirtualDom::new(CdeAndAiPanelsHarness);
+        dom.rebuild_in_place();
+    }
+
+    #[component]
+    fn DraftRecoveryBannerHarness() -> Element {
+        let Ok(mut initial_state) = AppState::with_demo_scene() else {
+            return rsx! {};
+        };
+        initial_state.pending_draft_recovery = Some(crate::state::DraftRecoveryBanner {
+            store_path: std::path::PathBuf::from("/tmp/mock_recovery.aecr"),
+            base_revision: 1,
+            saved_at_ms: 1_700_000_000_000,
+            matches_head: true,
+            payload_json: r#"{"pending_command":"wall W-99 0,0 4,0 3.2"}"#.to_owned(),
+            summary: "Uncommitted crash-recovery draft found at rev 1".to_owned(),
+        });
+        let state = use_context_provider(|| Signal::new(initial_state));
+        let _bridge: CopyValue<SharedViewportBridge> = use_context_provider(|| {
+            let snapshot = state.read();
+            CopyValue::new(new_shared_bridge(&snapshot))
+        });
+        let banner = state.read().pending_draft_recovery.clone();
+        rsx! {
+            if let Some(b) = banner {
+                super::DraftRecoveryBannerBar { banner: b }
+            }
+        }
+    }
+
+    #[test]
+    fn draft_recovery_banner_headless_vdom_rebuilds_cleanly() {
+        let mut dom = VirtualDom::new(DraftRecoveryBannerHarness);
         dom.rebuild_in_place();
     }
 }
