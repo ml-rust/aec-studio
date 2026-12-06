@@ -303,6 +303,12 @@ pub struct AppState {
     pub active_family_id: String,
     /// Active parametric family type ID selected for [`AuthoringTool::PlaceFamily`].
     pub active_family_type_id: String,
+    /// Target reference level name used for family placement elevation (default `"Level 01"`).
+    pub placement_level_name: String,
+    /// Plan rotation angle in degrees (`0`, `90`, `180`, `270`) applied during family placement.
+    pub placement_rotation_deg: u16,
+    /// Vertical offset in millimeters relative to [`Self::placement_level_name`].
+    pub placement_offset_mm: i32,
     /// Live search query filtering the Left Browser `Library` tab.
     pub library_search_query: String,
     /// Optional BIM category filter for the Left Browser `Library` tab.
@@ -371,7 +377,7 @@ pub struct AppState {
     pub inspector_tab: InspectorTab,
     /// Optional active tab in the collapsible `210px` Bottom Drawer (`None` = closed).
     pub bottom_drawer_tab: Option<BottomDrawerTab>,
-    /// Whether orthogonal drawing constraint (`Ortho`) is enabled in the status bar.
+    /// Whether orthogonal axis locking (`Axis Lock`) is enabled in the status bar.
     pub ortho_enabled: bool,
     /// Whether CAD object snapping (`Snaps`) is enabled in the status bar.
     pub snaps_enabled: bool,
@@ -885,6 +891,9 @@ impl AppState {
             family_catalog: FamilyCatalog::with_starter_library(),
             active_family_id: "furn-plaza-bench".to_owned(),
             active_family_type_id: "2200-backless".to_owned(),
+            placement_level_name: "Level 01".to_owned(),
+            placement_rotation_deg: 0,
+            placement_offset_mm: 0,
             library_search_query: String::new(),
             library_category_filter: None,
             view_registry: ViewRegistry::new(),
@@ -1036,9 +1045,69 @@ impl AppState {
         self.active_family_type_id = resolved_type_id;
         self.authoring.active_tool = AuthoringTool::PlaceFamily;
         self.authoring.pending_start = None;
+        self.authoring.preview_cursor = None;
         self.studio_view = StudioView::Model3D;
         self.status_message = format!("Place {family_name} ({type_label}) — click in 3D viewport");
         self.bump_overlay_revision_pub();
+    }
+
+    /// Sets the target reference level name used for [`AuthoringTool::PlaceFamily`] placement.
+    pub fn set_placement_level(&mut self, level_name: &str) {
+        self.placement_level_name = level_name.to_owned();
+        let elev = self.placement_level_z_m();
+        if let Some([x, y, _]) = self.authoring.preview_cursor {
+            self.authoring.preview_cursor = Some([x, y, elev]);
+        }
+        self.status_message = format!("Placement level: {level_name} ({elev:+.1} m)");
+        self.bump_overlay_revision_pub();
+    }
+
+    /// Sets the placement rotation angle in degrees (`0`, `90`, `180`, `270`) for
+    /// [`AuthoringTool::PlaceFamily`].
+    pub fn set_placement_rotation_deg(&mut self, deg: u16) {
+        self.placement_rotation_deg = deg % 360;
+        self.status_message = format!("Placement rotation: {}°", self.placement_rotation_deg);
+        self.bump_overlay_revision_pub();
+    }
+
+    /// Sets the vertical placement offset in millimeters for [`AuthoringTool::PlaceFamily`].
+    pub fn set_placement_offset_mm(&mut self, offset_mm: i32) {
+        self.placement_offset_mm = offset_mm;
+        self.status_message = format!("Placement offset: {offset_mm} mm");
+        self.bump_overlay_revision_pub();
+    }
+
+    /// Resolves the elevation `z` in meters for [`Self::placement_level_name`] from matching
+    /// `Level` datums in the PIG graph, falling back to [`Self::active_level_z_m`].
+    #[must_use]
+    pub fn placement_level_z_m(&self) -> f64 {
+        let target = self.placement_level_name.trim();
+        for node in self.bus.graph().nodes().values() {
+            if let NodePayload::Level {
+                elevation_m,
+                ref name,
+            } = node.payload
+                && name.eq_ignore_ascii_case(target)
+                && elevation_m.is_finite()
+            {
+                return elevation_m;
+            }
+        }
+        self.active_level_z_m()
+    }
+
+    /// Resolves the `NodeId` of the `Level` datum matching [`Self::placement_level_name`], if any.
+    #[must_use]
+    pub(crate) fn placement_level_node_id(&self) -> Option<NodeId> {
+        let target = self.placement_level_name.trim();
+        for (&id, node) in self.bus.graph().nodes() {
+            if let NodePayload::Level { ref name, .. } = node.payload
+                && name.eq_ignore_ascii_case(target)
+            {
+                return Some(id);
+            }
+        }
+        None
     }
 
     /// Switches the active Right Inspector tab (`Properties | Results | Meta`).
@@ -1609,6 +1678,77 @@ impl AppState {
         Ok(())
     }
 
+    fn expand_world_bounds_with_families(&mut self, snapshot: &aecr_pig::PigSnapshot) {
+        for node in snapshot.nodes.values() {
+            let NodePayload::CustomJson(val) = &node.payload else {
+                continue;
+            };
+            let Some(origin_arr) = val.get("origin").and_then(serde_json::Value::as_array) else {
+                continue;
+            };
+            let Some(dims_arr) = val
+                .get("dimensions_m")
+                .and_then(serde_json::Value::as_array)
+            else {
+                continue;
+            };
+            if origin_arr.len() < 3 || dims_arr.len() < 3 {
+                continue;
+            }
+            let (Some(ox), Some(oy), Some(oz)) = (
+                origin_arr[0].as_f64(),
+                origin_arr[1].as_f64(),
+                origin_arr[2].as_f64(),
+            ) else {
+                continue;
+            };
+            let (Some(dx), Some(dy), Some(dz)) = (
+                dims_arr[0].as_f64(),
+                dims_arr[1].as_f64(),
+                dims_arr[2].as_f64(),
+            ) else {
+                continue;
+            };
+            if ![ox, oy, oz, dx, dy, dz].iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let rot = val
+                .get("rotation_rad")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0);
+            let pad_xy = if val
+                .get("family_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|fid| fid.contains("gable"))
+            {
+                0.65
+            } else {
+                0.0
+            };
+            let (s, c) = rot.sin_cos();
+            for (rx, ry) in [
+                (-pad_xy, -pad_xy),
+                (dx + pad_xy, -pad_xy),
+                (dx + pad_xy, dy + pad_xy),
+                (-pad_xy, dy + pad_xy),
+            ] {
+                let wx = ox + rx * c - ry * s;
+                let wy = oy + rx * s + ry * c;
+                if self.world_bounds.is_empty() {
+                    self.world_bounds.min = [wx, wy, oz];
+                    self.world_bounds.max = [wx, wy, oz + dz];
+                } else {
+                    self.world_bounds.min[0] = self.world_bounds.min[0].min(wx);
+                    self.world_bounds.min[1] = self.world_bounds.min[1].min(wy);
+                    self.world_bounds.min[2] = self.world_bounds.min[2].min(oz);
+                    self.world_bounds.max[0] = self.world_bounds.max[0].max(wx);
+                    self.world_bounds.max[1] = self.world_bounds.max[1].max(wy);
+                    self.world_bounds.max[2] = self.world_bounds.max[2].max(oz + dz + 0.25);
+                }
+            }
+        }
+    }
+
     /// Re-evaluates dirty B-Rep solids, rebuilds the CPU [`SceneBvh`], updates overlay badges, and
     /// recompiles the 5D BOQ.
     pub fn rebuild_cpu_scene(&mut self) -> Result<(), AppError> {
@@ -1622,6 +1762,7 @@ impl AppState {
             .build_with_bvh::<CpuRuntime>(&cpu_dev)?;
 
         self.world_bounds = mesh.world_bounds;
+        self.expand_world_bounds_with_families(&snapshot);
         self.bvh = bvh;
         self.recompute_overlay_states();
         self.recompile_boq()?;
@@ -2100,7 +2241,7 @@ impl AppState {
         Ok(())
     }
 
-    fn recompute_overlay_states(&mut self) {
+    pub(crate) fn recompute_overlay_states(&mut self) {
         let mut states: BTreeMap<NodeId, OverlayState> = BTreeMap::new();
         for &id in self.bus.graph().nodes().keys() {
             states.insert(id, OverlayState::Unchanged);

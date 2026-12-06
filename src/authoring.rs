@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use aecr_pig::{
-    ActorId, MeasureResult, NodeId, NodePayload, PlaceInstanceSpec, SnapCandidate, SnapEngine,
-    SnapMask, SnapQuery, measure_between, move_nodes,
+    ActorId, FamilyParamValue, MeasureResult, NodeId, NodePayload, PlaceInstanceSpec,
+    SnapCandidate, SnapEngine, SnapMask, SnapQuery, measure_between, move_nodes,
 };
 use aecr_view::Ray3;
 
@@ -214,6 +214,8 @@ pub struct AuthoringSession {
     pub active_tool: AuthoringTool,
     /// First-click anchor point `[x, y, z]` in meters for two-click tools.
     pub pending_start: Option<[f64; 3]>,
+    /// Live cursor/endpoint preview `[x, y, z]` in meters during two-click authoring.
+    pub preview_cursor: Option<[f64; 3]>,
     /// Most recent CAD object snap candidate resolved during a click.
     pub last_snap: Option<SnapCandidate>,
     /// Most recent two-click distance measurement result.
@@ -227,6 +229,7 @@ impl Default for AuthoringSession {
         Self {
             active_tool: AuthoringTool::Select,
             pending_start: None,
+            preview_cursor: None,
             last_snap: None,
             last_measure: None,
             snap_tolerance_m: DEFAULT_AUTHORING_SNAP_TOLERANCE_M,
@@ -303,7 +306,11 @@ impl AppState {
             f64::from(w.max(1)),
             f64::from(h.max(1)),
         )?;
-        let plane_z = self.active_level_z_m();
+        let plane_z = if self.authoring.active_tool == AuthoringTool::PlaceFamily {
+            self.placement_level_z_m()
+        } else {
+            self.active_level_z_m()
+        };
         let hit = ray_intersect_z_plane(&ray, plane_z).ok_or_else(|| {
             AppError::InvalidInput(format!(
                 "viewport ray does not intersect work plane z = {plane_z:.2} m"
@@ -316,6 +323,23 @@ impl AppState {
     pub fn set_authoring_tool(&mut self, tool: AuthoringTool) {
         self.authoring.active_tool = tool;
         self.authoring.pending_start = None;
+        self.authoring.preview_cursor = None;
+        if !matches!(
+            tool,
+            AuthoringTool::Select
+                | AuthoringTool::Move
+                | AuthoringTool::Copy
+                | AuthoringTool::Rotate
+                | AuthoringTool::Mirror
+                | AuthoringTool::Array
+                | AuthoringTool::Align
+                | AuthoringTool::Trim
+                | AuthoringTool::Split
+                | AuthoringTool::Pin
+        ) {
+            self.selected.clear();
+            self.recompute_overlay_states();
+        }
         self.status_message = format!("Authoring tool: {}", tool.label());
         self.bump_overlay_revision_pub();
     }
@@ -323,6 +347,7 @@ impl AppState {
     /// Cancels the active authoring operation (`Escape`), clearing `pending_start` and returning to [`AuthoringTool::Select`].
     pub fn cancel_authoring_tool(&mut self) {
         self.authoring.pending_start = None;
+        self.authoring.preview_cursor = None;
         self.authoring.active_tool = AuthoringTool::Select;
         self.status_message = "Authoring tool cancelled (Select)".to_owned();
         self.bump_overlay_revision_pub();
@@ -497,12 +522,14 @@ impl AppState {
         Ok(msg)
     }
 
-    fn place_authoring_family(
+    /// Places a parametric family instance at `origin` with explicit parameter `overrides`.
+    pub fn place_family_with_overrides(
         &mut self,
         family_id: &str,
         type_id: &str,
         origin: [f64; 3],
         hosted: bool,
+        overrides: BTreeMap<String, FamilyParamValue>,
     ) -> Result<String, AppError> {
         let host_node_id = if hosted {
             self.find_wall_host_node(origin)
@@ -510,17 +537,28 @@ impl AppState {
             None
         };
         let ts = self.alloc_timestamp();
+        let level_id = self.placement_level_node_id();
+        let placed_origin = if self.placement_offset_mm == 0 {
+            origin
+        } else {
+            [
+                origin[0],
+                origin[1],
+                origin[2] + f64::from(self.placement_offset_mm) * 0.001,
+            ]
+        };
+        let rotation_rad = f64::from(self.placement_rotation_deg % 360).to_radians();
         let spec = PlaceInstanceSpec {
             node_id: Some(self.next_node_id()),
             name: None,
             family_id: family_id.to_owned(),
             type_id: type_id.to_owned(),
             host_node_id,
-            level_id: None,
-            origin,
-            rotation_rad: 0.0,
+            level_id,
+            origin: placed_origin,
+            rotation_rad,
             flipped: false,
-            instance_overrides: BTreeMap::new(),
+            instance_overrides: overrides,
         };
         let (record, instance) =
             self.family_catalog
@@ -528,14 +566,24 @@ impl AppState {
         let msg = format!(
             "Placed {family_id}:{type_id} (#{}) at ({:.2}, {:.2}, {:.2}) m",
             instance.node_id.get(),
-            origin[0],
-            origin[1],
-            origin[2]
+            placed_origin[0],
+            placed_origin[1],
+            placed_origin[2]
         );
         self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
         self.select_node(Some(instance.node_id));
         self.status_message = msg.clone();
         Ok(msg)
+    }
+
+    fn place_authoring_family(
+        &mut self,
+        family_id: &str,
+        type_id: &str,
+        origin: [f64; 3],
+        hosted: bool,
+    ) -> Result<String, AppError> {
+        self.place_family_with_overrides(family_id, type_id, origin, hosted, BTreeMap::new())
     }
 
     fn handle_measure_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
@@ -904,6 +952,135 @@ mod tests {
 
         state.undo()?;
         assert_eq!(state.bus.graph().root_hash(), initial_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn placement_level_roof_places_gable_at_10_8m_and_mep_civil_undo_parity() -> Result<(), AppError>
+    {
+        let mut state = AppState::with_demo_scene()?;
+        state.authoring.snap_tolerance_m = 0.0;
+        state.set_viewport_size(960, 600);
+
+        let initial_hash = state.bus.graph().root_hash();
+        let initial_count = state.bus.graph().nodes().len();
+
+        // Set placement level to Roof (+10.8 m) and place roof-gable-pitched via pixel click.
+        state.set_placement_level("Roof");
+        assert!((state.placement_level_z_m() - 10.8).abs() < 1e-9);
+        state.select_library_family("roof-gable-pitched", "25deg-metal");
+        let roof_msg = state.handle_viewport_pixel_click(480.0, 260.0)?;
+        assert!(roof_msg.contains("roof-gable-pitched:25deg-metal"));
+        let Some(roof_id) = state.primary_selected() else {
+            return Err(AppError::InvalidInput(
+                "expected placed roof to be selected".to_owned(),
+            ));
+        };
+        let Some(roof_node) = state.bus.graph().get(roof_id) else {
+            return Err(AppError::InvalidInput(
+                "expected placed roof node in graph".to_owned(),
+            ));
+        };
+        let NodePayload::CustomJson(ref roof_json) = roof_node.payload else {
+            return Err(AppError::InvalidInput(
+                "expected CustomJson payload for roof".to_owned(),
+            ));
+        };
+        let placed_z = roof_json
+            .get("origin")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.get(2))
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| AppError::InvalidInput("missing roof origin z".to_owned()))?;
+        assert!(
+            (placed_z - 10.8).abs() < 1e-6,
+            "expected roof placed at z=10.8m, got {placed_z}"
+        );
+
+        let hash_after_roof = state.bus.graph().root_hash();
+
+        // Place MEP and Civil families on Level 01 and check exact undo root-hash parity.
+        state.set_placement_level("Level 01");
+        assert!((state.placement_level_z_m() - 0.0).abs() < 1e-9);
+
+        let placements = [
+            ("mep-ahu-unit", "10000cfm", [2.0, 2.0, 0.0]),
+            ("site-broadleaf-tree", "medium-6m", [2.0, -5.8, 0.0]),
+            ("struct-pad-footing", "2000x2000", [6.0, 6.0, 0.0]),
+            ("ramp-accessible-1-12", "1500-single", [15.0, -4.0, 0.0]),
+        ];
+        let mut hashes = vec![initial_hash, hash_after_roof];
+        for (idx, (fam_id, type_id, pt)) in placements.iter().enumerate() {
+            state.select_library_family(fam_id, type_id);
+            let msg = state.handle_viewport_world_click(*pt)?;
+            assert!(msg.contains(fam_id));
+            assert!(msg.contains(type_id));
+            assert_eq!(state.bus.graph().nodes().len(), initial_count + 2 + idx);
+            let h = state.bus.graph().root_hash();
+            assert_ne!(h, hashes[idx + 1]);
+            hashes.push(h);
+        }
+
+        // Undo every placement (4 MEP/Civil + 1 Roof) back to exact initial root hash.
+        for step in (0..=placements.len()).rev() {
+            state.undo()?;
+            assert_eq!(state.bus.graph().nodes().len(), initial_count + step);
+            assert_eq!(state.bus.graph().root_hash(), hashes[step]);
+        }
+        assert_eq!(state.bus.graph().root_hash(), initial_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn set_authoring_tool_clears_stale_selection_for_placement_but_keeps_modify()
+    -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        assert_eq!(state.primary_selected(), Some(NodeId(14)));
+
+        state.set_authoring_tool(AuthoringTool::Move);
+        assert_eq!(state.primary_selected(), Some(NodeId(14)));
+
+        state.set_authoring_tool(AuthoringTool::PlaceBeam);
+        assert_eq!(state.primary_selected(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn placement_rotation_and_offset_persist_onto_family_instance() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        state.authoring.snap_tolerance_m = 0.0;
+        state.select_library_family("furn-plaza-bench", "2200-backless");
+        state.set_placement_rotation_deg(90);
+        state.set_placement_offset_mm(150);
+
+        let _ = state.handle_viewport_world_click([3.0, -3.0, 0.0])?;
+        let Some(bench_id) = state.primary_selected() else {
+            return Err(AppError::InvalidInput(
+                "expected placed bench to be selected".to_owned(),
+            ));
+        };
+        let Some(bench_node) = state.bus.graph().get(bench_id) else {
+            return Err(AppError::InvalidInput(
+                "expected bench node in graph".to_owned(),
+            ));
+        };
+        let NodePayload::CustomJson(ref json) = bench_node.payload else {
+            return Err(AppError::InvalidInput(
+                "expected CustomJson payload for bench".to_owned(),
+            ));
+        };
+        let rot = json
+            .get("rotation_rad")
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| AppError::InvalidInput("missing rotation_rad".to_owned()))?;
+        let z = json
+            .get("origin")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.get(2))
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| AppError::InvalidInput("missing origin z".to_owned()))?;
+        assert!((rot - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        assert!((z - 0.15).abs() < 1e-9);
         Ok(())
     }
 }

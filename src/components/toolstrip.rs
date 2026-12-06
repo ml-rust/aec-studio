@@ -8,16 +8,17 @@ use dioxus_native::prelude::*;
 
 use crate::authoring::AuthoringTool;
 use crate::components::icons::{RibbonIcon, RibbonToolIcon};
-use crate::state::{AppState, BottomDrawerTab, StudioView, WorkspaceRole};
+use crate::state::{AppState, BottomDrawerTab, BrowserTab, StudioView, WorkspaceRole};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 #[derive(Clone, Copy)]
 enum ToolAction {
     Authoring(AuthoringTool),
     PlaceFamily(&'static str, &'static str),
+    OpenLibrary,
     ToggleSection,
     OpenAnalysis,
-    StatusHint(&'static str),
+    OpenView(StudioView),
 }
 
 #[derive(Clone, Copy)]
@@ -191,6 +192,11 @@ const STRUCTURE_GROUPS: &[ToolGroup] = &[
                 has_flyout: false,
                 action: ToolAction::OpenAnalysis,
             },
+        ],
+    },
+    ToolGroup {
+        title: "INSPECT",
+        items: &[
             ToolItem {
                 label: "Measure",
                 icon: RibbonIcon::Measure,
@@ -258,6 +264,12 @@ const ARCHITECTURE_GROUPS: &[ToolGroup] = &[
                 icon: RibbonIcon::Room,
                 has_flyout: false,
                 action: ToolAction::PlaceFamily("ceiling-acoustic-grid", "600x600-grid"),
+            },
+            ToolItem {
+                label: "Family",
+                icon: RibbonIcon::Family,
+                has_flyout: false,
+                action: ToolAction::OpenLibrary,
             },
         ],
     },
@@ -341,6 +353,17 @@ const ARCHITECTURE_GROUPS: &[ToolGroup] = &[
                 has_flyout: false,
                 action: ToolAction::Authoring(AuthoringTool::PlaceLevel),
             },
+        ],
+    },
+    ToolGroup {
+        title: "INSPECT",
+        items: &[
+            ToolItem {
+                label: "Measure",
+                icon: RibbonIcon::Measure,
+                has_flyout: false,
+                action: ToolAction::Authoring(AuthoringTool::Measure),
+            },
             ToolItem {
                 label: "Section",
                 icon: RibbonIcon::Section,
@@ -353,28 +376,22 @@ const ARCHITECTURE_GROUPS: &[ToolGroup] = &[
         title: "ANNOTATE",
         items: &[
             ToolItem {
-                label: "Measure",
-                icon: RibbonIcon::Measure,
-                has_flyout: false,
-                action: ToolAction::Authoring(AuthoringTool::Measure),
-            },
-            ToolItem {
                 label: "Dim",
                 icon: RibbonIcon::Dim,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Aligned dimension tool ready — pick references"),
+                action: ToolAction::Authoring(AuthoringTool::Measure),
             },
             ToolItem {
                 label: "Tag",
                 icon: RibbonIcon::Tag,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Element tag tool ready — click host element"),
+                action: ToolAction::OpenView(StudioView::PlanSheet2D),
             },
             ToolItem {
                 label: "Keynote",
                 icon: RibbonIcon::Keynote,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Keynote callout tool ready — pick leader point"),
+                action: ToolAction::OpenView(StudioView::PlanSheet2D),
             },
         ],
     },
@@ -388,49 +405,49 @@ const MEP_GROUPS: &[ToolGroup] = &[
                 label: "Duct",
                 icon: RibbonIcon::Duct,
                 has_flyout: true,
-                action: ToolAction::StatusHint("MEP Duct routing ready — pick supply trunk"),
+                action: ToolAction::PlaceFamily("mep-chiller", "300rt"),
             },
             ToolItem {
                 label: "Pipe",
                 icon: RibbonIcon::Pipe,
                 has_flyout: true,
-                action: ToolAction::StatusHint("MEP Pipe routing ready — pick riser axis"),
+                action: ToolAction::PlaceFamily("mep-booster-pump", "duplex-15ls"),
             },
             ToolItem {
                 label: "Conduit",
                 icon: RibbonIcon::Conduit,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Electrical conduit routing ready"),
+                action: ToolAction::PlaceFamily("elec-led-panel", "600x600"),
             },
             ToolItem {
                 label: "Tray",
                 icon: RibbonIcon::CableTray,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Cable tray routing ready — pick rack elevation"),
+                action: ToolAction::PlaceFamily("elec-transformer", "1000kva"),
             },
             ToolItem {
                 label: "Diffuser",
                 icon: RibbonIcon::Diffuser,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Air terminal diffuser placement ready"),
+                action: ToolAction::PlaceFamily("hvac-supply-diffuser", "600x600"),
             },
             ToolItem {
                 label: "Sprinkler",
                 icon: RibbonIcon::Sprinkler,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Fire protection sprinkler placement ready"),
+                action: ToolAction::PlaceFamily("fire-hose-reel", "30m-swing"),
             },
             ToolItem {
                 label: "Panel",
                 icon: RibbonIcon::Panel,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Electrical panelboard placement ready"),
+                action: ToolAction::PlaceFamily("elec-mdb-panel", "1600a"),
             },
             ToolItem {
                 label: "Equip",
                 icon: RibbonIcon::Equipment,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Mechanical AHU / pump equipment placement ready"),
+                action: ToolAction::PlaceFamily("mep-ahu-unit", "10000cfm"),
             },
         ],
     },
@@ -488,20 +505,25 @@ const MEP_GROUPS: &[ToolGroup] = &[
                 label: "Load Flow",
                 icon: RibbonIcon::LoadFlow,
                 has_flyout: false,
-                action: ToolAction::OpenAnalysis,
+                action: ToolAction::OpenView(StudioView::CodeAudit),
             },
             ToolItem {
                 label: "Fault",
                 icon: RibbonIcon::Fault,
                 has_flyout: false,
-                action: ToolAction::OpenAnalysis,
+                action: ToolAction::OpenView(StudioView::CodeAudit),
             },
             ToolItem {
                 label: "Duct Size",
                 icon: RibbonIcon::DuctSize,
                 has_flyout: false,
-                action: ToolAction::OpenAnalysis,
+                action: ToolAction::OpenView(StudioView::CodeAudit),
             },
+        ],
+    },
+    ToolGroup {
+        title: "INSPECT",
+        items: &[
             ToolItem {
                 label: "Measure",
                 icon: RibbonIcon::Measure,
@@ -526,49 +548,49 @@ const CIVIL_GROUPS: &[ToolGroup] = &[
                 label: "Surface",
                 icon: RibbonIcon::Surface,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Civil TIN surface creation ready"),
+                action: ToolAction::PlaceFamily("site-broadleaf-tree", "medium-6m"),
             },
             ToolItem {
                 label: "Pad",
                 icon: RibbonIcon::Pad,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Building pad plateau tool ready"),
+                action: ToolAction::PlaceFamily("site-precast-pad", "2400x1800"),
             },
             ToolItem {
                 label: "Align",
                 icon: RibbonIcon::Alignment,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Horizontal alignment polyline tool ready"),
+                action: ToolAction::Authoring(AuthoringTool::DrawWall),
             },
             ToolItem {
                 label: "Corridor",
                 icon: RibbonIcon::Corridor,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Roadway corridor assembly tool ready"),
+                action: ToolAction::PlaceFamily("ramp-accessible-1-12", "1500-single"),
             },
             ToolItem {
                 label: "Grading",
                 icon: RibbonIcon::Grading,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Daylight slope grading tool ready"),
+                action: ToolAction::PlaceFamily("site-retaining-wall", "h1800"),
             },
             ToolItem {
                 label: "Pond",
                 icon: RibbonIcon::Pond,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Stormwater detention pond tool ready"),
+                action: ToolAction::PlaceFamily("site-planter-box", "2400x1200"),
             },
             ToolItem {
                 label: "Culvert",
                 icon: RibbonIcon::Culvert,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Box / pipe culvert placement ready"),
+                action: ToolAction::PlaceFamily("struct-pad-footing", "2000x2000"),
             },
             ToolItem {
                 label: "Pipe Net",
                 icon: RibbonIcon::PipeNet,
                 has_flyout: false,
-                action: ToolAction::StatusHint("Stormwater pipe network tool ready"),
+                action: ToolAction::PlaceFamily("mep-booster-pump", "duplex-15ls"),
             },
         ],
     },
@@ -599,6 +621,34 @@ const CIVIL_GROUPS: &[ToolGroup] = &[
                 has_flyout: false,
                 action: ToolAction::Authoring(AuthoringTool::Trim),
             },
+        ],
+    },
+    ToolGroup {
+        title: "ANALYSIS",
+        items: &[
+            ToolItem {
+                label: "Cut/Fill",
+                icon: RibbonIcon::CutFill,
+                has_flyout: false,
+                action: ToolAction::OpenView(StudioView::CodeAudit),
+            },
+            ToolItem {
+                label: "Storm",
+                icon: RibbonIcon::Storm,
+                has_flyout: false,
+                action: ToolAction::OpenView(StudioView::CodeAudit),
+            },
+            ToolItem {
+                label: "Runoff",
+                icon: RibbonIcon::Runoff,
+                has_flyout: false,
+                action: ToolAction::OpenView(StudioView::CodeAudit),
+            },
+        ],
+    },
+    ToolGroup {
+        title: "INSPECT",
+        items: &[
             ToolItem {
                 label: "Measure",
                 icon: RibbonIcon::Measure,
@@ -613,29 +663,6 @@ const CIVIL_GROUPS: &[ToolGroup] = &[
             },
         ],
     },
-    ToolGroup {
-        title: "ANALYSIS",
-        items: &[
-            ToolItem {
-                label: "Cut/Fill",
-                icon: RibbonIcon::CutFill,
-                has_flyout: false,
-                action: ToolAction::OpenAnalysis,
-            },
-            ToolItem {
-                label: "Storm",
-                icon: RibbonIcon::Storm,
-                has_flyout: false,
-                action: ToolAction::OpenAnalysis,
-            },
-            ToolItem {
-                label: "Runoff",
-                icon: RibbonIcon::Runoff,
-                has_flyout: false,
-                action: ToolAction::OpenAnalysis,
-            },
-        ],
-    },
 ];
 
 /// Single docked `68px` Icon-Over-Label CAD/BIM Ribbon directly below the `44px` Top Bar.
@@ -644,7 +671,7 @@ pub fn Toolstrip() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
 
-    let (role, active_tool, active_family_id, section_enabled, analysis_overlay) = {
+    let (role, active_tool, active_family_id, section_enabled, analysis_overlay, studio_view) = {
         let app = state.read();
         (
             app.workspace_role,
@@ -652,6 +679,7 @@ pub fn Toolstrip() -> Element {
             app.active_family_id.clone(),
             app.section_enabled,
             app.analysis_overlay,
+            app.studio_view,
         )
     };
 
@@ -663,6 +691,10 @@ pub fn Toolstrip() -> Element {
             STRUCTURE_GROUPS
         }
     };
+
+    let has_specific_family_match = groups.iter().flat_map(|g| g.items.iter()).any(
+        |item| matches!(item.action, ToolAction::PlaceFamily(fid, _) if fid == active_family_id),
+    );
 
     rsx! {
         div { class: "studio-toolstrip",
@@ -682,15 +714,23 @@ pub fn Toolstrip() -> Element {
                                         active_tool == AuthoringTool::PlaceFamily
                                             && active_family_id == fid
                                     }
+                                    ToolAction::OpenLibrary => {
+                                        active_tool == AuthoringTool::PlaceFamily
+                                            && !has_specific_family_match
+                                    }
                                     ToolAction::ToggleSection => section_enabled,
                                     ToolAction::OpenAnalysis => {
                                         analysis_overlay
+                                            && active_tool != AuthoringTool::Select
+                                            && item.label == "Cases"
+                                    }
+                                    ToolAction::OpenView(view) => {
+                                        studio_view == view
                                             && matches!(
                                                 item.label,
-                                                "Cases" | "Load Flow" | "Cut/Fill"
+                                                "Load Flow" | "Cut/Fill" | "Tag"
                                             )
                                     }
-                                    ToolAction::StatusHint(_) => false,
                                 };
                                 let btn_cls = if is_active {
                                     "ribbon-btn ribbon-btn-active"
@@ -710,6 +750,12 @@ pub fn Toolstrip() -> Element {
                                                 ToolAction::PlaceFamily(family_id, type_id) => {
                                                     app.select_library_family(family_id, type_id);
                                                 }
+                                                ToolAction::OpenLibrary => {
+                                                    app.set_browser_tab(BrowserTab::Library);
+                                                    let fam_id = app.active_family_id.clone();
+                                                    let type_id = app.active_family_type_id.clone();
+                                                    app.select_library_family(&fam_id, &type_id);
+                                                }
                                                 ToolAction::ToggleSection => {
                                                     app.toggle_section_box();
                                                 }
@@ -720,8 +766,8 @@ pub fn Toolstrip() -> Element {
                                                         BottomDrawerTab::AnalysisResults,
                                                     ));
                                                 }
-                                                ToolAction::StatusHint(msg) => {
-                                                    app.status_message = msg.to_owned();
+                                                ToolAction::OpenView(view) => {
+                                                    app.set_studio_view(view);
                                                 }
                                             }
                                             sync_bridge(&bridge.read(), &app);

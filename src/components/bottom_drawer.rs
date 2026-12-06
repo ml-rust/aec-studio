@@ -175,7 +175,7 @@ pub fn BottomDrawer() -> Element {
                                 div { class: "drawer-chart-metrics tabular-nums",
                                     span { "V_Ed,max = +92.6 kN" }
                                     span { "V_Ed,min = -92.6 kN" }
-                                    span { "V_Rd,c = 138.0 kN" }
+                                    span { "V_Rd,s = 138.0 kN" }
                                 }
                             }
                         }

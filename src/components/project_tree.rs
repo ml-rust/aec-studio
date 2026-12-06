@@ -144,6 +144,11 @@ fn render_category_group(
 ) -> Element {
     // Keep the tree compact and scannable: show selected item + up to 4 items per category,
     // with a clean "+N more" summary when a storey has 12 columns.
+    let max_visible = if cat_name == "Columns" && nodes.len() > 4 {
+        2
+    } else {
+        4
+    };
     let mut visible: Vec<PigNode> = Vec::new();
     for node in nodes {
         if selected.contains(&node.id) {
@@ -151,7 +156,7 @@ fn render_category_group(
         }
     }
     for node in nodes {
-        if visible.len() >= 4 {
+        if visible.len() >= max_visible {
             break;
         }
         if !visible.iter().any(|v| v.id == node.id) {
@@ -207,8 +212,11 @@ fn render_category_group(
 
 fn infer_level_label(node: &PigNode) -> &'static str {
     let lower = node.name.to_ascii_lowercase();
-    if lower.contains("core") {
+    if lower.contains("apron") || lower.contains("plaza") || lower.contains("tree") {
         return "Core & Site";
+    }
+    if lower.contains("core") {
+        return "Level 01";
     }
     if lower.contains("roof") || lower.contains("b-4") {
         return "Roof";
@@ -222,23 +230,42 @@ fn infer_level_label(node: &PigNode) -> &'static str {
     if lower.contains("level 01") || lower.contains("c-1") || lower.contains("b-1") {
         return "Level 01";
     }
-    match &node.payload {
+    let z = match &node.payload {
         NodePayload::BoxSolid { origin, .. } | NodePayload::CylinderSolid { origin, .. } => {
-            if origin[2] >= 10.0 {
-                "Roof"
-            } else if origin[2] >= 6.5 {
-                "Level 03"
-            } else if origin[2] >= 3.0 {
-                "Level 02"
-            } else {
-                "Level 01"
-            }
+            Some(origin[2])
         }
+        NodePayload::CustomJson(val) => val
+            .get("origin")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.get(2))
+            .and_then(serde_json::Value::as_f64),
+        _ => None,
+    };
+    match z {
+        Some(elev) if elev >= 10.0 => "Roof",
+        Some(elev) if elev >= 6.5 => "Level 03",
+        Some(elev) if elev >= 3.0 => "Level 02",
         _ => "Level 01",
     }
 }
 
 fn infer_category_label(node: &PigNode) -> &'static str {
+    if let NodePayload::CustomJson(val) = &node.payload
+        && let Some(cat) = val.get("category").and_then(serde_json::Value::as_str)
+    {
+        return match cat {
+            "wall" => "Walls",
+            "column" => "Columns",
+            "beam" => "Beams",
+            "slab" => "Slabs",
+            "roof" => "Roofs",
+            "stair" | "ramp" => "Stairs",
+            "furniture" => "Furniture",
+            "site_landscape" => "Site",
+            "foundation" => "Footings",
+            _ => "Elements",
+        };
+    }
     let lower = node.name.to_ascii_lowercase();
     if lower.contains("col") {
         "Columns"
@@ -248,6 +275,10 @@ fn infer_category_label(node: &PigNode) -> &'static str {
         "Slabs"
     } else if lower.contains("wall") {
         "Walls"
+    } else if lower.contains("apron") || lower.contains("plaza") {
+        "Site"
+    } else if lower.contains("roof") {
+        "Roofs"
     } else {
         "Elements"
     }

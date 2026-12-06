@@ -5,7 +5,7 @@
 //! - When `active_tool == AuthoringTool::Select`, displays selected element header and
 //!   `Properties | Results | Meta` tabs.
 
-use aecr_pig::{FamilyParamValue, NodeId, NodePayload};
+use aecr_pig::{FamilyParamValue, NodeId, NodePayload, SnapKind};
 use dioxus_native::prelude::*;
 
 use crate::authoring::AuthoringTool;
@@ -20,7 +20,16 @@ pub fn Inspector() -> Element {
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mut chain_enabled = use_signal(|| true);
 
-    let (active_tool, active_tab, selected_node, has_selection, load_case, pending_start) = {
+    let (
+        active_tool,
+        active_tab,
+        selected_node,
+        has_selection,
+        load_case,
+        pending_start,
+        preview_cursor,
+        last_snap,
+    ) = {
         let app = state.read();
         let node = app
             .primary_selected()
@@ -32,6 +41,8 @@ pub fn Inspector() -> Element {
             !app.selected.is_empty(),
             app.active_load_case.clone(),
             app.authoring.pending_start,
+            app.authoring.preview_cursor,
+            app.authoring.last_snap,
         )
     };
 
@@ -41,8 +52,10 @@ pub fn Inspector() -> Element {
             let app = state.read();
             let fam_id = app.active_family_id.clone();
             let type_id = app.active_family_type_id.clone();
-            let level_z = app.active_level_z_m();
-            let level_label = active_level_label(&app, level_z);
+            let active_level_name = app.placement_level_name.clone();
+            let rotation_deg = app.placement_rotation_deg;
+            let offset_mm = app.placement_offset_mm;
+            let level_choices = collect_placement_levels(&app);
             app.family_catalog.family(&fam_id).map(|def| {
                 let active_type = def
                     .types
@@ -108,8 +121,10 @@ pub fn Inspector() -> Element {
                     height_str,
                     diameter_str,
                     material_str,
-                    level_label,
-                    level_z,
+                    active_level_name,
+                    rotation_deg,
+                    offset_mm,
+                    level_choices,
                     types_list,
                 )
             })
@@ -126,22 +141,24 @@ pub fn Inspector() -> Element {
             height_str,
             diameter_str,
             material_str,
-            level_label,
-            level_z,
+            active_level_name,
+            rotation_deg,
+            offset_mm,
+            level_choices,
             types_list,
         )) = family_panel
         {
             let sub_hint = if hosted {
-                format!("{resolved_type_id} · Hosted in wall")
+                format!("{resolved_type_id} · Click wall to place")
             } else {
-                format!("{resolved_type_id} · Click 3D viewport")
+                format!("{resolved_type_id} · Click viewport to place")
             };
             return rsx! {
                 aside { class: "studio-inspector",
                     div { class: "inspector-elem-header",
                         div { class: "inspector-elem-title-row",
                             span { class: "inspector-elem-name", "{fam_name}" }
-                            span { class: "pill-badge badge-accent", "{cat_label}" }
+                            span { class: "pill-badge badge-accent", "ACTIVE TOOL" }
                         }
                         span { class: "inspector-elem-sub", "{sub_hint}" }
                     }
@@ -175,6 +192,60 @@ pub fn Inspector() -> Element {
                             }
                         }
 
+                        div { class: "section-subtitle", "Ref Level" }
+                        div { class: "inspector-type-pills",
+                            for (lvl_name, short_label) in level_choices {
+                                {
+                                    let is_active =
+                                        lvl_name.eq_ignore_ascii_case(&active_level_name);
+                                    let pill_cls = if is_active {
+                                        "lib-type-pill lib-type-pill-active"
+                                    } else {
+                                        "lib-type-pill"
+                                    };
+                                    let lvl_click = lvl_name.clone();
+                                    rsx! {
+                                        button {
+                                            key: "insp-lvl-{lvl_name}",
+                                            class: "{pill_cls}",
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                app.set_placement_level(&lvl_click);
+                                                sync_bridge(&bridge.read(), &app);
+                                            },
+                                            "{short_label}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        div { class: "section-subtitle", "Rotation" }
+                        div { class: "inspector-type-pills",
+                            for deg in [0_u16, 90, 180, 270] {
+                                {
+                                    let is_active = rotation_deg == deg;
+                                    let pill_cls = if is_active {
+                                        "lib-type-pill lib-type-pill-active"
+                                    } else {
+                                        "lib-type-pill"
+                                    };
+                                    rsx! {
+                                        button {
+                                            key: "insp-rot-{deg}",
+                                            class: "{pill_cls}",
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                app.set_placement_rotation_deg(deg);
+                                                sync_bridge(&bridge.read(), &app);
+                                            },
+                                            "{deg}°"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         div { class: "section-subtitle", "Parametric Dimensions" }
                         div { class: "form-grid",
                             span { class: "field-label", "Category" }
@@ -197,8 +268,8 @@ pub fn Inspector() -> Element {
                             }
                             span { class: "field-label", "Material" }
                             span { class: "field-value-mono truncate", "{material_str}" }
-                            span { class: "field-label", "Ref Level" }
-                            span { class: "field-value-mono truncate", "{level_label}" }
+                            span { class: "field-label", "Offset" }
+                            span { class: "field-value-mono tabular-nums", "{offset_mm} mm" }
                             span { class: "field-label", "Placement" }
                             span { class: "field-value-mono",
                                 if hosted { "Hosted (Auto Wall)" } else { "Click-to-Place" }
@@ -208,17 +279,16 @@ pub fn Inspector() -> Element {
 
                     div { class: "inspector-footer",
                         button {
-                            class: "btn btn-active",
+                            class: "btn",
                             onclick: move |_| {
                                 let mut app = state.write();
-                                if let Err(err) =
-                                    app.handle_viewport_world_click([0.0, 0.0, level_z])
-                                {
+                                let z = app.placement_level_z_m();
+                                if let Err(err) = app.handle_viewport_world_click([3.0, -3.0, z]) {
                                     app.status_message = format!("Place error: {err}");
                                 }
                                 sync_bridge(&bridge.read(), &app);
                             },
-                            "Place at Origin"
+                            "Place at Plaza"
                         }
                         button {
                             class: "btn btn-danger",
@@ -240,10 +310,13 @@ pub fn Inspector() -> Element {
         let (title, family, type_name, material, ref_level, offset_mm) =
             tool_placement_defaults(active_tool);
         let is_chain = *chain_enabled.read();
+        let snap_label = last_snap
+            .map(|s| snap_kind_label(s.kind))
+            .unwrap_or("Endpoint");
         let prompt_hint = if pending_start.is_some() {
-            "Pick end point on Level 02 work plane (Snap: Endpoint)"
+            format!("Pick end point on Level 02 work plane (Snap: {snap_label})")
         } else {
-            "Pick start point on Level 02 work plane"
+            "Pick start point on Level 02 work plane".to_owned()
         };
 
         return rsx! {
@@ -298,16 +371,31 @@ pub fn Inspector() -> Element {
                     }
 
                     if let Some(pt) = pending_start {
-                        div { class: "section-subtitle", "Active Anchor" }
-                        div { class: "form-grid",
-                            span { class: "field-label", "Start XYZ" }
-                            span { class: "field-value-mono tabular-nums",
-                                "({pt[0] * 1000.0:.0}, {pt[1] * 1000.0:.0}, {pt[2] * 1000.0:.0}) mm"
+                        {
+                            let end_pt = preview_cursor
+                                .or_else(|| last_snap.map(|s| s.point))
+                                .unwrap_or([pt[0] + 6.0, pt[1], pt[2]]);
+                            let span_m = (end_pt[0] - pt[0])
+                                .hypot(end_pt[1] - pt[1])
+                                .hypot(end_pt[2] - pt[2]);
+                            let span_label = format_mm(span_m);
+                            rsx! {
+                                div { class: "section-subtitle", "Active Anchor" }
+                                div { class: "form-grid",
+                                    span { class: "field-label", "Start XYZ" }
+                                    span { class: "field-value-mono tabular-nums",
+                                        "({pt[0] * 1000.0:.0}, {pt[1] * 1000.0:.0}, {pt[2] * 1000.0:.0}) mm"
+                                    }
+                                    span { class: "field-label", "End XYZ" }
+                                    span { class: "field-value-mono tabular-nums",
+                                        "({end_pt[0] * 1000.0:.0}, {end_pt[1] * 1000.0:.0}, {end_pt[2] * 1000.0:.0}) mm"
+                                    }
+                                    span { class: "field-label", "Span" }
+                                    span { class: "field-value-mono tabular-nums", "{span_label}" }
+                                    span { class: "field-label", "Snap" }
+                                    span { class: "pill-badge badge-success", "{snap_label}" }
+                                }
                             }
-                            span { class: "field-label", "Span" }
-                            span { class: "field-value-mono tabular-nums", "6,000 mm" }
-                            span { class: "field-label", "Snap" }
-                            span { class: "pill-badge badge-success", "Endpoint" }
                         }
                     }
                 }
@@ -416,26 +504,24 @@ pub fn Inspector() -> Element {
                                 span { class: "pill-badge badge-success", "PASS" }
                             }
                             if is_beam {
-                                div { class: "form-grid",
+                                div { class: "form-grid form-grid-ec2",
                                     span { class: "field-label", "Load Case" }
                                     span { class: "field-value-mono", "{load_case}" }
-                                    span { class: "field-label", "Clear Span" }
+                                    span { class: "field-label", "Center-to-Center Span" }
                                     span { class: "field-value-mono tabular-nums", "6,000 mm" }
-                                    span { class: "field-label", "M_Ed,pos" }
-                                    span { class: "field-value-mono tabular-nums", "+74.7 kN·m" }
+                                    span { class: "field-label", "M_Ed / M_Rd" }
+                                    span { class: "field-value-mono tabular-nums", "74.7 / 88.9 kN·m (0.84)" }
                                     span { class: "field-label", "M_Ed,neg" }
                                     span { class: "field-value-mono tabular-nums", "-64.2 kN·m" }
-                                    span { class: "field-label", "V_Ed,max" }
-                                    span { class: "field-value-mono tabular-nums", "92.6 kN" }
-                                    span { class: "field-label", "V_Rd,c" }
-                                    span { class: "field-value-mono tabular-nums", "138.0 kN" }
+                                    span { class: "field-label", "V_Ed / V_Rd,s" }
+                                    span { class: "field-value-mono tabular-nums", "92.6 / 138.0 kN (0.67)" }
                                 }
                                 div { class: "section-subtitle", "Serviceability (SLS 01)" }
-                                div { class: "form-grid",
+                                div { class: "form-grid form-grid-ec2",
                                     span { class: "field-label", "Load Case" }
                                     span { class: "field-value-mono", "SLS 01" }
                                     span { class: "field-label", "δ_SLS" }
-                                    span { class: "field-value-mono tabular-nums", "4.2 mm (L/1428)" }
+                                    span { class: "field-value-mono tabular-nums", "4.2 mm ≤ L/250 (24.0 mm)" }
                                 }
                             } else {
                                 div { class: "form-grid",
@@ -843,6 +929,18 @@ fn tool_placement_defaults(
     }
 }
 
+fn snap_kind_label(kind: SnapKind) -> &'static str {
+    match kind {
+        SnapKind::Endpoint => "Endpoint",
+        SnapKind::GridIntersection => "Grid",
+        SnapKind::Intersection => "Intersect",
+        SnapKind::Midpoint => "Midpoint",
+        SnapKind::Center => "Center",
+        SnapKind::Perpendicular => "Perp",
+        SnapKind::Nearest => "Nearest",
+    }
+}
+
 fn format_mm(meters: f64) -> String {
     let mm = (meters * 1000.0).round() as i64;
     if mm >= 1000 {
@@ -852,18 +950,44 @@ fn format_mm(meters: f64) -> String {
     }
 }
 
-fn active_level_label(app: &AppState, level_z: f64) -> String {
-    for node in app.bus.graph().nodes().values() {
-        if let NodePayload::Level {
-            elevation_m,
-            ref name,
-        } = node.payload
-            && (elevation_m - level_z).abs() < 1e-3
-        {
-            return format!("{name} ({elevation_m:+.1} m)");
-        }
+fn collect_placement_levels(app: &AppState) -> Vec<(String, String)> {
+    let mut levels: Vec<(f64, String)> = app
+        .bus
+        .graph()
+        .nodes()
+        .values()
+        .filter_map(|node| match &node.payload {
+            NodePayload::Level { elevation_m, name } if elevation_m.is_finite() => {
+                Some((*elevation_m, name.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    levels.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    if levels.is_empty() {
+        return vec![
+            ("Level 01".to_owned(), "L01".to_owned()),
+            ("Level 02".to_owned(), "L02".to_owned()),
+            ("Level 03".to_owned(), "L03".to_owned()),
+            ("Roof".to_owned(), "Roof".to_owned()),
+        ];
     }
-    format!("Work Plane ({level_z:+.1} m)")
+    levels
+        .into_iter()
+        .map(|(_, name)| {
+            let short = short_level_pill_label(&name);
+            (name, short)
+        })
+        .collect()
+}
+
+fn short_level_pill_label(name: &str) -> String {
+    let trimmed = name.trim();
+    if let Some(rest) = trimmed.strip_prefix("Level ") {
+        format!("L{}", rest.trim())
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 fn apply_payload_edit(

@@ -5,6 +5,7 @@
 //! Zero floating authoring toolbars on the canvas — all tools live in the single docked
 //! `40px` Action Toolstrip.
 
+use aecr_pig::SnapKind;
 use aecr_view::{OrbitCamera, ProjectionMode};
 use dioxus_native::CustomWidgetAttr;
 use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
@@ -42,11 +43,22 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         CustomWidgetAttr::new(widget)
     });
 
-    let (active_tool, pending_start, analysis_overlay, section_enabled, camera, viewport_size) = {
+    let (
+        active_tool,
+        pending_start,
+        preview_cursor,
+        last_snap,
+        analysis_overlay,
+        section_enabled,
+        camera,
+        viewport_size,
+    ) = {
         let app = state.read();
         (
             app.authoring.active_tool,
             app.authoring.pending_start,
+            app.authoring.preview_cursor,
+            app.authoring.last_snap,
             app.analysis_overlay,
             app.section_enabled,
             app.camera,
@@ -70,12 +82,36 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
     let (vp_w, vp_h) = bridge_size(&bridge.read()).unwrap_or(viewport_size);
     let vp_wf = f64::from(vp_w.max(1));
     let vp_hf = f64::from(vp_h.max(1));
-    let ghost_proj = if show_ghost {
-        let p0 = pending_start.unwrap_or([6.0, 0.0, 3.6]);
-        let p1 = [p0[0] + 6.0, p0[1], p0[2]];
-        project_world_segment(&camera, vp_wf, vp_hf, p0, p1)
+    let (ghost_proj, ghost_span_label, ghost_snap_label) = if show_ghost {
+        let p0 = pending_start.unwrap_or([6.0, 3.0, 3.6]);
+        let p1 = preview_cursor
+            .or_else(|| last_snap.map(|s| s.point))
+            .unwrap_or([p0[0] + 6.0, p0[1], p0[2]]);
+        let span_m = (p1[0] - p0[0]).hypot(p1[1] - p0[1]).hypot(p1[2] - p0[2]);
+        let mm = (span_m * 1000.0).round() as i64;
+        let span_str = if mm >= 1000 {
+            format!("{},{:03} mm", mm / 1000, mm % 1000)
+        } else {
+            format!("{mm} mm")
+        };
+        let snap_str = last_snap
+            .map(|s| match s.kind {
+                SnapKind::Endpoint => "Endpoint",
+                SnapKind::GridIntersection => "Grid",
+                SnapKind::Intersection => "Intersect",
+                SnapKind::Midpoint => "Midpoint",
+                SnapKind::Center => "Center",
+                SnapKind::Perpendicular => "Perp",
+                SnapKind::Nearest => "Nearest",
+            })
+            .unwrap_or("Endpoint");
+        (
+            project_world_segment(&camera, vp_wf, vp_hf, p0, p1),
+            span_str,
+            snap_str,
+        )
     } else {
-        None
+        (None, String::new(), "Endpoint")
     };
 
     let datum_overlay = if !compact {
@@ -241,7 +277,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                                 for l in &datum_overlay.levels {
                                     {
                                         let clamped_left_px =
-                                            (l.tag_x - 76.0).clamp(16.0, (vp_wf - 96.0).max(16.0));
+                                            (l.tag_x - 86.0).clamp(16.0, (vp_wf - 108.0).max(16.0));
                                         let left_pct = (clamped_left_px / vp_wf) * 100.0;
                                         let top_pct = (l.tag_y / vp_hf) * 100.0;
                                         let style = format!("left: {left_pct:.2}%; top: {top_pct:.2}%;");
@@ -261,17 +297,17 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                     }
                 }
 
-                // Interactive ghost preview line + Endpoint snap pill + live temporary dimension
-                // projected directly from real 3D Level 02 column-top coordinates
+                // Interactive ghost preview line + End XYZ snap pill + live temporary dimension
+                // projected directly from real 3D Level 02 coordinates
                 if let Some((x0, y0, x1, y1)) = ghost_proj {
                     {
                         let vb = format!("0 0 {vp_wf:.1} {vp_hf:.1}");
-                        let snap_left = ((x0 / vp_wf) * 100.0).clamp(2.0, 86.0);
-                        let snap_top = (((y0 + 14.0) / vp_hf) * 100.0).clamp(4.0, 90.0);
+                        let snap_left = (((x1 - 24.0) / vp_wf) * 100.0).clamp(2.0, 86.0);
+                        let snap_top = (((y1 + 14.0) / vp_hf) * 100.0).clamp(4.0, 90.0);
                         let mid_x = 0.5 * (x0 + x1);
-                        let mid_y = 0.5 * (y0 + y1);
-                        let dim_left = (((mid_x - 76.0) / vp_wf) * 100.0).clamp(2.0, 72.0);
-                        let dim_top = (((mid_y - 30.0) / vp_hf) * 100.0).clamp(4.0, 88.0);
+                        let high_y = y0.min(y1);
+                        let dim_left = (((mid_x - 104.0) / vp_wf) * 100.0).clamp(2.0, 70.0);
+                        let dim_top = (((high_y - 38.0) / vp_hf) * 100.0).clamp(4.0, 88.0);
                         let snap_style = format!("left: {snap_left:.2}%; top: {snap_top:.2}%;");
                         let dim_style = format!("left: {dim_left:.2}%; top: {dim_top:.2}%;");
                         rsx! {
@@ -288,30 +324,30 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                                         x2: "{x1:.1}",
                                         y2: "{y1:.1}",
                                         stroke: "#3b82f6",
-                                        stroke_width: "3",
+                                        stroke_width: "2.5",
                                         stroke_dasharray: "7 4",
                                     }
+                                    circle {
+                                        cx: "{x0:.1}",
+                                        cy: "{y0:.1}",
+                                        r: "5.5",
+                                        fill: "#3b82f6",
+                                        stroke: "#ffffff",
+                                        stroke_width: "1.5",
+                                    }
                                     rect {
-                                        x: "{x0 - 6.0:.1}",
-                                        y: "{y0 - 6.0:.1}",
+                                        x: "{x1 - 6.0:.1}",
+                                        y: "{y1 - 6.0:.1}",
                                         width: "12",
                                         height: "12",
                                         fill: "#10b981",
                                         stroke: "#ffffff",
                                         stroke_width: "1.5",
                                     }
-                                    circle {
-                                        cx: "{x1:.1}",
-                                        cy: "{y1:.1}",
-                                        r: "5.5",
-                                        fill: "#3b82f6",
-                                        stroke: "#ffffff",
-                                        stroke_width: "1.5",
-                                    }
                                 }
-                                div { class: "ghost-snap-pill", style: "{snap_style}", "Endpoint" }
+                                div { class: "ghost-snap-pill", style: "{snap_style}", "{ghost_snap_label}" }
                                 div { class: "ghost-dim-pill tabular-nums", style: "{dim_style}",
-                                    "6,000 mm · {ghost_label}"
+                                    "{ghost_span_label} · {ghost_label}"
                                 }
                             }
                         }
@@ -494,10 +530,10 @@ fn project_datum_callouts(camera: &OrbitCamera, vp_w: f64, vp_h: f64) -> DatumCa
     }
 
     let level_defs: [(&str, f64); 4] = [
-        ("L01 +0.0", 0.0),
-        ("L02 +3.6", 3.6),
-        ("L03 +7.2", 7.2),
-        ("Roof +10.8", 10.8),
+        ("L01 +0.0 m", 0.0),
+        ("L02 +3.6 m", 3.6),
+        ("L03 +7.2 m", 7.2),
+        ("Roof +10.8 m", 10.8),
     ];
 
     let mut levels = Vec::with_capacity(level_defs.len());
@@ -512,7 +548,7 @@ fn project_datum_callouts(camera: &OrbitCamera, vp_w: f64, vp_h: f64) -> DatumCa
             && ax >= 0.0
             && ax <= vp_w
         {
-            let clamped_tag_right = tx.clamp(92.0, (vp_w - 20.0).max(92.0));
+            let clamped_tag_right = tx.clamp(104.0, (vp_w - 20.0).max(104.0));
             levels.push(ProjectedLevelTag {
                 label,
                 anchor_x: ax,

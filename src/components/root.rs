@@ -7,8 +7,10 @@
 //!   Canvas + Collapsible `210px` Bottom Drawer | `288px` Right Inspector)
 //! - Bottom Status Bar (`28px`)
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use aecr_pig::{FamilyParamValue, SnapCandidate, SnapKind};
 use aecr_view::{FACE_MAX_Z, ProjectionMode, RenderMode};
 use dioxus_native::prelude::*;
 use dioxus_native::winit::event::{ElementState, WindowEvent};
@@ -74,7 +76,7 @@ pub struct StudioRootProps {
     /// Whether the 3D section box starts enabled (cut through Level 02).
     #[props(default)]
     pub initial_section_cut: bool,
-    /// Optional element name to select on launch (e.g. `"Beam B-204"` for FEA results).
+    /// Optional element name to select on launch (e.g. `"Beam B-201"` for FEA results).
     #[props(default)]
     pub initial_selected_name: Option<&'static str>,
     /// Whether to seed placed showcase families (Plaza Bench, Gable Roof, Straight Stair) and
@@ -114,7 +116,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     let init_result = use_hook(|| {
         AppState::with_rich_demo_scene()
             .map(|mut s| {
-                s.set_viewport_size(904, 756);
+                s.set_viewport_size(904, 728);
                 s.set_theme(initial_theme);
                 s.set_studio_view(initial_view);
                 s.set_command_palette_open(open_command_palette);
@@ -140,7 +142,15 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 if initial_tool != AuthoringTool::Select {
                     s.set_authoring_tool(initial_tool);
                     if seed_authoring_ghost {
-                        s.authoring.pending_start = Some([6.0, 0.0, 3.6]);
+                        s.authoring.pending_start = Some([6.0, 3.0, 3.6]);
+                        s.authoring.preview_cursor = Some([12.0, 3.0, 3.6]);
+                        s.authoring.last_snap = Some(SnapCandidate {
+                            kind: SnapKind::Midpoint,
+                            point: [12.0, 3.0, 3.6],
+                            distance_m: 0.0,
+                            source_node: None,
+                            secondary_node: None,
+                        });
                         s.bump_overlay_revision_pub();
                     }
                 }
@@ -155,15 +165,65 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 if seed_family_library_demo {
                     s.set_workspace_role(WorkspaceRole::Architecture);
                     s.authoring.snap_tolerance_m = 0.0;
+
+                    // Full-footprint 18.0 m x 12.0 m gable pitched roof (+0.6 m eaves/rake overhangs)
+                    // seated cleanly above the Roof Slab top (z = 11.02) to avoid Z-fighting.
+                    s.set_placement_level("Roof");
+                    s.set_placement_rotation_deg(0);
                     s.select_library_family("roof-gable-pitched", "25deg-metal");
-                    let _ = s.handle_viewport_world_click([3.0, 2.0, 11.02]);
+                    let mut roof_overrides = BTreeMap::new();
+                    roof_overrides.insert("width_m".to_owned(), FamilyParamValue::LengthM(18.0));
+                    roof_overrides.insert("depth_m".to_owned(), FamilyParamValue::LengthM(12.0));
+                    roof_overrides.insert("height_m".to_owned(), FamilyParamValue::LengthM(3.0));
+                    let _ = s.place_family_with_overrides(
+                        "roof-gable-pitched",
+                        "25deg-metal",
+                        [0.0, 0.0, 11.05],
+                        false,
+                        roof_overrides,
+                    );
+
+                    // Architectural concrete plaza paving aprons (z = -0.10..0.0) in front of the
+                    // building and beneath the East stair landing.
+                    let _ = s.create_box_solid(
+                        "Plaza Concrete Apron",
+                        [-0.30, -6.80, -0.10],
+                        [25.30, 6.50, 0.10],
+                    );
+                    let _ = s.create_box_solid(
+                        "East Stair Concrete Apron",
+                        [18.30, -0.30, -0.10],
+                        [6.70, 5.10, 0.10],
+                    );
+
+                    // Straight RC stair connected flush into the East edge of Level 02 Slab (X = 18.25,
+                    // Z = 3.60..3.82) centered in bay 4A-4B (Y = 2.40..3.60), landing on z = 0.0 apron.
+                    s.set_placement_level("Level 01");
                     s.select_library_family("stair-straight-rc", "1200-commercial");
-                    let _ = s.handle_viewport_world_click([13.8, 0.5, 0.25]);
+                    s.set_placement_rotation_deg(90);
+                    let mut stair_overrides = BTreeMap::new();
+                    stair_overrides.insert("height_m".to_owned(), FamilyParamValue::LengthM(3.82));
+                    let _ = s.place_family_with_overrides(
+                        "stair-straight-rc",
+                        "1200-commercial",
+                        [24.13, 2.40, 0.0],
+                        false,
+                        stair_overrides,
+                    );
+
+                    // Precast concrete plaza bench & raised-planter broadleaf shade tree seated on
+                    // the concrete plaza apron, clear of grid bubbles and right inspector divider.
+                    s.set_placement_rotation_deg(0);
                     s.select_library_family("furn-plaza-bench", "2200-backless");
-                    let _ = s.handle_viewport_world_click([10.5, -2.0, 0.0]);
+                    let _ = s.handle_viewport_world_click([8.2, -3.2, 0.0]);
+                    s.select_library_family("site-broadleaf-tree", "medium-6m");
+                    let _ = s.handle_viewport_world_click([19.95, -5.85, 0.0]);
+
                     s.authoring.snap_tolerance_m = DEFAULT_AUTHORING_SNAP_TOLERANCE_M;
                     s.select_node(None);
                     s.select_library_family("furn-plaza-bench", "2200-backless");
+                    s.set_placement_level("Level 01");
+                    s.authoring.preview_cursor = Some([4.5, -2.8, 0.0]);
                     s.set_browser_tab(BrowserTab::Library);
                     let _ = s.fit_view();
                 }
@@ -452,9 +512,10 @@ fn CenterTabBar() -> Element {
                     for (mode, label) in render_modes {
                         button {
                             key: "rm-{label}",
-                            class: seg_cls(render_mode == mode),
+                            class: seg_cls(!analysis_overlay && render_mode == mode),
                             onclick: move |_| {
                                 let mut app = state.write();
+                                app.set_analysis_overlay(false);
                                 app.set_render_mode(mode);
                                 sync_bridge(&bridge.read(), &app);
                             },

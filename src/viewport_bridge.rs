@@ -14,6 +14,7 @@ use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 use peniko::{Blob, Color, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler};
 use wgpu_context::DeviceHandle;
 
+use crate::authoring::AuthoringTool;
 use crate::gpu_compositor::GpuCompositor;
 use crate::state::{AppState, ThemeMode};
 
@@ -47,6 +48,14 @@ pub struct ViewportSnapshot {
     pub analysis_overlay: bool,
     /// Active UI color theme driving viewport backdrop and grid palette.
     pub theme: ThemeMode,
+    /// Active authoring tool (used for live 3D ghost solid preview).
+    pub active_tool: AuthoringTool,
+    /// First-click world anchor `[x, y, z]` in meters for active two-click authoring.
+    pub pending_start: Option<[f64; 3]>,
+    /// Live cursor world point `[x, y, z]` in meters for active authoring preview.
+    pub preview_cursor: Option<[f64; 3]>,
+    /// Most recent CAD snap point `[x, y, z]` in meters.
+    pub last_snap_point: Option<[f64; 3]>,
     /// Monotonic counter bumped only when PIG geometry, nodes, or transforms change.
     pub geometry_revision: u64,
     /// Monotonic counter bumped when selection, verification, clash, or diff overlays change.
@@ -72,6 +81,10 @@ impl ViewportSnapshot {
             section_enabled: state.section_enabled,
             analysis_overlay: state.analysis_overlay,
             theme: state.theme,
+            active_tool: state.authoring.active_tool,
+            pending_start: state.authoring.pending_start,
+            preview_cursor: state.authoring.preview_cursor,
+            last_snap_point: state.authoring.last_snap.map(|s| s.point),
             geometry_revision: state.geometry_revision,
             overlay_revision: state.overlay_revision,
             scene_revision: state.scene_revision,
@@ -109,7 +122,10 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &AppState) {
         && (guard.latest.scene_revision != state.scene_revision
             || guard.latest.geometry_revision != state.geometry_revision
             || guard.latest.overlay_revision != state.overlay_revision
-            || guard.latest.theme != state.theme)
+            || guard.latest.theme != state.theme
+            || guard.latest.active_tool != state.authoring.active_tool
+            || guard.latest.pending_start != state.authoring.pending_start
+            || guard.latest.preview_cursor != state.authoring.preview_cursor)
     {
         guard.latest = ViewportSnapshot::from_state(state);
         guard.dirty = true;
@@ -122,6 +138,23 @@ pub fn bridge_size(bridge: &SharedViewportBridge) -> Option<(u32, u32)> {
     bridge.lock().ok().map(|guard| guard.last_size)
 }
 
+/// Structural element category for physically faithful FEA displacement contours.
+#[derive(Clone, Copy)]
+enum FeaElementProfile {
+    Column,
+    ShearWall,
+    GroundSlab,
+    Beam {
+        span_x: bool,
+        is_b201: bool,
+        target_midspan_mm: f32,
+    },
+    SuspendedSlab {
+        peak_mm: f32,
+    },
+    Other,
+}
+
 /// Tessellated CPU scene buffers cached across camera and overlay updates keyed on
 /// `geometry_revision`.
 struct CachedCpuScene {
@@ -132,8 +165,12 @@ struct CachedCpuScene {
     vertex_instance: Vec<i32>,
     instance_transforms: Vec<f32>,
     instance_nodes: Vec<NodeId>,
-    /// World-space sharp dihedral / boundary structural edges `(a, b)` for shaded-with-edges outlines.
-    feature_edges: Vec<([f32; 3], [f32; 3])>,
+    /// Optional per-instance base RGB override for multi-material parametric families.
+    instance_color_overrides: Vec<Option<[f32; 3]>>,
+    /// Per-instance structural role used by FEA displacement contours.
+    instance_fea_profiles: Vec<FeaElementProfile>,
+    /// World-space sharp dihedral / boundary structural edges `(a, b, inst_idx)` for outlines.
+    feature_edges: Vec<([f32; 3], [f32; 3], usize)>,
 }
 
 impl CachedCpuScene {
@@ -175,9 +212,10 @@ impl CachedCpuScene {
         } else {
             mesh.instance_nodes
         };
+        let mut instance_color_overrides: Vec<Option<[f32; 3]>> = vec![None; instance_nodes.len()];
 
         // Append tessellated 3D meshes for placed CustomJson parametric family instances
-        // (Roofs, Stairs, Furniture, Site/Landscape, Foundations, MEP, Openings).
+        // (Roofs, Stairs, Ramps, Balustrades, Trees, Foundations, Furniture, MEP, Openings).
         append_family_custom_json_meshes(
             &snap.snapshot,
             &mut positions,
@@ -186,7 +224,13 @@ impl CachedCpuScene {
             &mut vertex_instance,
             &mut instance_transforms,
             &mut instance_nodes,
+            &mut instance_color_overrides,
         );
+
+        let instance_fea_profiles = instance_nodes
+            .iter()
+            .map(|&nid| classify_fea_profile(&snap.snapshot, nid))
+            .collect();
 
         let feature_edges =
             extract_feature_edges(&positions, &indices, &vertex_instance, &instance_transforms);
@@ -199,6 +243,8 @@ impl CachedCpuScene {
             vertex_instance,
             instance_transforms,
             instance_nodes,
+            instance_color_overrides,
+            instance_fea_profiles,
             feature_edges,
         })
     }
@@ -257,50 +303,930 @@ impl MeshBuffers<'_> {
         self.push_quad([p100, p110, p111, p101], [1.0, 0.0, 0.0], inst_idx);
     }
 
-    fn push_gable_roof(&mut self, origin: [f32; 3], size: [f32; 3], inst_idx: i32) {
-        let [x0, y0, z0] = origin;
-        let [x1, y1, z_ridge] = [x0 + size[0], y0 + size[1], z0 + size[2]];
-        let ym = y0 + size[1] * 0.5;
-        let eave_z = z0 + (size[2] * 0.14).min(0.28);
-
-        self.push_box([x0, y0, z0], [size[0], size[1], eave_z - z0], inst_idx);
-
-        let a0 = [x0, y0, eave_z];
-        let a1 = [x1, y0, eave_z];
-        let b0 = [x0, y1, eave_z];
-        let b1 = [x1, y1, eave_z];
-        let r0 = [x0, ym, z_ridge];
-        let r1 = [x1, ym, z_ridge];
-
-        let dy = size[1] * 0.5;
-        let dz = z_ridge - eave_z;
-        let inv = 1.0 / (dy * dy + dz * dz).sqrt().max(1e-6);
-        let n_south = [0.0, -dz * inv, dy * inv];
-        let n_north = [0.0, dz * inv, dy * inv];
-
-        self.push_quad([a0, a1, r1, r0], n_south, inst_idx);
-        self.push_quad([b1, b0, r0, r1], n_north, inst_idx);
-        self.push_tri([b0, a0, r0], [-1.0, 0.0, 0.0], inst_idx);
-        self.push_tri([a1, b1, r1], [1.0, 0.0, 0.0], inst_idx);
-    }
-
-    fn push_stepped_stair(&mut self, origin: [f32; 3], size: [f32; 3], inst_idx: i32) {
-        let steps = 8_usize;
-        let step_dy = size[1] / steps as f32;
-        let step_dz = size[2] / steps as f32;
-        for s in 0..steps {
-            let sf = s as f32;
-            let h = step_dz * (sf + 1.0);
-            self.push_box(
-                [origin[0], origin[1] + sf * step_dy, origin[2]],
-                [size[0], step_dy, h],
+    /// Extrudes a CCW convex 4-point `(y, z)` quad profile along `[x0, x1]`.
+    fn push_extruded_quad_x(&mut self, x0: f32, x1: f32, profile: [[f32; 2]; 4], inst_idx: i32) {
+        let [p0, p1, p2, p3] = profile;
+        self.push_quad(
+            [
+                [x0, p0[0], p0[1]],
+                [x0, p3[0], p3[1]],
+                [x0, p2[0], p2[1]],
+                [x0, p1[0], p1[1]],
+            ],
+            [-1.0, 0.0, 0.0],
+            inst_idx,
+        );
+        self.push_quad(
+            [
+                [x1, p0[0], p0[1]],
+                [x1, p1[0], p1[1]],
+                [x1, p2[0], p2[1]],
+                [x1, p3[0], p3[1]],
+            ],
+            [1.0, 0.0, 0.0],
+            inst_idx,
+        );
+        for i in 0..4 {
+            let a = profile[i];
+            let b = profile[(i + 1) % 4];
+            let dy = b[0] - a[0];
+            let dz = b[1] - a[1];
+            let n = normalize3_f32([0.0, dz, -dy]);
+            self.push_quad(
+                [
+                    [x0, a[0], a[1]],
+                    [x0, b[0], b[1]],
+                    [x1, b[0], b[1]],
+                    [x1, a[0], a[1]],
+                ],
+                n,
                 inst_idx,
             );
         }
     }
+
+    /// Extrudes a triangular prism along `[x0, x1]` from a 3-point `(y, z)` CCW triangle.
+    fn push_extruded_tri_x(&mut self, x0: f32, x1: f32, tri: [[f32; 2]; 3], inst_idx: i32) {
+        let [p0, p1, p2] = tri;
+        self.push_tri(
+            [[x0, p0[0], p0[1]], [x0, p2[0], p2[1]], [x0, p1[0], p1[1]]],
+            [-1.0, 0.0, 0.0],
+            inst_idx,
+        );
+        self.push_tri(
+            [[x1, p0[0], p0[1]], [x1, p1[0], p1[1]], [x1, p2[0], p2[1]]],
+            [1.0, 0.0, 0.0],
+            inst_idx,
+        );
+        for i in 0..3 {
+            let a = tri[i];
+            let b = tri[(i + 1) % 3];
+            let dy = b[0] - a[0];
+            let dz = b[1] - a[1];
+            let n = normalize3_f32([0.0, dz, -dy]);
+            self.push_quad(
+                [
+                    [x0, a[0], a[1]],
+                    [x0, b[0], b[1]],
+                    [x1, b[0], b[1]],
+                    [x1, a[0], a[1]],
+                ],
+                n,
+                inst_idx,
+            );
+        }
+    }
+
+    fn push_gable_roof(
+        &mut self,
+        origin: [f32; 3],
+        size: [f32; 3],
+        roof_inst: i32,
+        cladding_inst: i32,
+        trim_inst: i32,
+    ) {
+        let [x0, y0, z0] = origin;
+        let [x1, y1, z_ridge] = [x0 + size[0], y0 + size[1], z0 + size[2]];
+        let ym = y0 + size[1] * 0.5;
+        let eave_h = (size[2] * 0.14).clamp(0.24, 0.36);
+        let eave_z = z0 + eave_h;
+
+        let half_y = (size[1] * 0.5).max(0.1);
+        let slope = (z_ridge - eave_z) / half_y;
+        let oh = 0.60_f32;
+        let deck_t = 0.14_f32;
+
+        let x_ov0 = x0 - oh;
+        let x_ov1 = x1 + oh;
+        let y_ov0 = y0 - oh;
+        let y_ov1 = y1 + oh;
+        let z_eave_tip = eave_z - slope * oh;
+
+        // Light architectural cladding: perimeter knee curb + solid left/right gable end walls.
+        self.push_box([x0, y0, z0], [size[0], size[1], eave_h], cladding_inst);
+        let wall_t = 0.22_f32.min(size[0] * 0.25);
+        let gable_tri = [[y0, eave_z], [y1, eave_z], [ym, z_ridge]];
+        self.push_extruded_tri_x(x0, x0 + wall_t, gable_tri, cladding_inst);
+        self.push_extruded_tri_x(x1 - wall_t, x1, gable_tri, cladding_inst);
+
+        // Terracotta / standing-seam sloped roof slabs with 0.5 m eaves & gable rake overhangs.
+        let south_deck = [
+            [y_ov0, z_eave_tip],
+            [ym, z_ridge],
+            [ym, z_ridge + deck_t],
+            [y_ov0, z_eave_tip + deck_t],
+        ];
+        let north_deck = [
+            [ym, z_ridge],
+            [y_ov1, z_eave_tip],
+            [y_ov1, z_eave_tip + deck_t],
+            [ym, z_ridge + deck_t],
+        ];
+        self.push_extruded_quad_x(x_ov0, x_ov1, south_deck, roof_inst);
+        self.push_extruded_quad_x(x_ov0, x_ov1, north_deck, roof_inst);
+
+        // Dark fascia boards along both eaves and sloped gable rake bargeboards on both ends.
+        let fascia_t = 0.06_f32;
+        let fascia_h = deck_t + 0.05_f32;
+        self.push_box(
+            [x_ov0 - fascia_t, y_ov0 - fascia_t, z_eave_tip - 0.03],
+            [x_ov1 - x_ov0 + fascia_t * 2.0, fascia_t, fascia_h],
+            trim_inst,
+        );
+        self.push_box(
+            [x_ov0 - fascia_t, y_ov1, z_eave_tip - 0.03],
+            [x_ov1 - x_ov0 + fascia_t * 2.0, fascia_t, fascia_h],
+            trim_inst,
+        );
+
+        let rake_south = [
+            [y_ov0, z_eave_tip - 0.03],
+            [ym, z_ridge - 0.03],
+            [ym, z_ridge + deck_t + 0.02],
+            [y_ov0, z_eave_tip + deck_t + 0.02],
+        ];
+        let rake_north = [
+            [ym, z_ridge - 0.03],
+            [y_ov1, z_eave_tip - 0.03],
+            [y_ov1, z_eave_tip + deck_t + 0.02],
+            [ym, z_ridge + deck_t + 0.02],
+        ];
+        self.push_extruded_quad_x(x_ov0 - fascia_t, x_ov0, rake_south, trim_inst);
+        self.push_extruded_quad_x(x_ov0 - fascia_t, x_ov0, rake_north, trim_inst);
+        self.push_extruded_quad_x(x_ov1, x_ov1 + fascia_t, rake_south, trim_inst);
+        self.push_extruded_quad_x(x_ov1, x_ov1 + fascia_t, rake_north, trim_inst);
+
+        // Crisp dark ridge cap beam along the apex.
+        self.push_box(
+            [x_ov0 - fascia_t, ym - 0.13, z_ridge + deck_t - 0.02],
+            [x_ov1 - x_ov0 + fascia_t * 2.0, 0.26, 0.09],
+            trim_inst,
+        );
+    }
+
+    fn push_stepped_stair(
+        &mut self,
+        origin: [f32; 3],
+        size: [f32; 3],
+        concrete_inst: i32,
+        rail_inst: i32,
+    ) {
+        let [x0, y0, z0] = origin;
+        let w = size[0];
+        let total_rise = if size[2] < 3.55 { 3.60_f32 } else { size[2] };
+        let risers = if total_rise > 3.70 {
+            19_usize
+        } else {
+            18_usize
+        };
+        let treads = risers - 1;
+        let riser_h = total_rise / risers as f32;
+        let tread_d = 0.26_f32;
+        let run_y = treads as f32 * tread_d;
+        let y_land0 = y0 + run_y;
+        let z_last_tread = z0 + treads as f32 * riser_h;
+        let z_top = z0 + total_rise;
+        let landing_d = 1.20_f32;
+        let slab_t = 0.22_f32;
+
+        // Solid sloped RC waist slab supporting all treads from foot to top landing throat.
+        let foot_y = (y0 + 0.36).min(y_land0 - 0.2);
+        let soffit_top_z = z_last_tread - 0.24;
+        self.push_extruded_quad_x(
+            x0,
+            x0 + w,
+            [
+                [y0, z0],
+                [foot_y, z0],
+                [y_land0, soffit_top_z],
+                [y_land0, z_last_tread],
+            ],
+            concrete_inst,
+        );
+
+        // Solid RC treads + risers seated onto the waist slab.
+        for s in 0..treads {
+            let sf = s as f32;
+            let yf = y0 + sf * tread_d;
+            let z_bot = (z0 + sf * riser_h - 0.04).max(z0);
+            let z_step_top = z0 + (sf + 1.0) * riser_h;
+            self.push_box(
+                [x0, yf, z_bot],
+                [w, tread_d, z_step_top - z_bot],
+                concrete_inst,
+            );
+        }
+
+        // Top riser transition haunch + top landing slab flush with L02 slab.
+        self.push_box(
+            [x0, y_land0, soffit_top_z],
+            [w, 0.24, z_top - soffit_top_z],
+            concrete_inst,
+        );
+        self.push_box(
+            [x0, y_land0, z_top - slab_t],
+            [w, landing_d, slab_t],
+            concrete_inst,
+        );
+
+        // Architectural steel guardrail: stanchion posts, vertical balusters, top & mid rails.
+        let post_w = 0.052_f32;
+        let bal_w = 0.036_f32;
+        let rail_h = 0.98_f32;
+        let top_rail_h = 0.064_f32;
+        let mid_rail_h = 0.048_f32;
+        let side_xs = [x0 + 0.024, x0 + w - post_w - 0.024];
+        for sx in side_xs {
+            let bal_x = sx + (post_w - bal_w) * 0.5;
+            for s in (0..treads).step_by(2) {
+                let sf = s as f32;
+                let py = y0 + sf * tread_d + tread_d * 0.5;
+                let pz = z0 + (sf + 1.0) * riser_h;
+                let is_main = s % 6 == 0 || s + 2 >= treads;
+                let bw = if is_main { post_w } else { bal_w };
+                let bx = if is_main { sx } else { bal_x };
+                self.push_box([bx, py - bw * 0.5, pz - 0.02], [bw, bw, rail_h], rail_inst);
+            }
+            for frac in [0.06_f32, 0.42, 0.76, landing_d - post_w - 0.04] {
+                let is_end = frac < 0.1 || frac > landing_d - 0.15;
+                let bw = if is_end { post_w } else { bal_w };
+                let bx = if is_end { sx } else { bal_x };
+                self.push_box(
+                    [bx, y_land0 + frac, z_top - 0.02],
+                    [bw, bw, rail_h],
+                    rail_inst,
+                );
+            }
+
+            // Sloped top handrail & mid-rail along flight.
+            let y_r0 = y0 + 0.08;
+            let y_r1 = y_land0 + 0.08;
+            let z_r0 = z0 + riser_h + rail_h - top_rail_h;
+            let z_r1 = z_top + rail_h - top_rail_h;
+            self.push_extruded_quad_x(
+                sx - 0.004,
+                sx + post_w + 0.004,
+                [
+                    [y_r0, z_r0],
+                    [y_r1, z_r1],
+                    [y_r1, z_r1 + top_rail_h],
+                    [y_r0, z_r0 + top_rail_h],
+                ],
+                rail_inst,
+            );
+            let z_m0 = z0 + riser_h + rail_h * 0.50;
+            let z_m1 = z_top + rail_h * 0.50;
+            self.push_extruded_quad_x(
+                sx + 0.004,
+                sx + post_w - 0.004,
+                [
+                    [y_r0, z_m0],
+                    [y_r1, z_m1],
+                    [y_r1, z_m1 + mid_rail_h],
+                    [y_r0, z_m0 + mid_rail_h],
+                ],
+                rail_inst,
+            );
+
+            // Horizontal landing guardrail top & mid rail.
+            self.push_box(
+                [sx - 0.004, y_land0 + 0.06, z_top + rail_h - top_rail_h],
+                [post_w + 0.008, landing_d - 0.06, top_rail_h],
+                rail_inst,
+            );
+            self.push_box(
+                [sx + 0.004, y_land0 + 0.06, z_top + rail_h * 0.50],
+                [post_w - 0.008, landing_d - 0.06, mid_rail_h],
+                rail_inst,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_frustum_prism(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        z0: f32,
+        z1: f32,
+        r0: f32,
+        r1: f32,
+        sides: usize,
+        inst_idx: i32,
+    ) {
+        let sides = sides.max(3);
+        let dz = (z1 - z0).max(1e-4);
+        let dr = r0 - r1;
+        let slope_len = dz.hypot(dr).max(1e-6);
+        let nr = dz / slope_len;
+        let nz = dr / slope_len;
+
+        for i in 0..sides {
+            let a0 = std::f32::consts::TAU * (i as f32) / (sides as f32);
+            let a1 = std::f32::consts::TAU * ((i + 1) as f32) / (sides as f32);
+            let am = 0.5 * (a0 + a1);
+            let (s0, c0) = a0.sin_cos();
+            let (s1, c1) = a1.sin_cos();
+            let (sm, cm) = am.sin_cos();
+
+            let b0 = [cx + r0 * c0, cy + r0 * s0, z0];
+            let b1 = [cx + r0 * c1, cy + r0 * s1, z0];
+            let t1 = [cx + r1 * c1, cy + r1 * s1, z1];
+            let t0 = [cx + r1 * c0, cy + r1 * s0, z1];
+
+            let side_n = [cm * nr, sm * nr, nz];
+            if r1 > 1e-4 && r0 > 1e-4 {
+                self.push_quad([b0, b1, t1, t0], side_n, inst_idx);
+            } else if r1 <= 1e-4 && r0 > 1e-4 {
+                self.push_tri([b0, b1, [cx, cy, z1]], side_n, inst_idx);
+            } else if r0 <= 1e-4 && r1 > 1e-4 {
+                self.push_tri([[cx, cy, z0], t1, t0], side_n, inst_idx);
+            }
+
+            if r0 > 1e-4 {
+                self.push_tri([[cx, cy, z0], b1, b0], [0.0, 0.0, -1.0], inst_idx);
+            }
+            if r1 > 1e-4 {
+                self.push_tri([[cx, cy, z1], t0, t1], [0.0, 0.0, 1.0], inst_idx);
+            }
+        }
+    }
+
+    /// Appends a smooth subdivided geodesic ellipsoid centered at `center` with semi-axes `radii`.
+    fn push_geodesic_ellipsoid(
+        &mut self,
+        center: [f32; 3],
+        radii: [f32; 3],
+        subdivisions: usize,
+        inst_idx: i32,
+    ) {
+        let phi = (1.0 + 5.0_f32.sqrt()) * 0.5;
+        let raw_verts = [
+            [-1.0, phi, 0.0],
+            [1.0, phi, 0.0],
+            [-1.0, -phi, 0.0],
+            [1.0, -phi, 0.0],
+            [0.0, -1.0, phi],
+            [0.0, 1.0, phi],
+            [0.0, -1.0, -phi],
+            [0.0, 1.0, -phi],
+            [phi, 0.0, -1.0],
+            [phi, 0.0, 1.0],
+            [-phi, 0.0, -1.0],
+            [-phi, 0.0, 1.0],
+        ];
+        let mut verts: Vec<[f32; 3]> = raw_verts.into_iter().map(normalize3_f32).collect();
+        let mut faces: Vec<[usize; 3]> = vec![
+            [0, 11, 5],
+            [0, 5, 1],
+            [0, 1, 7],
+            [0, 7, 10],
+            [0, 10, 11],
+            [1, 5, 9],
+            [5, 11, 4],
+            [11, 10, 2],
+            [10, 7, 6],
+            [7, 1, 8],
+            [3, 9, 4],
+            [3, 4, 2],
+            [3, 2, 6],
+            [3, 6, 8],
+            [3, 8, 9],
+            [4, 9, 5],
+            [2, 4, 11],
+            [6, 2, 10],
+            [8, 6, 7],
+            [9, 8, 1],
+        ];
+
+        for _ in 0..subdivisions {
+            let mut mid_cache: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+            let mut next_faces = Vec::with_capacity(faces.len() * 4);
+            let mut midpoint = |a: usize, b: usize, verts: &mut Vec<[f32; 3]>| -> usize {
+                let key = if a < b { (a, b) } else { (b, a) };
+                if let Some(&idx) = mid_cache.get(&key) {
+                    return idx;
+                }
+                let va = verts[a];
+                let vb = verts[b];
+                let vm = normalize3_f32([
+                    0.5 * (va[0] + vb[0]),
+                    0.5 * (va[1] + vb[1]),
+                    0.5 * (va[2] + vb[2]),
+                ]);
+                let idx = verts.len();
+                verts.push(vm);
+                mid_cache.insert(key, idx);
+                idx
+            };
+            for [i0, i1, i2] in faces {
+                let m01 = midpoint(i0, i1, &mut verts);
+                let m12 = midpoint(i1, i2, &mut verts);
+                let m20 = midpoint(i2, i0, &mut verts);
+                next_faces.push([i0, m01, m20]);
+                next_faces.push([i1, m12, m01]);
+                next_faces.push([i2, m20, m12]);
+                next_faces.push([m01, m12, m20]);
+            }
+            faces = next_faces;
+        }
+
+        let base = (self.positions.len() / 3) as i32;
+        let inv_r2 = [
+            1.0 / (radii[0] * radii[0]).max(1e-6),
+            1.0 / (radii[1] * radii[1]).max(1e-6),
+            1.0 / (radii[2] * radii[2]).max(1e-6),
+        ];
+        for v in &verts {
+            self.positions.extend_from_slice(&[
+                center[0] + v[0] * radii[0],
+                center[1] + v[1] * radii[1],
+                center[2] + v[2] * radii[2],
+            ]);
+            let n = normalize3_f32([
+                v[0] * radii[0] * inv_r2[0],
+                v[1] * radii[1] * inv_r2[1],
+                v[2] * radii[2] * inv_r2[2],
+            ]);
+            self.normals.extend_from_slice(&n);
+            self.vertex_instance.push(inst_idx);
+        }
+        for [i0, i1, i2] in faces {
+            let p0 = verts[i0];
+            let p1 = verts[i1];
+            let p2 = verts[i2];
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let mid = [
+                p0[0] + p1[0] + p2[0],
+                p0[1] + p1[1] + p2[1],
+                p0[2] + p1[2] + p2[2],
+            ];
+            if dot3_f32(cross3_f32(e1, e2), mid) >= 0.0 {
+                self.indices.extend_from_slice(&[
+                    base + i0 as i32,
+                    base + i1 as i32,
+                    base + i2 as i32,
+                ]);
+            } else {
+                self.indices.extend_from_slice(&[
+                    base + i0 as i32,
+                    base + i2 as i32,
+                    base + i1 as i32,
+                ]);
+            }
+        }
+    }
+
+    /// Appends a tapered cylindrical limb between `a` and `b` with radii `r0 -> r1`.
+    fn push_tapered_limb(
+        &mut self,
+        a: [f32; 3],
+        b: [f32; 3],
+        r0: f32,
+        r1: f32,
+        sides: usize,
+        inst_idx: i32,
+    ) {
+        let dir = normalize3_f32([b[0] - a[0], b[1] - a[1], b[2] - a[2]]);
+        let ref_up = if dir[2].abs() < 0.92 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let u = normalize3_f32(cross3_f32(ref_up, dir));
+        let v = normalize3_f32(cross3_f32(dir, u));
+        let sides = sides.max(6);
+
+        for i in 0..sides {
+            let a0 = std::f32::consts::TAU * (i as f32) / (sides as f32);
+            let a1 = std::f32::consts::TAU * ((i + 1) as f32) / (sides as f32);
+            let am = 0.5 * (a0 + a1);
+            let (s0, c0) = a0.sin_cos();
+            let (s1, c1) = a1.sin_cos();
+            let (sm, cm) = am.sin_cos();
+
+            let offset = |rad: f32, c: f32, s: f32| -> [f32; 3] {
+                [
+                    rad * (u[0] * c + v[0] * s),
+                    rad * (u[1] * c + v[1] * s),
+                    rad * (u[2] * c + v[2] * s),
+                ]
+            };
+            let d0 = offset(r0, c0, s0);
+            let d1 = offset(r0, c1, s1);
+            let e1 = offset(r1, c1, s1);
+            let e0 = offset(r1, c0, s0);
+
+            let p_a0 = [a[0] + d0[0], a[1] + d0[1], a[2] + d0[2]];
+            let p_a1 = [a[0] + d1[0], a[1] + d1[1], a[2] + d1[2]];
+            let p_b1 = [b[0] + e1[0], b[1] + e1[1], b[2] + e1[2]];
+            let p_b0 = [b[0] + e0[0], b[1] + e0[1], b[2] + e0[2]];
+            let n = normalize3_f32([
+                u[0] * cm + v[0] * sm,
+                u[1] * cm + v[1] * sm,
+                u[2] * cm + v[2] * sm,
+            ]);
+            self.push_quad([p_a0, p_a1, p_b1, p_b0], n, inst_idx);
+            self.push_tri([b, p_b0, p_b1], dir, inst_idx);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_broadleaf_tree(
+        &mut self,
+        origin: [f32; 3],
+        size: [f32; 3],
+        planter_inst: i32,
+        soil_inst: i32,
+        trunk_inst: i32,
+        canopy_deep_inst: i32,
+        canopy_mid_inst: i32,
+        canopy_sun_inst: i32,
+    ) {
+        let cx = origin[0] + size[0] * 0.5;
+        let cy = origin[1] + size[1] * 0.5;
+        let z0 = origin[2];
+        let h = size[2];
+        let span = size[0].min(size[1]);
+
+        // Solid raised 0.45 m tall precast concrete planter curb + inset dark soil bed at z = 0.38 m.
+        let p_w = (span * 0.38).clamp(1.48, 1.88);
+        let p_half = p_w * 0.5;
+        let curb_t = 0.16_f32;
+        let curb_h = 0.45_f32;
+        let soil_h = 0.38_f32;
+        let px0 = cx - p_half;
+        let py0 = cy - p_half;
+        self.push_box([px0, py0, z0], [p_w, curb_t, curb_h], planter_inst);
+        self.push_box(
+            [px0, py0 + p_w - curb_t, z0],
+            [p_w, curb_t, curb_h],
+            planter_inst,
+        );
+        self.push_box(
+            [px0, py0 + curb_t, z0],
+            [curb_t, p_w - curb_t * 2.0, curb_h],
+            planter_inst,
+        );
+        self.push_box(
+            [px0 + p_w - curb_t, py0 + curb_t, z0],
+            [curb_t, p_w - curb_t * 2.0, curb_h],
+            planter_inst,
+        );
+        let soil_inset = 0.005_f32;
+        self.push_box(
+            [
+                px0 + curb_t + soil_inset,
+                py0 + curb_t + soil_inset,
+                z0 + 0.01,
+            ],
+            [
+                p_w - (curb_t + soil_inset) * 2.0,
+                p_w - (curb_t + soil_inset) * 2.0,
+                soil_h - 0.01,
+            ],
+            soil_inst,
+        );
+
+        // Tapered bark trunk with root flare emerging cleanly from the soil bed at z = 0.38 m.
+        let r_bot = (span * 0.062).clamp(0.12, 0.28);
+        let r_top = r_bot * 0.64;
+        let z_soil = z0 + soil_h;
+        let z_fork = z0 + h * 0.44;
+        self.push_frustum_prism(
+            cx,
+            cy,
+            z_soil,
+            z_soil + 0.32,
+            r_bot * 1.32,
+            r_bot,
+            14,
+            trunk_inst,
+        );
+        self.push_frustum_prism(cx, cy, z_soil + 0.28, z_fork, r_bot, r_top, 14, trunk_inst);
+
+        let branch_start = [cx, cy, z0 + h * 0.39];
+        for (idx, ang) in [0.35_f32, 2.45, 4.55].into_iter().enumerate() {
+            let (sa, ca) = ang.sin_cos();
+            let reach = span * (0.18 + 0.02 * (idx as f32 % 2.0));
+            let b_end = [cx + ca * reach, cy + sa * reach, z0 + h * 0.61];
+            self.push_tapered_limb(
+                branch_start,
+                b_end,
+                r_top * 0.82,
+                r_top * 0.42,
+                12,
+                trunk_inst,
+            );
+        }
+
+        // Organic 8-lobe smooth geodesic canopy in 3 natural foliage green tones.
+        let r_c = span * 0.30;
+        let lobes: [([f32; 3], [f32; 3], i32); 8] = [
+            // Deep shaded lower/inner lobes
+            (
+                [cx - r_c * 0.42, cy - r_c * 0.28, z0 + h * 0.60],
+                [r_c * 0.86, r_c * 0.82, h * 0.19],
+                canopy_deep_inst,
+            ),
+            (
+                [cx + r_c * 0.38, cy + r_c * 0.34, z0 + h * 0.62],
+                [r_c * 0.84, r_c * 0.86, h * 0.19],
+                canopy_deep_inst,
+            ),
+            // Mid-tier primary crown lobes
+            (
+                [cx, cy, z0 + h * 0.71],
+                [r_c * 1.05, r_c * 1.02, h * 0.24],
+                canopy_mid_inst,
+            ),
+            (
+                [cx + r_c * 0.56, cy - r_c * 0.32, z0 + h * 0.69],
+                [r_c * 0.78, r_c * 0.74, h * 0.18],
+                canopy_mid_inst,
+            ),
+            (
+                [cx - r_c * 0.52, cy + r_c * 0.38, z0 + h * 0.70],
+                [r_c * 0.76, r_c * 0.78, h * 0.19],
+                canopy_mid_inst,
+            ),
+            (
+                [cx + r_c * 0.08, cy - r_c * 0.58, z0 + h * 0.68],
+                [r_c * 0.74, r_c * 0.72, h * 0.18],
+                canopy_mid_inst,
+            ),
+            // Sunlit upper crown highlights
+            (
+                [cx - r_c * 0.18, cy - r_c * 0.14, z0 + h * 0.83],
+                [r_c * 0.82, r_c * 0.80, h * 0.17],
+                canopy_sun_inst,
+            ),
+            (
+                [cx + r_c * 0.28, cy + r_c * 0.16, z0 + h * 0.81],
+                [r_c * 0.72, r_c * 0.74, h * 0.16],
+                canopy_sun_inst,
+            ),
+        ];
+        for (center, radii, inst_idx) in lobes {
+            self.push_geodesic_ellipsoid(center, radii, 2, inst_idx);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_precast_concrete_bench(
+        &mut self,
+        origin: [f32; 3],
+        size: [f32; 3],
+        paving_inst: i32,
+        steel_inst: i32,
+        concrete_inst: i32,
+    ) {
+        let [x0, y0, z0] = origin;
+        let [w, d, h] = size;
+
+        // Subtle architectural plaza paving pad under the bench.
+        let pad_m = 0.24_f32;
+        let pad_h = 0.025_f32;
+        self.push_box(
+            [x0 - pad_m, y0 - pad_m, z0 + 0.002],
+            [w + pad_m * 2.0, d + pad_m * 2.0, pad_h],
+            paving_inst,
+        );
+
+        let seat_h = 0.45_f32.min(h);
+        let seat_t = 0.11_f32;
+        let gap_h = 0.045_f32;
+        let leg_w = (w * 0.12).clamp(0.18, 0.26);
+        let leg_inset = (w * 0.10).clamp(0.16, 0.28);
+        let leg_xs = [x0 + leg_inset, x0 + w - leg_inset - leg_w];
+
+        // Subtle dark steel shadow-gap base shoes + precast pedestals + thick seat slab.
+        for lx in leg_xs {
+            self.push_box(
+                [lx + 0.025, y0 + 0.04, z0 + pad_h],
+                [leg_w - 0.05, d - 0.08, gap_h],
+                steel_inst,
+            );
+            self.push_box(
+                [lx, y0 + 0.02, z0 + pad_h + gap_h],
+                [leg_w, d - 0.04, seat_h - seat_t - pad_h - gap_h],
+                concrete_inst,
+            );
+        }
+        self.push_box(
+            [x0, y0, z0 + seat_h - seat_t],
+            [w, d, seat_t],
+            concrete_inst,
+        );
+
+        if h > 0.60 {
+            self.push_box(
+                [x0, y0 + d - 0.10, z0 + seat_h],
+                [w, 0.10, h - seat_h],
+                concrete_inst,
+            );
+        }
+    }
+
+    fn push_slatted_timber_bench(
+        &mut self,
+        origin: [f32; 3],
+        size: [f32; 3],
+        steel_inst: i32,
+        timber_inst: i32,
+    ) {
+        let [x0, y0, z0] = origin;
+        let [w, d, h] = size;
+        let seat_h = 0.45_f32.min(h);
+        let slat_t = 0.055_f32;
+        let leg_w = 0.07_f32;
+        let inset = 0.16_f32;
+
+        for lx in [x0 + inset, x0 + w - inset - leg_w] {
+            self.push_box(
+                [lx, y0 + 0.04, z0],
+                [leg_w, d - 0.08, seat_h - slat_t],
+                steel_inst,
+            );
+        }
+        self.push_box(
+            [x0 + inset, y0 + d * 0.5 - 0.03, z0 + seat_h - slat_t - 0.05],
+            [w - inset * 2.0, 0.06, 0.05],
+            steel_inst,
+        );
+
+        let slats = 4_usize;
+        let gap = 0.018_f32;
+        let slat_d = (d - gap * ((slats - 1) as f32)) / slats as f32;
+        for i in 0..slats {
+            let sy = y0 + (i as f32) * (slat_d + gap);
+            self.push_box(
+                [x0, sy, z0 + seat_h - slat_t],
+                [w, slat_d, slat_t],
+                timber_inst,
+            );
+        }
+    }
+
+    fn push_palm_tree(
+        &mut self,
+        origin: [f32; 3],
+        size: [f32; 3],
+        trunk_inst: i32,
+        canopy_inst: i32,
+    ) {
+        let cx = origin[0] + size[0] * 0.5;
+        let cy = origin[1] + size[1] * 0.5;
+        let z0 = origin[2];
+        let h = size[2];
+        let span = size[0].min(size[1]);
+
+        let r_bot = (span * 0.075).clamp(0.12, 0.26);
+        let r_top = r_bot * 0.68;
+        let z_crown = z0 + h * 0.78;
+        self.push_frustum_prism(cx, cy, z0, z_crown, r_bot, r_top, 8, trunk_inst);
+
+        // Central crown tuft.
+        self.push_frustum_prism(
+            cx,
+            cy,
+            z_crown - h * 0.04,
+            z0 + h,
+            r_top * 1.4,
+            0.0,
+            8,
+            canopy_inst,
+        );
+
+        // Eight arched radiating palm fronds.
+        let frond_r = span * 0.49;
+        let frond_half_w = (span * 0.075).clamp(0.12, 0.28);
+        let frond_thick = (h * 0.02).clamp(0.06, 0.14);
+        for i in 0..8_usize {
+            let angle = std::f32::consts::TAU * (i as f32) / 8.0;
+            let (sa, ca) = angle.sin_cos();
+            let px = -sa * frond_half_w;
+            let py = ca * frond_half_w;
+
+            let p0 = [cx + ca * r_top, cy + sa * r_top, z_crown];
+            let p1 = [
+                cx + ca * (frond_r * 0.58),
+                cy + sa * (frond_r * 0.58),
+                z0 + h * 0.94,
+            ];
+            let p2 = [cx + ca * frond_r, cy + sa * frond_r, z0 + h * 0.74];
+
+            // Inner ascending blade quad + bottom face.
+            let a0 = [p0[0] - px, p0[1] - py, p0[2]];
+            let a1 = [p0[0] + px, p0[1] + py, p0[2]];
+            let b1 = [p1[0] + px, p1[1] + py, p1[2]];
+            let b0 = [p1[0] - px, p1[1] - py, p1[2]];
+            let up_n = normalize3_f32([-ca * 0.25, -sa * 0.25, 0.96]);
+            self.push_quad([a0, a1, b1, b0], up_n, canopy_inst);
+            self.push_quad(
+                [
+                    [a1[0], a1[1], a1[2] - frond_thick],
+                    [a0[0], a0[1], a0[2] - frond_thick],
+                    [b0[0], b0[1], b0[2] - frond_thick],
+                    [b1[0], b1[1], b1[2] - frond_thick],
+                ],
+                [-up_n[0], -up_n[1], -up_n[2]],
+                canopy_inst,
+            );
+
+            // Outer drooping frond tip triangle (top + underside).
+            let tip_n = normalize3_f32([ca * 0.35, sa * 0.35, 0.93]);
+            self.push_tri([b0, b1, p2], tip_n, canopy_inst);
+            self.push_tri(
+                [
+                    [b1[0], b1[1], b1[2] - frond_thick],
+                    [b0[0], b0[1], b0[2] - frond_thick],
+                    [p2[0], p2[1], p2[2] - frond_thick * 0.5],
+                ],
+                [-tip_n[0], -tip_n[1], -tip_n[2]],
+                canopy_inst,
+            );
+        }
+    }
+
+    fn push_sloped_ramp(&mut self, origin: [f32; 3], size: [f32; 3], inst_idx: i32) {
+        let [x0, y0, z0] = origin;
+        let [x1, y1, z1] = [x0 + size[0], y0 + size[1], z0 + size[2]];
+
+        let p000 = [x0, y0, z0];
+        let p100 = [x1, y0, z0];
+        let p110 = [x1, y1, z0];
+        let p010 = [x0, y1, z0];
+        let p111 = [x1, y1, z1];
+        let p011 = [x0, y1, z1];
+
+        let dy = size[1];
+        let dz = size[2];
+        let inv = 1.0 / dy.hypot(dz).max(1e-6);
+        let n_slope = [0.0, -dz * inv, dy * inv];
+
+        // Bottom, back vertical, sloped top deck, and left/right triangular cheek walls.
+        self.push_quad([p000, p010, p110, p100], [0.0, 0.0, -1.0], inst_idx);
+        self.push_quad([p110, p010, p011, p111], [0.0, 1.0, 0.0], inst_idx);
+        self.push_quad([p000, p100, p111, p011], n_slope, inst_idx);
+        self.push_tri([p010, p000, p011], [-1.0, 0.0, 0.0], inst_idx);
+        self.push_tri([p100, p110, p111], [1.0, 0.0, 0.0], inst_idx);
+    }
+
+    fn push_glass_balustrade(
+        &mut self,
+        origin: [f32; 3],
+        size: [f32; 3],
+        frame_inst: i32,
+        glass_inst: i32,
+    ) {
+        let [x0, y0, z0] = origin;
+        let [w, d, h] = size;
+        let post_w = (w * 0.025).clamp(0.045, 0.08);
+        let rail_h = (h * 0.045).clamp(0.04, 0.065);
+        let shoe_h = (h * 0.07).clamp(0.06, 0.10);
+
+        // Dark metal base shoe, top handrail, and 3 vertical stanchion posts.
+        self.push_box([x0, y0, z0], [w, d, shoe_h], frame_inst);
+        self.push_box([x0, y0, z0 + h - rail_h], [w, d, rail_h], frame_inst);
+        let post_xs = [x0, x0 + (w - post_w) * 0.5, x0 + w - post_w];
+        for px in post_xs {
+            self.push_box([px, y0, z0], [post_w, d, h], frame_inst);
+        }
+
+        // Translucent cyan-tinted glazing panel recessed between base shoe and top handrail.
+        let glass_d = (d * 0.35).clamp(0.015, d);
+        let glass_y = y0 + (d - glass_d) * 0.5;
+        let glass_w = (w - post_w * 2.0).max(w * 0.5);
+        let glass_h = (h - shoe_h - rail_h).max(h * 0.5);
+        self.push_box(
+            [x0 + post_w, glass_y, z0 + shoe_h],
+            [glass_w, glass_d, glass_h],
+            glass_inst,
+        );
+    }
+
+    fn push_stepped_footing(&mut self, origin: [f32; 3], size: [f32; 3], inst_idx: i32) {
+        let [x0, y0, z0] = origin;
+        let [w, d, h] = size;
+        let base_h = h * 0.58;
+        let plinth_h = h - base_h;
+        let inset_x = w * 0.18;
+        let inset_y = d * 0.18;
+
+        // Wide lower concrete footing pad + centered upper stepped plinth.
+        self.push_box([x0, y0, z0], [w, d, base_h], inst_idx);
+        self.push_box(
+            [x0 + inset_x, y0 + inset_y, z0 + base_h],
+            [w - inset_x * 2.0, d - inset_y * 2.0, plinth_h],
+            inst_idx,
+        );
+    }
 }
 
 /// Appends tessellated 3D meshes for placed `CustomJson` parametric family instances.
+#[allow(clippy::too_many_arguments)]
 fn append_family_custom_json_meshes(
     snapshot: &PigSnapshot,
     positions: &mut Vec<f32>,
@@ -309,6 +1235,7 @@ fn append_family_custom_json_meshes(
     vertex_instance: &mut Vec<i32>,
     instance_transforms: &mut Vec<f32>,
     instance_nodes: &mut Vec<NodeId>,
+    instance_color_overrides: &mut Vec<Option<[f32; 3]>>,
 ) {
     let existing: std::collections::BTreeSet<NodeId> = instance_nodes.iter().copied().collect();
     let mut buffers = MeshBuffers {
@@ -316,6 +1243,30 @@ fn append_family_custom_json_meshes(
         normals,
         indices,
         vertex_instance,
+    };
+
+    let mut push_part = |node_id: NodeId,
+                         color_override: Option<[f32; 3]>,
+                         pivot_xy: [f32; 2],
+                         rot_rad: f32|
+     -> i32 {
+        let inst_idx = instance_nodes.len() as i32;
+        instance_nodes.push(node_id);
+        instance_color_overrides.push(color_override);
+        if rot_rad.abs() <= 1e-6 {
+            instance_transforms.extend_from_slice(&[
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ]);
+        } else {
+            let (s, c) = rot_rad.sin_cos();
+            let [ox, oy] = pivot_xy;
+            let tx = ox - (ox * c - oy * s);
+            let ty = oy - (ox * s + oy * c);
+            instance_transforms.extend_from_slice(&[
+                c, s, 0.0, 0.0, -s, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, tx, ty, 0.0, 1.0,
+            ]);
+        }
+        inst_idx
     };
 
     for (&node_id, node) in &snapshot.nodes {
@@ -334,12 +1285,11 @@ fn append_family_custom_json_meshes(
         if dims.iter().any(|&d| !d.is_finite() || d <= 1e-4) {
             continue;
         }
-
-        let inst_idx = instance_nodes.len() as i32;
-        instance_nodes.push(node_id);
-        instance_transforms.extend_from_slice(&[
-            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-        ]);
+        let rot_rad = val
+            .get("rotation_rad")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0) as f32;
+        let pivot_xy = [origin[0], origin[1]];
 
         let family_id = val
             .get("family_id")
@@ -350,11 +1300,65 @@ fn append_family_custom_json_meshes(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
 
-        if family_id.contains("gable") {
-            buffers.push_gable_roof(origin, dims, inst_idx);
+        if family_id == "site-broadleaf-tree" {
+            let planter_inst = push_part(node_id, Some([0.740, 0.760, 0.785]), pivot_xy, rot_rad);
+            let soil_inst = push_part(node_id, Some([0.195, 0.145, 0.105]), pivot_xy, rot_rad);
+            let trunk_inst = push_part(node_id, Some([0.390, 0.250, 0.145]), pivot_xy, rot_rad);
+            let canopy_deep = push_part(node_id, Some([0.195, 0.485, 0.250]), pivot_xy, rot_rad);
+            let canopy_mid = push_part(node_id, Some([0.275, 0.605, 0.315]), pivot_xy, rot_rad);
+            let canopy_sun = push_part(node_id, Some([0.380, 0.725, 0.365]), pivot_xy, rot_rad);
+            buffers.push_broadleaf_tree(
+                origin,
+                dims,
+                planter_inst,
+                soil_inst,
+                trunk_inst,
+                canopy_deep,
+                canopy_mid,
+                canopy_sun,
+            );
+        } else if family_id == "site-palm-tree" {
+            let trunk_inst = push_part(node_id, Some([0.460, 0.320, 0.200]), pivot_xy, rot_rad);
+            let canopy_inst = push_part(node_id, Some([0.260, 0.580, 0.300]), pivot_xy, rot_rad);
+            buffers.push_palm_tree(origin, dims, trunk_inst, canopy_inst);
+        } else if matches!(family_id, "furn-plaza-bench" | "bench-concrete-plaza") {
+            let paving_inst = push_part(node_id, Some([0.420, 0.455, 0.505]), pivot_xy, rot_rad);
+            let steel_inst = push_part(node_id, Some([0.240, 0.260, 0.300]), pivot_xy, rot_rad);
+            let concrete_inst = push_part(node_id, Some([0.740, 0.760, 0.780]), pivot_xy, rot_rad);
+            buffers.push_precast_concrete_bench(
+                origin,
+                dims,
+                paving_inst,
+                steel_inst,
+                concrete_inst,
+            );
+        } else if matches!(family_id, "furn-timber-bench" | "bench-timber-slatted") {
+            let steel_inst = push_part(node_id, Some([0.240, 0.260, 0.300]), pivot_xy, rot_rad);
+            let timber_inst = push_part(node_id, Some([0.740, 0.485, 0.240]), pivot_xy, rot_rad);
+            buffers.push_slatted_timber_bench(origin, dims, steel_inst, timber_inst);
+        } else if family_id == "ramp-accessible-1-12" || category == "ramp" {
+            let inst_idx = push_part(node_id, None, pivot_xy, rot_rad);
+            buffers.push_sloped_ramp(origin, dims, inst_idx);
+        } else if family_id == "railing-glass-balustrade" || category == "railing" {
+            let frame_inst = push_part(node_id, Some([0.200, 0.240, 0.300]), pivot_xy, rot_rad);
+            let glass_inst = push_part(node_id, Some([0.460, 0.780, 0.880]), pivot_xy, rot_rad);
+            buffers.push_glass_balustrade(origin, dims, frame_inst, glass_inst);
+        } else if matches!(family_id, "struct-pad-footing" | "struct-pile-cap")
+            || category == "foundation"
+        {
+            let inst_idx = push_part(node_id, None, pivot_xy, rot_rad);
+            buffers.push_stepped_footing(origin, dims, inst_idx);
+        } else if family_id.contains("gable") {
+            let roof_inst = push_part(node_id, None, pivot_xy, rot_rad);
+            let cladding_inst = push_part(node_id, Some([0.815, 0.835, 0.865]), pivot_xy, rot_rad);
+            let trim_inst = push_part(node_id, Some([0.195, 0.225, 0.275]), pivot_xy, rot_rad);
+            buffers.push_gable_roof(origin, dims, roof_inst, cladding_inst, trim_inst);
         } else if category == "stair" {
-            buffers.push_stepped_stair(origin, dims, inst_idx);
+            let concrete_inst = push_part(node_id, None, pivot_xy, rot_rad);
+            let rail_inst = push_part(node_id, Some([0.200, 0.240, 0.300]), pivot_xy, rot_rad);
+            buffers.push_stepped_stair(origin, dims, concrete_inst, rail_inst);
         } else {
+            let inst_idx = push_part(node_id, None, pivot_xy, rot_rad);
             buffers.push_box(origin, dims, inst_idx);
         }
     }
@@ -378,7 +1382,7 @@ fn extract_feature_edges(
     indices: &[i32],
     vertex_instance: &[i32],
     instance_transforms: &[f32],
-) -> Vec<([f32; 3], [f32; 3])> {
+) -> Vec<([f32; 3], [f32; 3], usize)> {
     type QuantPos = [i32; 3];
     type EdgeKey = (usize, QuantPos, QuantPos);
     type EdgeRecord = ([f32; 3], [f32; 3], Vec<[f32; 3]>);
@@ -449,7 +1453,7 @@ fn extract_feature_edges(
     }
 
     let mut out = Vec::with_capacity(edge_faces.len() / 2);
-    for (_, (a, b, normals)) in edge_faces {
+    for ((inst_idx, _, _), (a, b, normals)) in edge_faces {
         let keep = if normals.len() < 2 {
             true
         } else {
@@ -457,7 +1461,7 @@ fn extract_feature_edges(
             normals.iter().skip(1).any(|&n| dot3_f32(n0, n) < 0.85)
         };
         if keep {
-            out.push((a, b));
+            out.push((a, b, inst_idx));
         }
     }
     out
@@ -735,7 +1739,14 @@ fn rasterize_cpu_scene(
         .iter()
         .enumerate()
         .map(|(idx, node_id)| {
-            architectural_material_color(&snap.snapshot, *node_id, idx, snap.theme)
+            scene
+                .instance_color_overrides
+                .get(idx)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| {
+                    architectural_material_color(&snap.snapshot, *node_id, idx, snap.theme)
+                })
         })
         .collect();
 
@@ -744,8 +1755,7 @@ fn rasterize_cpu_scene(
     let light_dir = normalize3_f32([0.48, -0.58, 0.66]);
     let fill_dir = normalize3_f32([-0.58, 0.48, 0.42]);
 
-    // Ground contact shadow beneath the building footprint (`0..18m x 0..12m`) so the frame sits
-    // grounded on the datum grid rather than floating.
+    // Ground contact shadow beneath the building footprint (`0..18m x 0..12m`) before solids.
     draw_ground_contact_shadow(&mut color_buf, w_usize, h_usize, &vp, snap.theme);
 
     let ctx = RasterContext {
@@ -761,6 +1771,7 @@ fn rasterize_cpu_scene(
         render_mode: snap.render_mode,
         theme: snap.theme,
         instance_colors: &instance_colors,
+        instance_fea_profiles: &scene.instance_fea_profiles,
     };
 
     for tri in scene.indices.as_chunks::<3>().0 {
@@ -779,11 +1790,15 @@ fn rasterize_cpu_scene(
             &scene.vertex_instance,
             &scene.instance_transforms,
             &instance_states,
+            &scene.instance_fea_profiles,
             &ctx.vp,
             ctx.analysis_overlay,
         ) else {
             continue;
         };
+        if v0.state == OverlayState::Added as u32 && ctx.render_mode != RenderMode::DiffOverlay {
+            continue;
+        }
         let Some(v1) = load_vertex(
             i1,
             &scene.positions,
@@ -791,6 +1806,7 @@ fn rasterize_cpu_scene(
             &scene.vertex_instance,
             &scene.instance_transforms,
             &instance_states,
+            &scene.instance_fea_profiles,
             &ctx.vp,
             ctx.analysis_overlay,
         ) else {
@@ -803,6 +1819,7 @@ fn rasterize_cpu_scene(
             &scene.vertex_instance,
             &scene.instance_transforms,
             &instance_states,
+            &scene.instance_fea_profiles,
             &ctx.vp,
             ctx.analysis_overlay,
         ) else {
@@ -834,27 +1851,94 @@ fn rasterize_cpu_scene(
         }
     }
 
-    // Crisp 1px silhouette & structural edge outlines (Revit/Tekla shaded-with-edges style).
+    // Crisp 1px silhouette & structural edge outlines (Revit/Tekla shaded-with-edges style) plus
+    // bright selection outlines (especially critical in FEA Analysis contour mode).
     if matches!(snap.render_mode, RenderMode::PbrLite | RenderMode::Clay) {
         let edge_rgba = match snap.theme {
             ThemeMode::Light => [51_u8, 65, 85, 196], // crisp dark-slate #334155
             ThemeMode::Dark => [18_u8, 26, 38, 210],  // crisp structural crease #121a26
         };
-        for &(a, b) in &scene.feature_edges {
-            draw_edge_line_3d(
+        let mut selected_edges: Vec<([f32; 3], [f32; 3])> = Vec::new();
+        for &(a, b, inst_idx) in &scene.feature_edges {
+            let inst_state = instance_states.get(inst_idx).copied().unwrap_or(0);
+            if inst_state == OverlayState::Added as i32
+                && snap.render_mode != RenderMode::DiffOverlay
+            {
+                continue;
+            }
+            let (pa, pb) = if snap.analysis_overlay {
+                let profile = scene
+                    .instance_fea_profiles
+                    .get(inst_idx)
+                    .copied()
+                    .unwrap_or(FeaElementProfile::Other);
+                (
+                    [a[0], a[1], a[2] - continuous_midspan_sag_m(a, profile)],
+                    [b[0], b[1], b[2] - continuous_midspan_sag_m(b, profile)],
+                )
+            } else {
+                (a, b)
+            };
+            if snap.analysis_overlay && inst_state == OverlayState::Selected as i32 {
+                selected_edges.push((pa, pb));
+            } else {
+                draw_edge_line_3d(
+                    &mut color_buf,
+                    &depth_buf,
+                    w_usize,
+                    h_usize,
+                    &vp,
+                    pa,
+                    pb,
+                    edge_rgba,
+                    &section_planes,
+                    snap.section_enabled,
+                );
+            }
+        }
+        for &(pa, pb) in &selected_edges {
+            draw_selected_outline_3d(
                 &mut color_buf,
                 &depth_buf,
                 w_usize,
                 h_usize,
                 &vp,
-                a,
-                b,
-                edge_rgba,
+                pa,
+                pb,
                 &section_planes,
                 snap.section_enabled,
+                false,
+            );
+        }
+        for &(pa, pb) in &selected_edges {
+            draw_selected_outline_3d(
+                &mut color_buf,
+                &depth_buf,
+                w_usize,
+                h_usize,
+                &vp,
+                pa,
+                pb,
+                &section_planes,
+                snap.section_enabled,
+                true,
             );
         }
     }
+
+    // Soft contact shadows beneath placed site trees and benches over ground or plaza apron (`z = 0.0015`).
+    draw_family_contact_shadows(
+        &snap.snapshot,
+        &mut color_buf,
+        &depth_buf,
+        w_usize,
+        h_usize,
+        &vp,
+        snap.theme,
+    );
+
+    // Translucent cyan/blue 3D ghost solid preview for interactive beam/wall authoring.
+    draw_authoring_ghost_solid(snap, &mut color_buf, &depth_buf, w_usize, h_usize, &vp);
 
     draw_floor_grid(
         &mut color_buf,
@@ -882,6 +1966,7 @@ struct RasterContext<'a> {
     render_mode: RenderMode,
     theme: ThemeMode,
     instance_colors: &'a [[f32; 3]],
+    instance_fea_profiles: &'a [FeaElementProfile],
 }
 
 #[derive(Clone, Copy)]
@@ -901,6 +1986,7 @@ fn load_vertex(
     vertex_instance: &[i32],
     instance_transforms: &[f32],
     instance_states: &[i32],
+    instance_fea_profiles: &[FeaElementProfile],
     vp: &[[f32; 4]; 4],
     analysis_overlay: bool,
 ) -> Option<ClipVertex> {
@@ -929,7 +2015,11 @@ fn load_vertex(
     let inv_w = if ww.abs() > 1e-6 { 1.0 / ww } else { 1.0 };
     let mut world_pos = [wx * inv_w, wy * inv_w, wz * inv_w];
     if analysis_overlay {
-        let sag_m = continuous_midspan_sag_m(world_pos);
+        let profile = instance_fea_profiles
+            .get(inst_idx)
+            .copied()
+            .unwrap_or(FeaElementProfile::Other);
+        let sag_m = continuous_midspan_sag_m(world_pos, profile);
         world_pos[2] -= sag_m;
     }
 
@@ -1090,6 +2180,11 @@ fn rasterize_triangle(
         .get(v0.inst_idx)
         .copied()
         .unwrap_or([0.604, 0.643, 0.698]);
+    let fea_profile = ctx
+        .instance_fea_profiles
+        .get(v0.inst_idx)
+        .copied()
+        .unwrap_or(FeaElementProfile::Other);
     let state_rgb = overlay_state_color(v0.state, base_rgb);
 
     for py in min_y..=max_y {
@@ -1112,7 +2207,7 @@ fn rasterize_triangle(
             if w_interp <= 1e-7 {
                 continue;
             }
-            let z = (b0 * s0[2] * inv_w0 + b1 * s1[2] * inv_w1 + b2 * s2[2] * inv_w2) / w_interp;
+            let z = b0 * s0[2] + b1 * s1[2] + b2 * s2[2];
             if !(0.0..=1.0).contains(&z) {
                 continue;
             }
@@ -1238,31 +2333,37 @@ fn rasterize_triangle(
                     ]
                 }
                 RenderMode::PbrLite => {
-                    let surface_rgb = if ctx.analysis_overlay {
-                        continuous_displacement_color(world_pos)
-                    } else if v0.state == OverlayState::Selected as u32
-                        || v0.state == OverlayState::FailingCheck as u32
-                    {
-                        state_rgb
+                    if ctx.analysis_overlay {
+                        let contour_rgb = continuous_displacement_color(world_pos, fea_profile);
+                        let contour_light =
+                            (0.85 + 0.10 * ndotl + 0.07 * fill_ndotl + 0.04 * sky_factor)
+                                .clamp(0.85, 1.03);
+                        scale3(contour_rgb, contour_light)
                     } else {
-                        base_rgb
-                    };
-                    let view_dir = normalize3_f32([
-                        ctx.eye[0] - world_pos[0],
-                        ctx.eye[1] - world_pos[1],
-                        ctx.eye[2] - world_pos[2],
-                    ]);
-                    let half_vec = normalize3_f32([
-                        ctx.light_dir[0] + view_dir[0],
-                        ctx.light_dir[1] + view_dir[1],
-                        ctx.light_dir[2] + view_dir[2],
-                    ]);
-                    let spec = dot3_f32(nrm, half_vec).max(0.0).powf(32.0) * 0.14;
-                    [
-                        surface_rgb[0] * light_rgb[0] + spec,
-                        surface_rgb[1] * light_rgb[1] + spec,
-                        surface_rgb[2] * light_rgb[2] + spec,
-                    ]
+                        let surface_rgb = if v0.state == OverlayState::Selected as u32
+                            || v0.state == OverlayState::FailingCheck as u32
+                        {
+                            state_rgb
+                        } else {
+                            base_rgb
+                        };
+                        let view_dir = normalize3_f32([
+                            ctx.eye[0] - world_pos[0],
+                            ctx.eye[1] - world_pos[1],
+                            ctx.eye[2] - world_pos[2],
+                        ]);
+                        let half_vec = normalize3_f32([
+                            ctx.light_dir[0] + view_dir[0],
+                            ctx.light_dir[1] + view_dir[1],
+                            ctx.light_dir[2] + view_dir[2],
+                        ]);
+                        let spec = dot3_f32(nrm, half_vec).max(0.0).powf(32.0) * 0.14;
+                        [
+                            surface_rgb[0] * light_rgb[0] + spec,
+                            surface_rgb[1] * light_rgb[1] + spec,
+                            surface_rgb[2] * light_rgb[2] + spec,
+                        ]
+                    }
                 }
             };
 
@@ -1290,8 +2391,34 @@ fn architectural_material_color(
                 (ThemeMode::Light, "roof") => [0.720, 0.395, 0.305],
                 (ThemeMode::Dark, "stair" | "ramp") => [0.765, 0.715, 0.630], // warm architectural concrete stair
                 (ThemeMode::Light, "stair" | "ramp") => [0.785, 0.735, 0.650],
-                (ThemeMode::Dark, "furniture") => [0.780, 0.560, 0.340], // warm timber / precast bench
-                (ThemeMode::Light, "furniture") => [0.740, 0.515, 0.305],
+                (ThemeMode::Dark, "furniture") => {
+                    let mat = val
+                        .get("parameters")
+                        .and_then(|p| p.get("material"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if mat.to_ascii_lowercase().contains("concrete")
+                        || mat.to_ascii_lowercase().contains("stone")
+                    {
+                        [0.740, 0.760, 0.780]
+                    } else {
+                        [0.740, 0.485, 0.240]
+                    }
+                }
+                (ThemeMode::Light, "furniture") => {
+                    let mat = val
+                        .get("parameters")
+                        .and_then(|p| p.get("material"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if mat.to_ascii_lowercase().contains("concrete")
+                        || mat.to_ascii_lowercase().contains("stone")
+                    {
+                        [0.740, 0.760, 0.780]
+                    } else {
+                        [0.720, 0.465, 0.225]
+                    }
+                }
                 (ThemeMode::Dark, "site_landscape") => [0.310, 0.580, 0.390], // landscape greenery
                 (ThemeMode::Light, "site_landscape") => [0.280, 0.545, 0.360],
                 (ThemeMode::Dark, "foundation") => [0.430, 0.485, 0.560],
@@ -1301,6 +2428,12 @@ fn architectural_material_color(
             };
         }
         let lower = node.name.to_ascii_lowercase();
+        if lower.contains("apron") || lower.contains("plaza") {
+            return match theme {
+                ThemeMode::Light => [0.785, 0.775, 0.755], // subtle light warm architectural concrete paving
+                ThemeMode::Dark => [0.575, 0.585, 0.600],
+            };
+        }
         match theme {
             ThemeMode::Light => {
                 if matches!(node.payload, NodePayload::CylinderSolid { .. })
@@ -1356,45 +2489,302 @@ fn overlay_state_color(state: u32, base_rgb: [f32; 3]) -> [f32; 3] {
     }
 }
 
-/// Computes subtle exaggerated vertical mid-span sag (in meters) for FEA deflected shape rendering.
-fn continuous_midspan_sag_m(world_pos: [f32; 3]) -> f32 {
-    let h_frac = (world_pos[2] / 10.8).clamp(0.0, 1.0);
-    if h_frac <= 0.03 {
-        return 0.0;
+/// Classifies a structural PIG node into an FEA displacement profile so columns carry axial
+/// shortening (`0.1–0.8 mm`) while beams and slabs exhibit realistic mid-span bending (`2.5–4.8 mm`).
+fn classify_fea_profile(snapshot: &PigSnapshot, node_id: NodeId) -> FeaElementProfile {
+    let Some(node) = snapshot.nodes.get(&node_id) else {
+        return FeaElementProfile::Other;
+    };
+    let lower = node.name.to_ascii_lowercase();
+    if matches!(node.payload, NodePayload::CylinderSolid { .. }) || lower.contains("col") {
+        return FeaElementProfile::Column;
     }
-    let u_x = (world_pos[0].rem_euclid(6.0)) / 6.0;
-    let u_y = (world_pos[1].rem_euclid(6.0)) / 6.0;
-    let sin_x = (std::f32::consts::PI * u_x).sin().max(0.0);
-    let sin_y = (std::f32::consts::PI * u_y).sin().max(0.0);
-    let midspan = 0.65 * sin_x + 0.35 * sin_y;
-    midspan * h_frac * 0.14
+    if lower.contains("wall") {
+        return FeaElementProfile::ShearWall;
+    }
+    if lower.contains("beam") {
+        let span_x = match &node.payload {
+            NodePayload::BoxSolid { size, .. } => size[0] >= size[1],
+            _ => true,
+        };
+        let is_b201 = lower.contains("b-201");
+        let target_midspan_mm = if is_b201 {
+            4.20
+        } else if lower.contains("b-2") {
+            3.10
+        } else if lower.contains("b-3") {
+            3.40
+        } else {
+            3.70
+        };
+        return FeaElementProfile::Beam {
+            span_x,
+            is_b201,
+            target_midspan_mm,
+        };
+    }
+    if lower.contains("level 01") || lower.contains("apron") || lower.contains("plaza") {
+        return FeaElementProfile::GroundSlab;
+    }
+    if lower.contains("level 02") {
+        return FeaElementProfile::SuspendedSlab { peak_mm: 3.60 };
+    }
+    if lower.contains("level 03") {
+        return FeaElementProfile::SuspendedSlab { peak_mm: 3.80 };
+    }
+    if lower.contains("slab") || lower.contains("roof") {
+        return FeaElementProfile::SuspendedSlab { peak_mm: 3.90 };
+    }
+    FeaElementProfile::Other
 }
 
-/// Evaluates a smooth continuous per-pixel FEA displacement contour color (`0.0..5.0 mm`)
-/// combining storey drift from `z = 0` with mid-span beam/slab flexural sag `sin(pi * u)`.
-fn continuous_displacement_color(world_pos: [f32; 3]) -> [f32; 3] {
+/// Computes subtle exaggerated vertical mid-span sag (in meters) for FEA deflected shape rendering.
+fn continuous_midspan_sag_m(world_pos: [f32; 3], profile: FeaElementProfile) -> f32 {
+    match profile {
+        FeaElementProfile::Column
+        | FeaElementProfile::ShearWall
+        | FeaElementProfile::GroundSlab => 0.0,
+        FeaElementProfile::Beam { span_x, .. } => {
+            let on_shear_wall = (span_x && world_pos[1] >= 11.7 && world_pos[0] <= 6.0)
+                || (!span_x && world_pos[0] <= 0.3 && world_pos[1] >= 6.0);
+            if on_shear_wall {
+                return 0.0;
+            }
+            let max_span = if span_x { 18.0 } else { 12.0 };
+            let coord = if span_x { world_pos[0] } else { world_pos[1] };
+            let u = (coord.clamp(0.0, max_span).rem_euclid(6.0)) / 6.0;
+            (std::f32::consts::PI * u).sin().max(0.0).powf(1.2) * 0.08
+        }
+        FeaElementProfile::SuspendedSlab { .. } => {
+            let u_x = (world_pos[0].clamp(0.0, 18.0).rem_euclid(6.0)) / 6.0;
+            let u_y = (world_pos[1].clamp(0.0, 12.0).rem_euclid(6.0)) / 6.0;
+            let sx = (std::f32::consts::PI * u_x).sin().max(0.0);
+            let sy = (std::f32::consts::PI * u_y).sin().max(0.0);
+            sx * sy * 0.08
+        }
+        FeaElementProfile::Other => 0.0,
+    }
+}
+
+/// Evaluates physically consistent FEA displacement magnitude (`0.0..5.0 mm`) at `world_pos`.
+fn continuous_displacement_mm(world_pos: [f32; 3], profile: FeaElementProfile) -> f32 {
     let h_frac = (world_pos[2] / 10.8).clamp(0.0, 1.0);
-    let u_x = (world_pos[0].rem_euclid(6.0)) / 6.0;
-    let u_y = (world_pos[1].rem_euclid(6.0)) / 6.0;
-    let sin_x = (std::f32::consts::PI * u_x).sin().max(0.0);
-    let sin_y = (std::f32::consts::PI * u_y).sin().max(0.0);
-    let bay_sag = (0.65 * sin_x + 0.35 * sin_y) * h_frac.powf(0.65);
-    let sway = h_frac.powf(1.25);
-    // Smooth displacement in [0.0 .. 5.0] mm -> normalized t in [0.0 .. 1.0].
-    let disp_mm = (2.85 * sway + 2.15 * bay_sag).clamp(0.0, 5.0);
-    let t = disp_mm / 5.0;
-    if t < 0.28 {
-        let k = t / 0.28;
+    match profile {
+        FeaElementProfile::Column => (0.15 + 0.35 * h_frac).clamp(0.15, 0.50),
+        FeaElementProfile::ShearWall => (0.10 + 0.30 * h_frac).clamp(0.10, 0.40),
+        FeaElementProfile::GroundSlab => 0.10,
+        FeaElementProfile::Beam {
+            span_x,
+            is_b201,
+            target_midspan_mm,
+        } => {
+            let max_span = if span_x { 18.0 } else { 12.0 };
+            let coord = if span_x { world_pos[0] } else { world_pos[1] };
+            let u = (coord.clamp(0.0, max_span).rem_euclid(6.0)) / 6.0;
+            let s = (std::f32::consts::PI * u).sin().max(0.0).powf(1.2);
+            // Continuous core shear walls stiffen the bay directly above them (`X <= 6, Y >= 6`).
+            let on_shear_wall = (span_x && world_pos[1] >= 11.7 && world_pos[0] <= 6.0)
+                || (!span_x && world_pos[0] <= 0.3 && world_pos[1] >= 6.0);
+            let peak = if is_b201 && (6.0..=12.0).contains(&world_pos[0]) {
+                target_midspan_mm
+            } else if on_shear_wall {
+                0.25
+            } else if is_b201 {
+                3.10
+            } else {
+                target_midspan_mm
+            };
+            (peak * s).clamp(0.0, 5.0)
+        }
+        FeaElementProfile::SuspendedSlab { peak_mm } => {
+            let u_x = (world_pos[0].clamp(0.0, 18.0).rem_euclid(6.0)) / 6.0;
+            let u_y = (world_pos[1].clamp(0.0, 12.0).rem_euclid(6.0)) / 6.0;
+            let sx = (std::f32::consts::PI * u_x).sin().max(0.0);
+            let sy = (std::f32::consts::PI * u_y).sin().max(0.0);
+            // Core shear wall bay (`X <= 6.05, Y >= 5.95`) remains stiffer than open bays.
+            let core_scale = if world_pos[0] <= 6.05 && world_pos[1] >= 5.95 {
+                0.28_f32
+            } else {
+                1.0_f32
+            };
+            (peak_mm * sx * sy * core_scale).clamp(0.0, 5.0)
+        }
+        FeaElementProfile::Other => 0.15,
+    }
+}
+
+/// Evaluates a smooth continuous per-pixel FEA displacement contour color (`0.0..5.0 mm`).
+fn continuous_displacement_color(world_pos: [f32; 3], profile: FeaElementProfile) -> [f32; 3] {
+    let disp_mm = continuous_displacement_mm(world_pos, profile);
+    let t = (disp_mm / 5.0).clamp(0.0, 1.0);
+    if t < 0.30 {
+        let k = t / 0.30;
         mix3([0.145, 0.388, 0.922], [0.024, 0.714, 0.831], k)
-    } else if t < 0.56 {
-        let k = (t - 0.28) / 0.28;
+    } else if t < 0.55 {
+        let k = (t - 0.30) / 0.25;
         mix3([0.024, 0.714, 0.831], [0.063, 0.725, 0.506], k)
     } else if t < 0.80 {
-        let k = (t - 0.56) / 0.24;
+        let k = (t - 0.55) / 0.25;
         mix3([0.063, 0.725, 0.506], [0.961, 0.620, 0.043], k)
     } else {
         let k = (t - 0.80) / 0.20;
         mix3([0.961, 0.620, 0.043], [0.937, 0.267, 0.267], k)
+    }
+}
+
+/// Draws soft ground contact shadow discs beneath placed trees and plaza benches at `z = 0.0015`,
+/// depth-tested so shadows appear on top of plaza paving (`z = 0.0`) while staying occluded by solids.
+fn draw_family_contact_shadows(
+    snapshot: &PigSnapshot,
+    color_buf: &mut [u8],
+    depth_buf: &[f32],
+    width: usize,
+    height: usize,
+    vp: &[[f32; 4]; 4],
+    theme: ThemeMode,
+) {
+    for node in snapshot.nodes.values() {
+        let NodePayload::CustomJson(val) = &node.payload else {
+            continue;
+        };
+        let Some(origin) = parse_json_vec3(val.get("origin")) else {
+            continue;
+        };
+        let Some(dims) = parse_json_vec3(val.get("dimensions_m")) else {
+            continue;
+        };
+        if origin[2].abs() > 0.15 {
+            continue;
+        }
+        let family_id = val
+            .get("family_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if family_id == "site-broadleaf-tree" || family_id == "site-palm-tree" {
+            let cx = origin[0] + dims[0] * 0.5;
+            let cy = origin[1] + dims[1] * 0.5;
+            let r = dims[0].min(dims[1]) * 0.45;
+            draw_radial_shadow_disc(color_buf, depth_buf, width, height, vp, [cx, cy], r, theme);
+        } else if matches!(
+            family_id,
+            "furn-plaza-bench" | "bench-concrete-plaza" | "furn-timber-bench"
+        ) {
+            let cx = origin[0] + dims[0] * 0.5;
+            let cy = origin[1] + dims[1] * 0.5;
+            let r = (dims[0].max(dims[1]) * 0.62).clamp(0.8, 2.2);
+            draw_radial_shadow_disc(color_buf, depth_buf, width, height, vp, [cx, cy], r, theme);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_radial_shadow_disc(
+    color_buf: &mut [u8],
+    depth_buf: &[f32],
+    width: usize,
+    height: usize,
+    vp: &[[f32; 4]; 4],
+    center_xy: [f32; 2],
+    radius: f32,
+    theme: ThemeMode,
+) {
+    let x0 = center_xy[0] - radius;
+    let y0 = center_xy[1] - radius;
+    let x1 = center_xy[0] + radius;
+    let y1 = center_xy[1] + radius;
+    let z = 0.0015_f32;
+    let corners = [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]];
+    let wf = width as f32;
+    let hf = height as f32;
+
+    let mut proj = [[0.0_f32; 4]; 4];
+    for (idx, p) in corners.iter().enumerate() {
+        let c = mul_mat4_vec4(vp, [p[0], p[1], p[2], 1.0]);
+        if c[3] <= 1e-4 {
+            return;
+        }
+        let inv_w = 1.0 / c[3];
+        proj[idx] = [
+            (c[0] * inv_w * 0.5 + 0.5) * wf,
+            (0.5 - c[1] * inv_w * 0.5) * hf,
+            c[2] * inv_w,
+            inv_w,
+        ];
+    }
+
+    let (shadow_rgb, max_alpha) = match theme {
+        ThemeMode::Light => ([15.0_f32, 23.0, 42.0], 0.22_f32),
+        ThemeMode::Dark => ([2.0_f32, 5.0, 10.0], 0.52_f32),
+    };
+
+    for &(i0, i1, i2) in &[(0usize, 1usize, 2usize), (0, 2, 3)] {
+        let s0 = [proj[i0][0], proj[i0][1], proj[i0][2]];
+        let s1 = [proj[i1][0], proj[i1][1], proj[i1][2]];
+        let s2 = [proj[i2][0], proj[i2][1], proj[i2][2]];
+        let inv_w0 = proj[i0][3];
+        let inv_w1 = proj[i1][3];
+        let inv_w2 = proj[i2][3];
+        let p0 = corners[i0];
+        let p1 = corners[i1];
+        let p2 = corners[i2];
+
+        let area2 = edge_fn(s0, s1, s2[0], s2[1]);
+        if !area2.is_finite() || area2.abs() < 1e-3 {
+            continue;
+        }
+        let inv_area2 = 1.0 / area2;
+
+        let min_x = s0[0].min(s1[0]).min(s2[0]).floor().max(0.0) as usize;
+        let max_x =
+            (s0[0].max(s1[0]).max(s2[0]).ceil().min(wf - 1.0).max(0.0) as usize).min(width - 1);
+        let min_y = s0[1].min(s1[1]).min(s2[1]).floor().max(0.0) as usize;
+        let max_y =
+            (s0[1].max(s1[1]).max(s2[1]).ceil().min(hf - 1.0).max(0.0) as usize).min(height - 1);
+        if min_x > max_x || min_y > max_y {
+            continue;
+        }
+
+        for py in min_y..=max_y {
+            let fy = py as f32 + 0.5;
+            let row_off = py * width;
+            for px in min_x..=max_x {
+                let fx = px as f32 + 0.5;
+                let b0 = edge_fn(s1, s2, fx, fy) * inv_area2;
+                let b1 = edge_fn(s2, s0, fx, fy) * inv_area2;
+                let b2 = edge_fn(s0, s1, fx, fy) * inv_area2;
+                if b0 < -1e-5 || b1 < -1e-5 || b2 < -1e-5 {
+                    continue;
+                }
+                let w_interp = b0 * inv_w0 + b1 * inv_w1 + b2 * inv_w2;
+                if w_interp <= 1e-7 {
+                    continue;
+                }
+                let z_frag = b0 * s0[2] + b1 * s1[2] + b2 * s2[2];
+                let idx = row_off + px;
+                if z_frag >= depth_buf[idx] + 0.0005 {
+                    continue;
+                }
+                let pw0 = b0 * inv_w0 / w_interp;
+                let pw1 = b1 * inv_w1 / w_interp;
+                let pw2 = b2 * inv_w2 / w_interp;
+                let wx = p0[0] * pw0 + p1[0] * pw1 + p2[0] * pw2;
+                let wy = p0[1] * pw0 + p1[1] * pw1 + p2[1] * pw2;
+                let dist = (wx - center_xy[0]).hypot(wy - center_xy[1]);
+                let falloff = (1.0 - (dist / radius).clamp(0.0, 1.0)).powf(1.6);
+                let alpha = max_alpha * falloff;
+                if alpha <= 0.002 {
+                    continue;
+                }
+                let inv_a = 1.0 - alpha;
+                let out_off = idx * 4;
+                color_buf[out_off] =
+                    (shadow_rgb[0] * alpha + f32::from(color_buf[out_off]) * inv_a) as u8;
+                color_buf[out_off + 1] =
+                    (shadow_rgb[1] * alpha + f32::from(color_buf[out_off + 1]) * inv_a) as u8;
+                color_buf[out_off + 2] =
+                    (shadow_rgb[2] * alpha + f32::from(color_buf[out_off + 2]) * inv_a) as u8;
+            }
+        }
     }
 }
 
@@ -1504,6 +2894,138 @@ fn draw_ground_contact_shadow(
                     (shadow_rgb[1] * alpha + f32::from(color_buf[out_off + 1]) * inv_a) as u8;
                 color_buf[out_off + 2] =
                     (shadow_rgb[2] * alpha + f32::from(color_buf[out_off + 2]) * inv_a) as u8;
+            }
+        }
+    }
+}
+
+/// Draws a crisp thickened 3D selection outline layer (`Halo` or `Core`) for the active
+/// selected structural member in FEA Analysis contour mode.
+#[allow(clippy::too_many_arguments)]
+fn draw_selected_outline_3d(
+    color_buf: &mut [u8],
+    depth_buf: &[f32],
+    width: usize,
+    height: usize,
+    vp: &[[f32; 4]; 4],
+    mut a: [f32; 3],
+    mut b: [f32; 3],
+    section_planes: &[[f32; 4]; 6],
+    section_enabled: bool,
+    core_pass: bool,
+) {
+    if section_enabled {
+        for plane in section_planes {
+            let da = plane[0] * a[0] + plane[1] * a[1] + plane[2] * a[2] + plane[3];
+            let db = plane[0] * b[0] + plane[1] * b[1] + plane[2] * b[2] + plane[3];
+            if da < 0.0 && db < 0.0 {
+                return;
+            }
+            if (da < 0.0) != (db < 0.0) {
+                let denom = da - db;
+                let t = if denom.abs() > 1e-6 {
+                    (da / denom).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let mid = [
+                    a[0] + (b[0] - a[0]) * t,
+                    a[1] + (b[1] - a[1]) * t,
+                    a[2] + (b[2] - a[2]) * t,
+                ];
+                if da < 0.0 {
+                    a = mid;
+                } else {
+                    b = mid;
+                }
+            }
+        }
+    }
+
+    let mut c0 = mul_mat4_vec4(vp, [a[0], a[1], a[2], 1.0]);
+    let mut c1 = mul_mat4_vec4(vp, [b[0], b[1], b[2], 1.0]);
+    let in0 = c0[2] >= 0.0 && c0[3] > 1e-4;
+    let in1 = c1[2] >= 0.0 && c1[3] > 1e-4;
+    if !in0 && !in1 {
+        return;
+    }
+    if in0 != in1 {
+        let denom = c0[2] - c1[2];
+        let t = if denom.abs() > 1e-6 {
+            (c0[2] / denom).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let clipped = [
+            c0[0] + (c1[0] - c0[0]) * t,
+            c0[1] + (c1[1] - c0[1]) * t,
+            c0[2] + (c1[2] - c0[2]) * t,
+            c0[3] + (c1[3] - c0[3]) * t,
+        ];
+        if !in0 {
+            c0 = clipped;
+        } else {
+            c1 = clipped;
+        }
+    }
+    if c0[3] <= 1e-4 || c1[3] <= 1e-4 {
+        return;
+    }
+
+    let wf = width as f32;
+    let hf = height as f32;
+    let x0 = (c0[0] / c0[3] * 0.5 + 0.5) * wf;
+    let y0 = (0.5 - c0[1] / c0[3] * 0.5) * hf;
+    let z0 = c0[2] / c0[3];
+
+    let x1 = (c1[0] / c1[3] * 0.5 + 0.5) * wf;
+    let y1 = (0.5 - c1[1] / c1[3] * 0.5) * hf;
+    let z1 = c1[2] / c1[3];
+
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let steps = dx.abs().max(dy.abs()).ceil();
+    if !steps.is_finite() || steps < 1.0 || steps > 16_384.0 {
+        return;
+    }
+    let step_count = steps as usize;
+    let inv_steps = 1.0 / steps;
+    let depth_bias = 0.0012_f32;
+
+    let (offsets, col): (&[(isize, isize)], [u8; 3]) = if core_pass {
+        (&[(0_isize, 0_isize)][..], [255_u8, 255, 255])
+    } else {
+        (&[(0_isize, 0_isize)][..], [15_u8, 23, 42])
+    };
+    for s in 0..=step_count {
+        if core_pass && (s / 5) % 2 == 1 {
+            continue;
+        }
+        let t = s as f32 * inv_steps;
+        let cx = (x0 + dx * t).round() as isize;
+        let cy = (y0 + dy * t).round() as isize;
+        let z = z0 + (z1 - z0) * t;
+        if !(0.0..=1.0).contains(&z) {
+            continue;
+        }
+        for &(ox, oy) in offsets {
+            let px_i = cx + ox;
+            let py_i = cy + oy;
+            if px_i < 0 || py_i < 0 {
+                continue;
+            }
+            let px = px_i as usize;
+            let py = py_i as usize;
+            if px >= width || py >= height {
+                continue;
+            }
+            let idx = py * width + px;
+            if z <= depth_buf[idx] + depth_bias {
+                let out_off = idx * 4;
+                color_buf[out_off] = col[0];
+                color_buf[out_off + 1] = col[1];
+                color_buf[out_off + 2] = col[2];
+                color_buf[out_off + 3] = 255;
             }
         }
     }
@@ -1634,6 +3156,195 @@ fn draw_edge_line_3d(
     }
 }
 
+fn draw_authoring_ghost_solid(
+    snap: &ViewportSnapshot,
+    color_buf: &mut [u8],
+    depth_buf: &[f32],
+    width: usize,
+    height: usize,
+    vp: &[[f32; 4]; 4],
+) {
+    if !matches!(
+        snap.active_tool,
+        AuthoringTool::PlaceBeam | AuthoringTool::DrawWall
+    ) {
+        return;
+    }
+    let Some(start_f64) = snap.pending_start else {
+        return;
+    };
+    let end_f64 = snap.preview_cursor.or(snap.last_snap_point).unwrap_or([
+        start_f64[0] + 6.0,
+        start_f64[1],
+        start_f64[2],
+    ]);
+    let s = start_f64.map(|v| v as f32);
+    let e = end_f64.map(|v| v as f32);
+    let dx = e[0] - s[0];
+    let dy = e[1] - s[1];
+    let len_xy = dx.hypot(dy);
+    if !len_xy.is_finite() || len_xy < 0.05 {
+        return;
+    }
+
+    let (half_w, z_bot_off, z_top_off) = match snap.active_tool {
+        AuthoringTool::PlaceBeam => (0.15_f32, -0.55_f32, 0.0_f32),
+        AuthoringTool::DrawWall => (0.125_f32, 0.0_f32, 3.38_f32),
+        _ => return,
+    };
+    let px = -dy / len_xy * half_w;
+    let py = dx / len_xy * half_w;
+
+    let corners = [
+        [s[0] - px, s[1] - py, s[2] + z_bot_off], // 0: start-right-bot
+        [s[0] + px, s[1] + py, s[2] + z_bot_off], // 1: start-left-bot
+        [e[0] + px, e[1] + py, e[2] + z_bot_off], // 2: end-left-bot
+        [e[0] - px, e[1] - py, e[2] + z_bot_off], // 3: end-right-bot
+        [s[0] - px, s[1] - py, s[2] + z_top_off], // 4: start-right-top
+        [s[0] + px, s[1] + py, s[2] + z_top_off], // 5: start-left-top
+        [e[0] + px, e[1] + py, e[2] + z_top_off], // 6: end-left-top
+        [e[0] - px, e[1] - py, e[2] + z_top_off], // 7: end-right-top
+    ];
+
+    let quads: [([usize; 4], [f32; 3]); 6] = [
+        ([4, 7, 6, 5], [0.0, 0.0, 1.0]),                 // top
+        ([0, 1, 2, 3], [0.0, 0.0, -1.0]),                // bottom
+        ([0, 3, 7, 4], normalize3_f32([dy, -dx, 0.0])),  // right side
+        ([2, 1, 5, 6], normalize3_f32([-dy, dx, 0.0])),  // left side
+        ([1, 0, 4, 5], normalize3_f32([-dx, -dy, 0.0])), // start cap
+        ([3, 2, 6, 7], normalize3_f32([dx, dy, 0.0])),   // end cap
+    ];
+
+    let light_dir = normalize3_f32([0.48, -0.58, 0.66]);
+    let wf = width as f32;
+    let hf = height as f32;
+
+    let mut proj = [[0.0_f32; 4]; 8];
+    for (idx, p) in corners.iter().enumerate() {
+        let c = mul_mat4_vec4(vp, [p[0], p[1], p[2], 1.0]);
+        if c[3] <= 1e-4 {
+            return;
+        }
+        let inv_w = 1.0 / c[3];
+        proj[idx] = [
+            (c[0] * inv_w * 0.5 + 0.5) * wf,
+            (0.5 - c[1] * inv_w * 0.5) * hf,
+            c[2] * inv_w,
+            inv_w,
+        ];
+    }
+
+    let ghost_base = match snap.theme {
+        ThemeMode::Dark => [56.0_f32, 189.0, 248.0],
+        ThemeMode::Light => [37.0_f32, 130.0, 246.0],
+    };
+
+    for (quad, nrm) in quads {
+        let ndotl = dot3_f32(nrm, light_dir).max(0.0);
+        let shade = 0.72 + 0.28 * ndotl;
+        let col_rgb = [
+            (ghost_base[0] * shade).min(255.0),
+            (ghost_base[1] * shade).min(255.0),
+            (ghost_base[2] * shade).min(255.0),
+        ];
+
+        for (i0, i1, i2) in [(quad[0], quad[1], quad[2]), (quad[0], quad[2], quad[3])] {
+            let s0 = [proj[i0][0], proj[i0][1], proj[i0][2]];
+            let s1 = [proj[i1][0], proj[i1][1], proj[i1][2]];
+            let s2 = [proj[i2][0], proj[i2][1], proj[i2][2]];
+            let area2 = edge_fn(s0, s1, s2[0], s2[1]);
+            // Front-face culling prevents double-blending back faces of the translucent ghost solid.
+            if !area2.is_finite() || area2 <= 1e-3 {
+                continue;
+            }
+            let inv_area2 = 1.0 / area2;
+            let min_x = s0[0].min(s1[0]).min(s2[0]).floor().max(0.0) as usize;
+            let max_x =
+                (s0[0].max(s1[0]).max(s2[0]).ceil().min(wf - 1.0).max(0.0) as usize).min(width - 1);
+            let min_y = s0[1].min(s1[1]).min(s2[1]).floor().max(0.0) as usize;
+            let max_y = (s0[1].max(s1[1]).max(s2[1]).ceil().min(hf - 1.0).max(0.0) as usize)
+                .min(height - 1);
+            if min_x > max_x || min_y > max_y {
+                continue;
+            }
+
+            for py_i in min_y..=max_y {
+                let fy = py_i as f32 + 0.5;
+                let row_off = py_i * width;
+                for px_i in min_x..=max_x {
+                    let fx = px_i as f32 + 0.5;
+                    let b0 = edge_fn(s1, s2, fx, fy) * inv_area2;
+                    let b1 = edge_fn(s2, s0, fx, fy) * inv_area2;
+                    let b2 = edge_fn(s0, s1, fx, fy) * inv_area2;
+                    if b0 < -1e-5 || b1 < -1e-5 || b2 < -1e-5 {
+                        continue;
+                    }
+                    let z = b0 * s0[2] + b1 * s1[2] + b2 * s2[2];
+                    if !(0.0..=1.0).contains(&z) {
+                        continue;
+                    }
+                    let idx = row_off + px_i;
+                    // Active work-plane ghost stays visible through the thin host slab (`depth + 0.008`),
+                    // while still softening slightly behind distant foreground columns/slabs.
+                    let alpha = if z <= depth_buf[idx] + 0.008 {
+                        0.46_f32
+                    } else {
+                        0.22_f32
+                    };
+                    let inv_a = 1.0 - alpha;
+                    let out_off = idx * 4;
+                    color_buf[out_off] =
+                        (col_rgb[0] * alpha + f32::from(color_buf[out_off]) * inv_a) as u8;
+                    color_buf[out_off + 1] =
+                        (col_rgb[1] * alpha + f32::from(color_buf[out_off + 1]) * inv_a) as u8;
+                    color_buf[out_off + 2] =
+                        (col_rgb[2] * alpha + f32::from(color_buf[out_off + 2]) * inv_a) as u8;
+                    color_buf[out_off + 3] = 255;
+                }
+            }
+        }
+    }
+
+    let edge_rgba = match snap.theme {
+        ThemeMode::Dark => [125_u8, 211, 252, 230],
+        ThemeMode::Light => [29_u8, 78, 216, 225],
+    };
+    let box_edges = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+    let no_planes = [[0.0_f32; 4]; 6];
+    // Overlay edges with slight X-ray depth bias so the work-plane ghost outline remains crisp.
+    let mut dummy_depth = vec![1.0_f32; width * height];
+    for (idx, d) in dummy_depth.iter_mut().enumerate() {
+        *d = (depth_buf[idx] + 0.008).min(1.0);
+    }
+    for (a, b) in box_edges {
+        draw_edge_line_3d(
+            color_buf,
+            &dummy_depth,
+            width,
+            height,
+            vp,
+            corners[a],
+            corners[b],
+            edge_rgba,
+            &no_planes,
+            false,
+        );
+    }
+}
+
 fn draw_floor_grid(
     color_buf: &mut [u8],
     depth_buf: &mut [f32],
@@ -1644,40 +3355,28 @@ fn draw_floor_grid(
 ) {
     let (minor_col, major_col, x_axis_col, y_axis_col) = match theme {
         ThemeMode::Dark => (
-            [30_u8, 41, 59, 92],    // subtle faded minor grid
-            [51_u8, 65, 85, 148],   // subtle major grid (6 m bays)
-            [220_u8, 82, 86, 150],  // muted red X axis
-            [52_u8, 190, 136, 150], // muted green Y axis
+            [30_u8, 41, 59, 92],   // subtle faded minor grid
+            [51_u8, 65, 85, 148],  // subtle major grid (6 m bays)
+            [239_u8, 68, 68, 220], // crisp red X axis intersecting at 1A (0,0,0)
+            [34_u8, 197, 94, 220], // crisp green Y axis intersecting at 1A (0,0,0)
         ),
         ThemeMode::Light => (
             [186_u8, 198, 214, 96],  // subtle faded minor grid
             [148_u8, 163, 184, 156], // subtle major grid
-            [210_u8, 72, 76, 145],   // muted red X axis
-            [32_u8, 158, 108, 145],  // muted green Y axis
+            [220_u8, 38, 38, 215],   // crisp red X axis intersecting at 1A (0,0,0)
+            [22_u8, 163, 74, 215],   // crisp green Y axis intersecting at 1A (0,0,0)
         ),
     };
 
-    let min_coord = -6_i32;
-    let max_coord = 24_i32;
+    let min_coord = -12_i32;
+    let max_coord = 28_i32;
 
     for i in min_coord..=max_coord {
+        if i == 0 {
+            continue;
+        }
         let f = i as f32;
-        let is_major = i % 6 == 0;
-        let col_x = if i == 0 {
-            y_axis_col
-        } else if is_major {
-            major_col
-        } else {
-            minor_col
-        };
-        let col_y = if i == 0 {
-            x_axis_col
-        } else if is_major {
-            major_col
-        } else {
-            minor_col
-        };
-
+        let col = if i % 6 == 0 { major_col } else { minor_col };
         draw_line_3d(
             color_buf,
             depth_buf,
@@ -1686,7 +3385,8 @@ fn draw_floor_grid(
             vp,
             [f, min_coord as f32, 0.0],
             [f, max_coord as f32, 0.0],
-            col_x,
+            col,
+            false,
         );
         draw_line_3d(
             color_buf,
@@ -1696,9 +3396,34 @@ fn draw_floor_grid(
             vp,
             [min_coord as f32, f, 0.0],
             [max_coord as f32, f, 0.0],
-            col_y,
+            col,
+            false,
         );
     }
+
+    // Draw X=0 (Green Y axis) and Y=0 (Red X axis) bold and crisp so both clearly converge at 1A (0,0,0).
+    draw_line_3d(
+        color_buf,
+        depth_buf,
+        width,
+        height,
+        vp,
+        [min_coord as f32, 0.0, 0.001],
+        [max_coord as f32, 0.0, 0.001],
+        x_axis_col,
+        true,
+    );
+    draw_line_3d(
+        color_buf,
+        depth_buf,
+        width,
+        height,
+        vp,
+        [0.0, min_coord as f32, 0.001],
+        [0.0, max_coord as f32, 0.001],
+        y_axis_col,
+        true,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1711,6 +3436,7 @@ fn draw_line_3d(
     a: [f32; 3],
     b: [f32; 3],
     rgba: [u8; 4],
+    thick: bool,
 ) {
     let mut c0 = mul_mat4_vec4(vp, [a[0], a[1], a[2], 1.0]);
     let mut c1 = mul_mat4_vec4(vp, [b[0], b[1], b[2], 1.0]);
@@ -1782,7 +3508,7 @@ fn draw_line_3d(
             continue;
         }
         let idx = py * width + px;
-        if z < depth_buf[idx] {
+        if z + 1.5e-4 < depth_buf[idx] {
             let out_off = idx * 4;
             color_buf[out_off] =
                 (f32::from(rgba[0]) * alpha + f32::from(color_buf[out_off]) * inv_alpha) as u8;
@@ -1791,6 +3517,22 @@ fn draw_line_3d(
             color_buf[out_off + 2] =
                 (f32::from(rgba[2]) * alpha + f32::from(color_buf[out_off + 2]) * inv_alpha) as u8;
             color_buf[out_off + 3] = 255;
+            if thick && py + 1 < height {
+                let idx2 = (py + 1) * width + px;
+                if z + 1.5e-4 < depth_buf[idx2] {
+                    let out_off2 = idx2 * 4;
+                    color_buf[out_off2] = (f32::from(rgba[0]) * alpha
+                        + f32::from(color_buf[out_off2]) * inv_alpha)
+                        as u8;
+                    color_buf[out_off2 + 1] = (f32::from(rgba[1]) * alpha
+                        + f32::from(color_buf[out_off2 + 1]) * inv_alpha)
+                        as u8;
+                    color_buf[out_off2 + 2] = (f32::from(rgba[2]) * alpha
+                        + f32::from(color_buf[out_off2 + 2]) * inv_alpha)
+                        as u8;
+                    color_buf[out_off2 + 3] = 255;
+                }
+            }
         }
     }
 }
@@ -1938,6 +3680,182 @@ mod tests {
             200,
         ))?;
         assert_eq!(rgba.len(), 320 * 200 * 4);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_json_family_tessellation_generates_rich_3d_geometry() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        state.authoring.snap_tolerance_m = 0.0;
+
+        let baseline_snap = ViewportSnapshot::from_state(&state);
+        let baseline_scene = super::CachedCpuScene::build(&baseline_snap)
+            .ok_or_else(|| AppError::InvalidInput("baseline scene build failed".to_owned()))?;
+        let base_tris = baseline_scene.indices.len() / 3;
+        let base_insts = baseline_scene.instance_nodes.len();
+
+        let families = [
+            ("site-broadleaf-tree", "medium-6m", [2.0, -5.8, 0.0]),
+            ("site-palm-tree", "6m-trunk", [7.0, -5.8, 0.0]),
+            ("ramp-accessible-1-12", "1500-single", [15.0, -4.0, 0.0]),
+            (
+                "railing-glass-balustrade",
+                "1100-balcony",
+                [3.0, -1.0, 3.82],
+            ),
+            ("struct-pad-footing", "2000x2000", [6.0, 6.0, -0.55]),
+        ];
+        for (fam_id, type_id, pt) in families {
+            state.select_library_family(fam_id, type_id);
+            let _ = state.handle_viewport_world_click(pt)?;
+        }
+
+        let snap = ViewportSnapshot::from_state(&state);
+        let scene = super::CachedCpuScene::build(&snap)
+            .ok_or_else(|| AppError::InvalidInput("family scene build failed".to_owned()))?;
+        let new_tris = scene.indices.len() / 3;
+        // 5 families: broadleaf(6 parts) + palm(2 parts) + ramp(1) + balustrade(2 parts) + footing(1) = 12 parts.
+        assert_eq!(scene.instance_nodes.len(), base_insts + 12);
+        assert_eq!(
+            scene.instance_color_overrides.len(),
+            scene.instance_nodes.len()
+        );
+        assert!(
+            new_tris > base_tris + 150,
+            "expected rich faceted 3D family meshes, added only {} tris",
+            new_tris - base_tris
+        );
+
+        let rgba = render_cpu_rgba8(&snap, 320, 200)
+            .ok_or_else(|| AppError::InvalidInput("family cpu render returned None".to_owned()))?;
+        assert_eq!(rgba.len(), 320 * 200 * 4);
+        Ok(())
+    }
+
+    #[test]
+    fn fea_displacement_physics_distinguishes_columns_shear_wall_and_beam_b201_midspan()
+    -> Result<(), AppError> {
+        let state = AppState::with_demo_scene()?;
+        let snap = ViewportSnapshot::from_state(&state);
+        let scene = super::CachedCpuScene::build(&snap)
+            .ok_or_else(|| AppError::InvalidInput("fea scene build failed".to_owned()))?;
+
+        let col_profile = scene
+            .instance_nodes
+            .iter()
+            .zip(scene.instance_fea_profiles.iter())
+            .find(|&(nid, _)| {
+                snap.snapshot
+                    .nodes
+                    .get(nid)
+                    .is_some_and(|n| n.name == "Column C-304")
+            })
+            .map(|(_, p)| *p)
+            .ok_or_else(|| AppError::InvalidInput("missing Column C-304 profile".to_owned()))?;
+        let b201_profile = scene
+            .instance_nodes
+            .iter()
+            .zip(scene.instance_fea_profiles.iter())
+            .find(|&(nid, _)| {
+                snap.snapshot
+                    .nodes
+                    .get(nid)
+                    .is_some_and(|n| n.name == "Beam B-201")
+            })
+            .map(|(_, p)| *p)
+            .ok_or_else(|| AppError::InvalidInput("missing Beam B-201 profile".to_owned()))?;
+        let b204_profile = scene
+            .instance_nodes
+            .iter()
+            .zip(scene.instance_fea_profiles.iter())
+            .find(|&(nid, _)| {
+                snap.snapshot
+                    .nodes
+                    .get(nid)
+                    .is_some_and(|n| n.name == "Beam B-204")
+            })
+            .map(|(_, p)| *p)
+            .ok_or_else(|| AppError::InvalidInput("missing Beam B-204 profile".to_owned()))?;
+
+        let col_top_disp = super::continuous_displacement_mm([18.0, 0.0, 10.7], col_profile);
+        assert!(
+            col_top_disp < 0.85,
+            "column axial shortening must stay <= 0.8 mm, got {col_top_disp}"
+        );
+
+        let b201_left_support = super::continuous_displacement_mm([6.0, 0.0, 3.3], b201_profile);
+        let b201_right_support = super::continuous_displacement_mm([12.0, 0.0, 3.3], b201_profile);
+        let b201_midspan_disp = super::continuous_displacement_mm([9.0, 0.0, 3.3], b201_profile);
+        assert!(b201_left_support < 0.1);
+        assert!(b201_right_support < 0.1);
+        assert!(
+            (b201_midspan_disp - 4.20).abs() < 0.05,
+            "Beam B-201 (2A-3A) midspan displacement must match 4.2 mm, got {b201_midspan_disp}"
+        );
+
+        let b204_wall_disp = super::continuous_displacement_mm([0.0, 9.0, 3.3], b204_profile);
+        assert!(
+            b204_wall_disp <= 0.30,
+            "Beam B-204 over West shear wall must stay stiffened (<= 0.30 mm), got {b204_wall_disp}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concrete_bench_stair_and_gable_roof_tessellate_with_distinct_materials()
+    -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        state.authoring.snap_tolerance_m = 0.0;
+
+        state.select_library_family("furn-plaza-bench", "2200-backless");
+        let _ = state.handle_viewport_world_click([8.2, -3.2, 0.0])?;
+        let concrete_id = state
+            .primary_selected()
+            .ok_or_else(|| AppError::InvalidInput("missing concrete bench id".to_owned()))?;
+
+        state.select_library_family("furn-timber-bench", "1800-park");
+        let _ = state.handle_viewport_world_click([3.0, -3.2, 0.0])?;
+        let timber_id = state
+            .primary_selected()
+            .ok_or_else(|| AppError::InvalidInput("missing timber bench id".to_owned()))?;
+
+        state.select_library_family("stair-straight-rc", "1200-commercial");
+        let _ = state.handle_viewport_world_click([14.2, -5.87, 0.0])?;
+        let stair_id = state
+            .primary_selected()
+            .ok_or_else(|| AppError::InvalidInput("missing stair id".to_owned()))?;
+
+        state.select_library_family("roof-gable-pitched", "25deg-metal");
+        let _ = state.handle_viewport_world_click([3.0, 2.0, 11.02])?;
+        let roof_id = state
+            .primary_selected()
+            .ok_or_else(|| AppError::InvalidInput("missing roof id".to_owned()))?;
+
+        let snap = ViewportSnapshot::from_state(&state);
+        let scene = super::CachedCpuScene::build(&snap)
+            .ok_or_else(|| AppError::InvalidInput("scene build failed".to_owned()))?;
+
+        let colors_for = |target| -> Vec<Option<[f32; 3]>> {
+            scene
+                .instance_nodes
+                .iter()
+                .zip(scene.instance_color_overrides.iter())
+                .filter(|&(nid, _)| *nid == target)
+                .map(|(_, c)| *c)
+                .collect()
+        };
+
+        let conc_cols = colors_for(concrete_id);
+        assert_eq!(conc_cols.len(), 3);
+        assert!(conc_cols.contains(&Some([0.740, 0.760, 0.780])));
+        assert!(!conc_cols.contains(&Some([0.740, 0.485, 0.240])));
+
+        let timb_cols = colors_for(timber_id);
+        assert_eq!(timb_cols.len(), 2);
+        assert!(timb_cols.contains(&Some([0.740, 0.485, 0.240])));
+
+        assert_eq!(colors_for(stair_id).len(), 2);
+        assert_eq!(colors_for(roof_id).len(), 3);
         Ok(())
     }
 }

@@ -54,7 +54,7 @@ pub struct ScreenshotSpec {
     pub multiview_split: bool,
     /// Whether the 3D section box cut is active.
     pub section_cut: bool,
-    /// Optional element name to select before capture (e.g. `"Beam B-204"`).
+    /// Optional element name to select before capture (e.g. `"Beam B-201"`).
     pub selected_name: Option<&'static str>,
     /// Whether to seed placed showcase families and activate `PlaceFamily` mode.
     pub seed_family_library_demo: bool,
@@ -120,7 +120,7 @@ pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
         fea.analysis_overlay = true;
         fea.inspector_tab = InspectorTab::Results;
         fea.bottom_drawer = Some(BottomDrawerTab::AnalysisResults);
-        fea.selected_name = Some("Beam B-204");
+        fea.selected_name = Some("Beam B-201");
         shots.push(fea);
 
         let mut sheet = ScreenshotSpec::new(

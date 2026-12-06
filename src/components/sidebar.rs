@@ -349,15 +349,15 @@ fn FamilyLibraryPane() -> Element {
         ("Roof", Some(FamilyCategory::Roof)),
         ("Stair", Some(FamilyCategory::Stair)),
         ("Ramp", Some(FamilyCategory::Ramp)),
-        ("Railing", Some(FamilyCategory::Railing)),
-        ("Furniture", Some(FamilyCategory::Furniture)),
-        ("Site", Some(FamilyCategory::SiteLandscape)),
-        ("Found", Some(FamilyCategory::Foundation)),
         ("Wall", Some(FamilyCategory::Wall)),
         ("Door", Some(FamilyCategory::Door)),
         ("Window", Some(FamilyCategory::Window)),
         ("Column", Some(FamilyCategory::Column)),
         ("Beam", Some(FamilyCategory::Beam)),
+        ("Footing", Some(FamilyCategory::Foundation)),
+        ("Railing", Some(FamilyCategory::Railing)),
+        ("Furniture", Some(FamilyCategory::Furniture)),
+        ("Site", Some(FamilyCategory::SiteLandscape)),
         ("MEP", Some(FamilyCategory::Equipment)),
     ];
 
@@ -432,40 +432,42 @@ fn FamilyLibraryPane() -> Element {
                                             sync_bridge(&bridge.read(), &app);
                                         },
                                         span {
-                                            class: "lib-family-name truncate",
-                                            "{truncate_label(&card.name, 22)}"
+                                            class: "lib-family-name",
+                                            "{card.name}"
                                         }
-                                        span { class: "lib-cat-badge", "{card.category_badge}" }
                                     }
-                                    div { class: "lib-type-row",
-                                        for (tid, tlabel) in card.types {
-                                            {
-                                                let is_type_active = is_card_active
-                                                    && active_type_id == tid;
-                                                let t_cls = if is_type_active {
-                                                    "lib-type-pill lib-type-pill-active"
-                                                } else {
-                                                    "lib-type-pill"
-                                                };
-                                                let fam_id_btn = card.family_id.clone();
-                                                let tid_btn = tid.clone();
-                                                rsx! {
-                                                    button {
-                                                        key: "{card.family_id}-{tid}",
-                                                        class: "{t_cls}",
-                                                        onclick: move |_| {
-                                                            let mut app = state.write();
-                                                            app.select_library_family(
-                                                                &fam_id_btn,
-                                                                &tid_btn,
-                                                            );
-                                                            sync_bridge(&bridge.read(), &app);
-                                                        },
-                                                        "{tlabel}"
+                                    div { class: "lib-meta-row",
+                                        div { class: "lib-type-row",
+                                            for (tid, tlabel) in card.types {
+                                                {
+                                                    let is_type_active = is_card_active
+                                                        && active_type_id == tid;
+                                                    let t_cls = if is_type_active {
+                                                        "lib-type-pill lib-type-pill-active"
+                                                    } else {
+                                                        "lib-type-pill"
+                                                    };
+                                                    let fam_id_btn = card.family_id.clone();
+                                                    let tid_btn = tid.clone();
+                                                    rsx! {
+                                                        button {
+                                                            key: "{card.family_id}-{tid}",
+                                                            class: "{t_cls}",
+                                                            onclick: move |_| {
+                                                                let mut app = state.write();
+                                                                app.select_library_family(
+                                                                    &fam_id_btn,
+                                                                    &tid_btn,
+                                                                );
+                                                                sync_bridge(&bridge.read(), &app);
+                                                            },
+                                                            "{tlabel}"
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
+                                        span { class: "lib-cat-badge", "{card.category_badge}" }
                                     }
                                 }
                             }
@@ -474,16 +476,6 @@ fn FamilyLibraryPane() -> Element {
                 }
             }
         }
-    }
-}
-
-fn truncate_label(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{}…", prefix.trim_end())
-    } else {
-        prefix
     }
 }
 
@@ -516,8 +508,8 @@ fn short_category_label(category: FamilyCategory) -> &'static str {
         FamilyCategory::Railing => "Railing",
         FamilyCategory::Elevator => "Elevator",
         FamilyCategory::CurtainWall => "Curtain",
-        FamilyCategory::Furniture => "Furn",
-        FamilyCategory::Foundation => "Found",
+        FamilyCategory::Furniture => "Furniture",
+        FamilyCategory::Foundation => "Footing",
         FamilyCategory::SiteLandscape => "Site",
         FamilyCategory::Equipment => "MEP",
         FamilyCategory::PlumbingFixture => "Plumb",

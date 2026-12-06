@@ -370,6 +370,8 @@ pub enum RibbonIcon {
     Stair,
     /// Bounded room tag with crosshairs.
     Room,
+    /// Parametric component library family placement.
+    Family,
     /// Rectangular HVAC supply/return duct.
     Duct,
     /// Cylindrical plumbing/process pipe with flange.
@@ -547,6 +549,11 @@ pub fn RibbonToolIcon(icon: RibbonIcon) -> Element {
                     line { x1: "3", y1: "3", x2: "17", y2: "17" }
                     line { x1: "17", y1: "3", x2: "3", y2: "17" }
                     rect { x: "7.5", y: "7.5", width: "5", height: "5" }
+                },
+                RibbonIcon::Family => rsx! {
+                    polygon { points: "10 2.5 16.5 6.2 16.5 13.8 10 17.5 3.5 13.8 3.5 6.2 10 2.5" }
+                    polyline { points: "3.5 6.2 10 10 16.5 6.2" }
+                    line { x1: "10", y1: "10", x2: "10", y2: "17.5" }
                 },
                 RibbonIcon::Duct => rsx! {
                     rect { x: "2.5", y: "6.5", width: "15", height: "7", rx: "0.6" }

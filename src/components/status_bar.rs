@@ -1,11 +1,49 @@
 //! Canonical `28px` bottom status bar with drawer toggle buttons, CDE status, cursor coordinates,
-//! `Snaps` / `Ortho` toggles, units, and view scale.
+//! `Snaps` / `Axis Lock` toggles, units, and view scale.
 
 use aecr_ai::DiffReviewStatus;
+use aecr_pig::{NodePayload, PigNode};
 use dioxus_native::prelude::*;
 
 use crate::authoring::AuthoringTool;
 use crate::state::{AppState, BottomDrawerTab};
+
+fn selected_node_anchor(node: &PigNode) -> Option<[f64; 3]> {
+    match &node.payload {
+        NodePayload::BoxSolid { origin, size } => {
+            let z = if node.name.to_ascii_lowercase().contains("beam") {
+                origin[2] + size[2]
+            } else {
+                origin[2] + size[2] * 0.5
+            };
+            Some([origin[0] + size[0] * 0.5, origin[1] + size[1] * 0.5, z])
+        }
+        NodePayload::CylinderSolid {
+            origin,
+            axis,
+            height,
+            ..
+        } => Some([
+            origin[0] + axis[0] * height * 0.5,
+            origin[1] + axis[1] * height * 0.5,
+            origin[2] + axis[2] * height * 0.5,
+        ]),
+        NodePayload::CustomJson(val) => {
+            let arr = val.get("origin")?.as_array()?;
+            if arr.len() < 3 {
+                return None;
+            }
+            Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?])
+        }
+        NodePayload::Level { elevation_m, .. } => Some([0.0, 0.0, *elevation_m]),
+        _ => None,
+    }
+}
+
+fn format_mm_coord(meters: f64) -> i64 {
+    let mm = (meters * 1000.0).round() as i64;
+    if mm == 0 { 0 } else { mm }
+}
 
 /// Bottom `28px` studio status bar.
 #[component]
@@ -31,11 +69,32 @@ pub fn StatusBar() -> Element {
             .iter()
             .filter(|g| g.status == DiffReviewStatus::Pending)
             .count();
-        let cursor = app
-            .authoring
-            .pending_start
-            .or_else(|| app.authoring.last_snap.map(|s| s.point))
-            .unwrap_or(app.camera.target);
+        let cursor = if let Some(pt) = app.authoring.preview_cursor {
+            if app.authoring.active_tool == AuthoringTool::PlaceFamily {
+                [pt[0], pt[1], app.placement_level_z_m()]
+            } else {
+                pt
+            }
+        } else if let Some(snap) = app.authoring.last_snap {
+            snap.point
+        } else if let Some(start) = app.authoring.pending_start {
+            start
+        } else if app.authoring.active_tool == AuthoringTool::PlaceFamily {
+            [
+                app.camera.target[0],
+                app.camera.target[1],
+                app.placement_level_z_m(),
+            ]
+        } else if app.authoring.active_tool == AuthoringTool::Select
+            && let Some(anchor) = app
+                .primary_selected()
+                .and_then(|id| app.bus.graph().get(id))
+                .and_then(selected_node_anchor)
+        {
+            anchor
+        } else {
+            app.camera.target
+        };
         (
             app.bus.graph().revision().get(),
             app.bottom_drawer_tab,
@@ -49,6 +108,9 @@ pub fn StatusBar() -> Element {
             app.authoring.active_tool,
         )
     };
+    let x_mm = format_mm_coord(target[0]);
+    let y_mm = format_mm_coord(target[1]);
+    let z_mm = format_mm_coord(target[2]);
 
     let drawer_btn = |tab: BottomDrawerTab| -> &'static str {
         if active_drawer == Some(tab) {
@@ -112,7 +174,7 @@ pub fn StatusBar() -> Element {
 
             div { class: "status-group",
                 span { class: "status-coords tabular-nums",
-                    "X: {target[0] * 1000.0:.0}  Y: {target[1] * 1000.0:.0}  Z: {target[2] * 1000.0:.0}"
+                    "X: {x_mm}  Y: {y_mm}  Z: {z_mm}"
                 }
                 span { class: "status-sep", "|" }
                 button {
@@ -138,7 +200,7 @@ pub fn StatusBar() -> Element {
                         let mut app = state.write();
                         app.ortho_enabled = !app.ortho_enabled;
                     },
-                    "Ortho"
+                    "Axis Lock"
                 }
                 span { class: "status-sep", "|" }
                 span { class: "tabular-nums", "Units: {units}" }
