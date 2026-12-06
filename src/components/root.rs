@@ -58,9 +58,12 @@ pub struct StudioRootProps {
     /// Whether to seed an active `pending_start` anchor for live authoring ghost preview.
     #[props(default)]
     pub seed_authoring_ghost: bool,
-    /// Whether the `[Model | Analysis]` FEA overlay mode starts enabled.
+    /// Whether the `[Model | Analysis | Rebar]` FEA overlay mode starts enabled.
     #[props(default)]
     pub initial_analysis_overlay: bool,
+    /// Whether live 3D rebar cage and X-ray concrete mode starts enabled.
+    #[props(default)]
+    pub initial_show_rebar_cages: bool,
     /// Initial Left Browser tab (`Model | Views | Coord`).
     #[props(default = BrowserTab::Model)]
     pub initial_browser_tab: BrowserTab,
@@ -105,6 +108,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     let initial_tool = props.initial_tool;
     let seed_authoring_ghost = props.seed_authoring_ghost;
     let initial_analysis_overlay = props.initial_analysis_overlay;
+    let initial_show_rebar_cages = props.initial_show_rebar_cages;
     let initial_browser_tab = props.initial_browser_tab;
     let initial_inspector_tab = props.initial_inspector_tab;
     let initial_bottom_drawer = props.initial_bottom_drawer;
@@ -157,6 +161,9 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 if initial_analysis_overlay {
                     let _ = s.run_tier2_verification();
                     s.set_analysis_overlay(true);
+                }
+                if initial_show_rebar_cages {
+                    s.set_show_rebar_cages(true);
                 }
                 if initial_section_cut {
                     s.toggle_section_box();
@@ -383,13 +390,22 @@ fn CenterTabBar() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
 
-    let (active_view, multiview_split, section_enabled, analysis_overlay, render_mode, is_ortho) = {
+    let (
+        active_view,
+        multiview_split,
+        section_enabled,
+        analysis_overlay,
+        show_rebar_cages,
+        render_mode,
+        is_ortho,
+    ) = {
         let app = state.read();
         (
             app.studio_view,
             app.multiview_split,
             app.section_enabled,
             app.analysis_overlay,
+            app.show_rebar_cages,
             app.render_mode,
             matches!(app.camera.projection, ProjectionMode::Orthographic { .. }),
         )
@@ -489,10 +505,11 @@ fn CenterTabBar() -> Element {
                 div { class: "vp-tabs-right",
                 div { class: "vp-seg-group",
                     button {
-                        class: seg_cls(!analysis_overlay),
+                        class: seg_cls(!analysis_overlay && !show_rebar_cages),
                         onclick: move |_| {
                             let mut app = state.write();
                             app.set_analysis_overlay(false);
+                            app.set_show_rebar_cages(false);
                             sync_bridge(&bridge.read(), &app);
                         },
                         "Model"
@@ -506,16 +523,26 @@ fn CenterTabBar() -> Element {
                         },
                         "Analysis"
                     }
+                    button {
+                        class: seg_cls(show_rebar_cages),
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            app.set_show_rebar_cages(true);
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "Rebar"
+                    }
                 }
 
                 div { class: "vp-seg-group",
                     for (mode, label) in render_modes {
                         button {
                             key: "rm-{label}",
-                            class: seg_cls(!analysis_overlay && render_mode == mode),
+                            class: seg_cls(!analysis_overlay && !show_rebar_cages && render_mode == mode),
                             onclick: move |_| {
                                 let mut app = state.write();
                                 app.set_analysis_overlay(false);
+                                app.set_show_rebar_cages(false);
                                 app.set_render_mode(mode);
                                 sync_bridge(&bridge.read(), &app);
                             },
@@ -619,6 +646,7 @@ mod tests {
                         initial_tool: AuthoringTool::Select,
                         seed_authoring_ghost: false,
                         initial_analysis_overlay: false,
+                        initial_show_rebar_cages: false,
                         initial_browser_tab: BrowserTab::Model,
                         initial_inspector_tab: InspectorTab::Properties,
                         initial_bottom_drawer: None,
@@ -639,6 +667,7 @@ mod tests {
                     initial_tool: AuthoringTool::Select,
                     seed_authoring_ghost: false,
                     initial_analysis_overlay: false,
+                    initial_show_rebar_cages: false,
                     initial_browser_tab: BrowserTab::Model,
                     initial_inspector_tab: InspectorTab::Properties,
                     initial_bottom_drawer: None,

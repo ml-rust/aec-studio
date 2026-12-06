@@ -319,6 +319,22 @@ impl AppState {
         self.handle_viewport_world_click(hit)
     }
 
+    /// Updates [`AuthoringSession::preview_cursor`] by intersecting the pointer ray with the
+    /// active family placement level plane (`z = self.placement_level_z_m()`).
+    pub fn update_family_preview_cursor(&mut self, x_px: f64, y_px: f64) -> Option<[f64; 3]> {
+        if self.authoring.active_tool != AuthoringTool::PlaceFamily {
+            return None;
+        }
+        let (w, h) = self.viewport_size;
+        let ray = self
+            .camera
+            .screen_to_world_ray(x_px, y_px, f64::from(w.max(1)), f64::from(h.max(1)))
+            .ok()?;
+        let hit = ray_intersect_z_plane(&ray, self.placement_level_z_m())?;
+        self.authoring.preview_cursor = Some(hit);
+        Some(hit)
+    }
+
     /// Activates `tool`, clears any pending two-click anchor, and updates the status message.
     pub fn set_authoring_tool(&mut self, tool: AuthoringTool) {
         self.authoring.active_tool = tool;
@@ -422,7 +438,8 @@ impl AppState {
                     }
                     None => (self.active_family_type_id.clone(), false),
                 };
-                self.place_authoring_family(&family_id, &type_id, snapped, hosted)
+                let overrides = self.family_param_overrides.clone();
+                self.place_family_with_overrides(&family_id, &type_id, snapped, hosted, overrides)
             }
             AuthoringTool::Measure => self.handle_measure_click(snapped),
             AuthoringTool::Move => self.handle_move_click(snapped),
@@ -1081,6 +1098,70 @@ mod tests {
             .ok_or_else(|| AppError::InvalidInput("missing origin z".to_owned()))?;
         assert!((rot - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
         assert!((z - 0.15).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn family_dimension_steppers_update_placed_node() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        state.authoring.snap_tolerance_m = 0.0;
+        let initial_hash = state.bus.graph().root_hash();
+
+        state.select_library_family("furn-plaza-bench", "2200-backless");
+        assert!(state.family_param_overrides.is_empty());
+
+        // Step width +300 mm (2200 -> 2500), height +100 mm (450 -> 550), and vertical offset +100 mm.
+        state.adjust_family_length_param("width_m", 0.30);
+        state.adjust_family_length_param("height_m", 0.10);
+        state.adjust_placement_offset_mm(100);
+        state.authoring.preview_cursor = Some([4.5, -2.8, 0.0]);
+
+        let ghost = state.active_family_ghost_spec().ok_or_else(|| {
+            AppError::InvalidInput("expected active family ghost spec".to_owned())
+        })?;
+        assert_eq!(ghost.0, "furn-plaza-bench");
+        assert!((f64::from(ghost.2[0]) - 2.50).abs() < 1e-5);
+        assert!((f64::from(ghost.2[2]) - 0.55).abs() < 1e-5);
+
+        let _ = state.handle_viewport_world_click([4.5, -2.8, 0.0])?;
+        let bench_id = state
+            .primary_selected()
+            .ok_or_else(|| AppError::InvalidInput("expected placed bench id".to_owned()))?;
+        let bench_node = state
+            .bus
+            .graph()
+            .get(bench_id)
+            .ok_or_else(|| AppError::InvalidInput("expected placed bench node".to_owned()))?;
+        let NodePayload::CustomJson(ref json) = bench_node.payload else {
+            return Err(AppError::InvalidInput(
+                "expected CustomJson payload on placed bench".to_owned(),
+            ));
+        };
+        let dims = json
+            .get("dimensions_m")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| AppError::InvalidInput("missing dimensions_m".to_owned()))?;
+        let dx = dims
+            .first()
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| AppError::InvalidInput("missing dimensions_m[0]".to_owned()))?;
+        let dz = dims
+            .get(2)
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| AppError::InvalidInput("missing dimensions_m[2]".to_owned()))?;
+        let origin_z = json
+            .get("origin")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.get(2))
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| AppError::InvalidInput("missing origin[2]".to_owned()))?;
+
+        assert!((dx - 2.50).abs() < 1e-6);
+        assert!((dz - 0.55).abs() < 1e-6);
+        assert!((origin_z - 0.10).abs() < 1e-6);
+
+        state.undo()?;
+        assert_eq!(state.bus.graph().root_hash(), initial_hash);
         Ok(())
     }
 }

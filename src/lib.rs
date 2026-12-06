@@ -12,6 +12,7 @@ pub mod error;
 pub mod gpu_compositor;
 pub mod io;
 pub mod live_mcp;
+pub mod rebar_detail;
 pub mod screenshots;
 pub mod shortcuts;
 pub mod state;

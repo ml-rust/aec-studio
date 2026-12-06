@@ -16,10 +16,29 @@ use wgpu_context::DeviceHandle;
 
 use crate::authoring::AuthoringTool;
 use crate::gpu_compositor::GpuCompositor;
+use crate::rebar_detail::{
+    MemberRebarSchedule, build_member_rebar_schedule, cage_point_to_world,
+    should_render_cage_for_node,
+};
 use crate::state::{AppState, ThemeMode};
 
 const DARK_CLEAR_RGBA_U8: [u8; 4] = [13, 17, 23, 255];
 const LIGHT_CLEAR_RGBA_U8: [u8; 4] = [241, 245, 249, 255];
+
+/// Active parametric family placement ghost descriptor for live 3D viewport preview.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FamilyPlacementGhost {
+    /// Active parametric family identifier.
+    pub family_id: String,
+    /// Parametric category slug.
+    pub category: String,
+    /// Preview world origin `[x, y, z]` in meters.
+    pub origin: [f32; 3],
+    /// Effective `[width_m, depth_m, height_m]` extents in meters.
+    pub dimensions_m: [f32; 3],
+    /// Z-axis placement rotation in radians around `origin.xy`.
+    pub rotation_rad: f32,
+}
 
 /// Immutable frame snapshot synchronized from [`AppState`] into [`AecrViewportWidget`].
 #[derive(Debug, Clone)]
@@ -46,6 +65,8 @@ pub struct ViewportSnapshot {
     pub section_enabled: bool,
     /// Whether FEA displacement/utilization color overlay is active.
     pub analysis_overlay: bool,
+    /// Whether live 3D rebar cages and X-ray concrete shells are active.
+    pub show_rebar_cages: bool,
     /// Active UI color theme driving viewport backdrop and grid palette.
     pub theme: ThemeMode,
     /// Active authoring tool (used for live 3D ghost solid preview).
@@ -56,6 +77,8 @@ pub struct ViewportSnapshot {
     pub preview_cursor: Option<[f64; 3]>,
     /// Most recent CAD snap point `[x, y, z]` in meters.
     pub last_snap_point: Option<[f64; 3]>,
+    /// Active `PlaceFamily` 3D placement ghost preview at the cursor.
+    pub family_ghost: Option<FamilyPlacementGhost>,
     /// Monotonic counter bumped only when PIG geometry, nodes, or transforms change.
     pub geometry_revision: u64,
     /// Monotonic counter bumped when selection, verification, clash, or diff overlays change.
@@ -80,16 +103,34 @@ impl ViewportSnapshot {
             section_box: state.section_box,
             section_enabled: state.section_enabled,
             analysis_overlay: state.analysis_overlay,
+            show_rebar_cages: state.show_rebar_cages,
             theme: state.theme,
             active_tool: state.authoring.active_tool,
             pending_start: state.authoring.pending_start,
             preview_cursor: state.authoring.preview_cursor,
             last_snap_point: state.authoring.last_snap.map(|s| s.point),
+            family_ghost: build_family_ghost_from_state(state),
             geometry_revision: state.geometry_revision,
             overlay_revision: state.overlay_revision,
             scene_revision: state.scene_revision,
         }
     }
+}
+
+fn build_family_ghost_from_state(state: &AppState) -> Option<FamilyPlacementGhost> {
+    if state.authoring.active_tool != AuthoringTool::PlaceFamily {
+        return None;
+    }
+    let cursor = state.authoring.preview_cursor?;
+    let (family_id, category, dimensions_m) = state.active_family_ghost_spec()?;
+    let z_m = state.placement_level_z_m() + f64::from(state.placement_offset_mm) * 0.001;
+    Some(FamilyPlacementGhost {
+        family_id,
+        category,
+        origin: [cursor[0] as f32, cursor[1] as f32, z_m as f32],
+        dimensions_m,
+        rotation_rad: f64::from(state.placement_rotation_deg % 360).to_radians() as f32,
+    })
 }
 
 /// Thread-safe shared state between Dioxus reactive components and [`AecrViewportWidget`].
@@ -118,14 +159,18 @@ pub fn new_shared_bridge(state: &AppState) -> SharedViewportBridge {
 
 /// Updates `bridge` with the latest [`ViewportSnapshot`] from `state`.
 pub fn sync_bridge(bridge: &SharedViewportBridge, state: &AppState) {
+    let next_ghost = build_family_ghost_from_state(state);
     if let Ok(mut guard) = bridge.lock()
         && (guard.latest.scene_revision != state.scene_revision
             || guard.latest.geometry_revision != state.geometry_revision
             || guard.latest.overlay_revision != state.overlay_revision
             || guard.latest.theme != state.theme
+            || guard.latest.show_rebar_cages != state.show_rebar_cages
+            || guard.latest.analysis_overlay != state.analysis_overlay
             || guard.latest.active_tool != state.authoring.active_tool
             || guard.latest.pending_start != state.authoring.pending_start
-            || guard.latest.preview_cursor != state.authoring.preview_cursor)
+            || guard.latest.preview_cursor != state.authoring.preview_cursor
+            || guard.latest.family_ghost != next_ghost)
     {
         guard.latest = ViewportSnapshot::from_state(state);
         guard.dirty = true;
@@ -155,6 +200,13 @@ enum FeaElementProfile {
     Other,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RebarXrayRole {
+    Opaque,
+    FrameMember,
+    SuspendedSlab,
+}
+
 /// Tessellated CPU scene buffers cached across camera and overlay updates keyed on
 /// `geometry_revision`.
 struct CachedCpuScene {
@@ -169,6 +221,10 @@ struct CachedCpuScene {
     instance_color_overrides: Vec<Option<[f32; 3]>>,
     /// Per-instance structural role used by FEA displacement contours.
     instance_fea_profiles: Vec<FeaElementProfile>,
+    /// Per-instance concrete X-ray translucency role in Rebar Cage mode.
+    instance_xray_roles: Vec<RebarXrayRole>,
+    /// Cached 3D BS 8666 reinforcement cages for Level 01/02 RC frame members.
+    rebar_cages: Vec<MemberRebarSchedule>,
     /// World-space sharp dihedral / boundary structural edges `(a, b, inst_idx)` for outlines.
     feature_edges: Vec<([f32; 3], [f32; 3], usize)>,
 }
@@ -232,6 +288,21 @@ impl CachedCpuScene {
             .map(|&nid| classify_fea_profile(&snap.snapshot, nid))
             .collect();
 
+        let instance_xray_roles = instance_nodes
+            .iter()
+            .map(|&nid| classify_rebar_xray_role(&snap.snapshot, nid))
+            .collect();
+
+        let mut rebar_cages = Vec::new();
+        for node in snap.snapshot.nodes.values() {
+            let is_sel = snap.selected.contains(&node.id);
+            if should_render_cage_for_node(node, is_sel)
+                && let Ok(Some(sched)) = build_member_rebar_schedule(node)
+            {
+                rebar_cages.push(sched);
+            }
+        }
+
         let feature_edges =
             extract_feature_edges(&positions, &indices, &vertex_instance, &instance_transforms);
 
@@ -245,6 +316,8 @@ impl CachedCpuScene {
             instance_nodes,
             instance_color_overrides,
             instance_fea_profiles,
+            instance_xray_roles,
+            rebar_cages,
             feature_edges,
         })
     }
@@ -1799,6 +1872,16 @@ fn rasterize_cpu_scene(
         if v0.state == OverlayState::Added as u32 && ctx.render_mode != RenderMode::DiffOverlay {
             continue;
         }
+        if snap.show_rebar_cages
+            && scene
+                .instance_xray_roles
+                .get(v0.inst_idx)
+                .copied()
+                .unwrap_or(RebarXrayRole::Opaque)
+                != RebarXrayRole::Opaque
+        {
+            continue;
+        }
         let Some(v1) = load_vertex(
             i1,
             &scene.positions,
@@ -1851,13 +1934,56 @@ fn rasterize_cpu_scene(
         }
     }
 
+    let edge_depth_buf = if snap.show_rebar_cages {
+        let opaque_depth = depth_buf.clone();
+        let mut active_cages = scene.rebar_cages.clone();
+        for &sel_id in &snap.selected {
+            if !active_cages.iter().any(|c| c.node_id == sel_id)
+                && let Some(node) = snap.snapshot.nodes.get(&sel_id)
+                && let Ok(Some(extra)) = build_member_rebar_schedule(node)
+            {
+                active_cages.push(extra);
+            }
+        }
+        draw_rebar_cages_3d(
+            &active_cages,
+            &mut color_buf,
+            &mut depth_buf,
+            w_usize,
+            h_usize,
+            &vp,
+            &section_planes,
+            snap.section_enabled,
+            snap.theme,
+        );
+        rasterize_xray_concrete_shells(
+            &ctx,
+            scene,
+            &instance_states,
+            &opaque_depth,
+            &mut color_buf,
+        );
+        Some(opaque_depth)
+    } else {
+        None
+    };
+
     // Crisp 1px silhouette & structural edge outlines (Revit/Tekla shaded-with-edges style) plus
-    // bright selection outlines (especially critical in FEA Analysis contour mode).
-    if matches!(snap.render_mode, RenderMode::PbrLite | RenderMode::Clay) {
-        let edge_rgba = match snap.theme {
+    // bright selection outlines (especially critical in FEA Analysis contour and Rebar modes).
+    if matches!(snap.render_mode, RenderMode::PbrLite | RenderMode::Clay) || snap.show_rebar_cages {
+        let base_edge_rgba = match snap.theme {
             ThemeMode::Light => [51_u8, 65, 85, 196], // crisp dark-slate #334155
             ThemeMode::Dark => [18_u8, 26, 38, 210],  // crisp structural crease #121a26
         };
+        let xray_frame_edge_rgba = match snap.theme {
+            ThemeMode::Light => [51_u8, 84, 124, 152],
+            ThemeMode::Dark => [148_u8, 196, 245, 138],
+        };
+        let xray_slab_edge_rgba = match snap.theme {
+            ThemeMode::Light => [71_u8, 85, 105, 62],
+            ThemeMode::Dark => [120_u8, 152, 192, 58],
+        };
+        let edge_depth = edge_depth_buf.as_deref().unwrap_or(&depth_buf);
         let mut selected_edges: Vec<([f32; 3], [f32; 3])> = Vec::new();
         for &(a, b, inst_idx) in &scene.feature_edges {
             let inst_state = instance_states.get(inst_idx).copied().unwrap_or(0);
@@ -1879,12 +2005,28 @@ fn rasterize_cpu_scene(
             } else {
                 (a, b)
             };
-            if snap.analysis_overlay && inst_state == OverlayState::Selected as i32 {
+            if (snap.analysis_overlay || snap.show_rebar_cages)
+                && inst_state == OverlayState::Selected as i32
+            {
                 selected_edges.push((pa, pb));
             } else {
+                let edge_rgba = if snap.show_rebar_cages {
+                    match scene
+                        .instance_xray_roles
+                        .get(inst_idx)
+                        .copied()
+                        .unwrap_or(RebarXrayRole::Opaque)
+                    {
+                        RebarXrayRole::Opaque => base_edge_rgba,
+                        RebarXrayRole::FrameMember => xray_frame_edge_rgba,
+                        RebarXrayRole::SuspendedSlab => xray_slab_edge_rgba,
+                    }
+                } else {
+                    base_edge_rgba
+                };
                 draw_edge_line_3d(
                     &mut color_buf,
-                    &depth_buf,
+                    edge_depth,
                     w_usize,
                     h_usize,
                     &vp,
@@ -1896,33 +2038,56 @@ fn rasterize_cpu_scene(
                 );
             }
         }
-        for &(pa, pb) in &selected_edges {
-            draw_selected_outline_3d(
-                &mut color_buf,
-                &depth_buf,
-                w_usize,
-                h_usize,
-                &vp,
-                pa,
-                pb,
-                &section_planes,
-                snap.section_enabled,
-                false,
-            );
-        }
-        for &(pa, pb) in &selected_edges {
-            draw_selected_outline_3d(
-                &mut color_buf,
-                &depth_buf,
-                w_usize,
-                h_usize,
-                &vp,
-                pa,
-                pb,
-                &section_planes,
-                snap.section_enabled,
-                true,
-            );
+        let selected_rebar_rgba = match snap.theme {
+            ThemeMode::Light => [37_u8, 99, 235, 240], // #2563eb crisp blueprint outline
+            ThemeMode::Dark => [56_u8, 189, 248, 245], // #38bdf8 crisp cyan X-ray outline
+        };
+        if snap.show_rebar_cages && !snap.analysis_overlay {
+            for &(pa, pb) in &selected_edges {
+                draw_edge_line_3d(
+                    &mut color_buf,
+                    edge_depth,
+                    w_usize,
+                    h_usize,
+                    &vp,
+                    pa,
+                    pb,
+                    selected_rebar_rgba,
+                    &section_planes,
+                    snap.section_enabled,
+                );
+            }
+        } else {
+            for &(pa, pb) in &selected_edges {
+                draw_selected_outline_3d(
+                    &mut color_buf,
+                    edge_depth,
+                    w_usize,
+                    h_usize,
+                    &vp,
+                    pa,
+                    pb,
+                    &section_planes,
+                    snap.section_enabled,
+                    snap.theme,
+                    false,
+                );
+            }
+            for &(pa, pb) in &selected_edges {
+                draw_selected_outline_3d(
+                    &mut color_buf,
+                    edge_depth,
+                    w_usize,
+                    h_usize,
+                    &vp,
+                    pa,
+                    pb,
+                    &section_planes,
+                    snap.section_enabled,
+                    snap.theme,
+                    true,
+                );
+            }
         }
     }
 
@@ -1937,7 +2102,7 @@ fn rasterize_cpu_scene(
         snap.theme,
     );
 
-    // Translucent cyan/blue 3D ghost solid preview for interactive beam/wall authoring.
+    // Translucent cyan/blue 3D ghost solid preview for interactive beam/wall/family authoring.
     draw_authoring_ghost_solid(snap, &mut color_buf, &depth_buf, w_usize, h_usize, &vp);
 
     draw_floor_grid(
@@ -1948,6 +2113,20 @@ fn rasterize_cpu_scene(
         &vp,
         snap.theme,
     );
+
+    if snap.analysis_overlay {
+        draw_fea_support_symbols(
+            &snap.snapshot,
+            &mut color_buf,
+            &mut depth_buf,
+            w_usize,
+            h_usize,
+            &vp,
+            &section_planes,
+            snap.section_enabled,
+            snap.theme,
+        );
+    }
 
     Some(color_buf)
 }
@@ -2900,7 +3079,7 @@ fn draw_ground_contact_shadow(
 }
 
 /// Draws a crisp thickened 3D selection outline layer (`Halo` or `Core`) for the active
-/// selected structural member in FEA Analysis contour mode.
+/// selected structural member in FEA Analysis contour and Rebar Cage modes.
 #[allow(clippy::too_many_arguments)]
 fn draw_selected_outline_3d(
     color_buf: &mut [u8],
@@ -2912,6 +3091,7 @@ fn draw_selected_outline_3d(
     mut b: [f32; 3],
     section_planes: &[[f32; 4]; 6],
     section_enabled: bool,
+    theme: ThemeMode,
     core_pass: bool,
 ) {
     if section_enabled {
@@ -2992,13 +3172,20 @@ fn draw_selected_outline_3d(
     let inv_steps = 1.0 / steps;
     let depth_bias = 0.0012_f32;
 
-    let (offsets, col): (&[(isize, isize)], [u8; 3]) = if core_pass {
-        (&[(0_isize, 0_isize)][..], [255_u8, 255, 255])
-    } else {
-        (&[(0_isize, 0_isize)][..], [15_u8, 23, 42])
+    let (offsets, col): (&[(isize, isize)], [u8; 3]) = match (theme, core_pass) {
+        (ThemeMode::Light, true) => (&[(0, 0), (1, 0), (0, 1)][..], [15_u8, 23, 42]), // #0F172A
+        (ThemeMode::Light, false) => (
+            &[(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)][..],
+            [248_u8, 250, 252],
+        ),
+        (ThemeMode::Dark, true) => (&[(0, 0), (1, 0), (0, 1)][..], [248_u8, 250, 252]), // #F8FAFC
+        (ThemeMode::Dark, false) => (
+            &[(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)][..],
+            [15_u8, 23, 42],
+        ),
     };
     for s in 0..=step_count {
-        if core_pass && (s / 5) % 2 == 1 {
+        if core_pass && (s / 6) % 2 == 1 {
             continue;
         }
         let t = s as f32 * inv_steps;
@@ -3156,6 +3343,737 @@ fn draw_edge_line_3d(
     }
 }
 
+fn classify_rebar_xray_role(snapshot: &PigSnapshot, node_id: NodeId) -> RebarXrayRole {
+    let Some(node) = snapshot.nodes.get(&node_id) else {
+        return RebarXrayRole::Opaque;
+    };
+    let lower = node.name.to_ascii_lowercase();
+    if matches!(node.payload, NodePayload::CylinderSolid { .. })
+        || lower.contains("col")
+        || lower.contains("beam")
+    {
+        RebarXrayRole::FrameMember
+    } else if (lower.contains("slab") || lower.contains("roof")) && !lower.contains("level 01") {
+        RebarXrayRole::SuspendedSlab
+    } else {
+        RebarXrayRole::Opaque
+    }
+}
+
+/// Renders 3D BS 8666:2020 steel reinforcing bars (warm copper/gold longitudinal bars and bright
+/// cyan `Shape51` closed seismic stirrups) with true 3D depth occlusion and cylindrical shading.
+#[allow(clippy::too_many_arguments)]
+fn draw_rebar_cages_3d(
+    cages: &[MemberRebarSchedule],
+    color_buf: &mut [u8],
+    depth_buf: &mut [f32],
+    width: usize,
+    height: usize,
+    vp: &[[f32; 4]; 4],
+    section_planes: &[[f32; 4]; 6],
+    section_enabled: bool,
+    theme: ThemeMode,
+) {
+    for sched in cages {
+        for bar in &sched.cage.bars {
+            let is_link = bar.shape_code == "51" || bar.diameter_mm <= 12;
+            let (base_rgb, spec_rgb, half_w_px, z_bias) = if is_link {
+                match theme {
+                    ThemeMode::Dark => (
+                        [24.0_f32, 198.0, 232.0],
+                        [186.0_f32, 246.0, 255.0],
+                        1.15_f32,
+                        0.0_f32,
+                    ),
+                    ThemeMode::Light => (
+                        [8.0_f32, 145.0, 178.0],
+                        [103.0_f32, 232.0, 249.0],
+                        1.15_f32,
+                        0.0_f32,
+                    ),
+                }
+            } else {
+                let rad = if bar.diameter_mm >= 25 {
+                    2.05_f32
+                } else {
+                    1.75_f32
+                };
+                match theme {
+                    ThemeMode::Dark => (
+                        [242.0_f32, 152.0, 44.0],
+                        [255.0_f32, 224.0, 150.0],
+                        rad,
+                        -0.00004_f32,
+                    ),
+                    ThemeMode::Light => (
+                        [214.0_f32, 102.0, 16.0],
+                        [252.0_f32, 192.0, 92.0],
+                        rad,
+                        -0.00004_f32,
+                    ),
+                }
+            };
+
+            let pts = bar.points();
+            for pair in pts.windows(2) {
+                let pa = cage_point_to_world(sched.world_origin, sched.swap_xy_axes, pair[0]);
+                let pb = cage_point_to_world(sched.world_origin, sched.swap_xy_axes, pair[1]);
+                draw_rebar_capsule_3d(
+                    color_buf,
+                    depth_buf,
+                    width,
+                    height,
+                    vp,
+                    pa,
+                    pb,
+                    base_rgb,
+                    spec_rgb,
+                    half_w_px,
+                    z_bias,
+                    section_planes,
+                    section_enabled,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rebar_capsule_3d(
+    color_buf: &mut [u8],
+    depth_buf: &mut [f32],
+    width: usize,
+    height: usize,
+    vp: &[[f32; 4]; 4],
+    mut a: [f32; 3],
+    mut b: [f32; 3],
+    base_rgb: [f32; 3],
+    spec_rgb: [f32; 3],
+    half_w_px: f32,
+    z_bias: f32,
+    section_planes: &[[f32; 4]; 6],
+    section_enabled: bool,
+) {
+    if section_enabled {
+        for plane in section_planes {
+            let da = plane[0] * a[0] + plane[1] * a[1] + plane[2] * a[2] + plane[3];
+            let db = plane[0] * b[0] + plane[1] * b[1] + plane[2] * b[2] + plane[3];
+            if da < 0.0 && db < 0.0 {
+                return;
+            }
+            if (da < 0.0) != (db < 0.0) {
+                let denom = da - db;
+                let t = if denom.abs() > 1e-6 {
+                    (da / denom).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let mid = [
+                    a[0] + (b[0] - a[0]) * t,
+                    a[1] + (b[1] - a[1]) * t,
+                    a[2] + (b[2] - a[2]) * t,
+                ];
+                if da < 0.0 {
+                    a = mid;
+                } else {
+                    b = mid;
+                }
+            }
+        }
+    }
+
+    let mut c0 = mul_mat4_vec4(vp, [a[0], a[1], a[2], 1.0]);
+    let mut c1 = mul_mat4_vec4(vp, [b[0], b[1], b[2], 1.0]);
+    let in0 = c0[2] >= 0.0 && c0[3] > 1e-4;
+    let in1 = c1[2] >= 0.0 && c1[3] > 1e-4;
+    if !in0 && !in1 {
+        return;
+    }
+    if in0 != in1 {
+        let denom = c0[2] - c1[2];
+        let t = if denom.abs() > 1e-6 {
+            (c0[2] / denom).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let clipped = [
+            c0[0] + (c1[0] - c0[0]) * t,
+            c0[1] + (c1[1] - c0[1]) * t,
+            c0[2] + (c1[2] - c0[2]) * t,
+            c0[3] + (c1[3] - c0[3]) * t,
+        ];
+        if !in0 {
+            c0 = clipped;
+        } else {
+            c1 = clipped;
+        }
+    }
+    if c0[3] <= 1e-4 || c1[3] <= 1e-4 {
+        return;
+    }
+
+    let wf = width as f32;
+    let hf = height as f32;
+    let x0 = (c0[0] / c0[3] * 0.5 + 0.5) * wf;
+    let y0 = (0.5 - c0[1] / c0[3] * 0.5) * hf;
+    let z0 = c0[2] / c0[3];
+
+    let x1 = (c1[0] / c1[3] * 0.5 + 0.5) * wf;
+    let y1 = (0.5 - c1[1] / c1[3] * 0.5) * hf;
+    let z1 = c1[2] / c1[3];
+
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let seg_len2 = dx * dx + dy * dy;
+    let pad = half_w_px + 0.65;
+    let min_x = (x0.min(x1) - pad).floor().max(0.0) as usize;
+    let max_x = ((x0.max(x1) + pad).ceil().min(wf - 1.0).max(0.0) as usize).min(width - 1);
+    let min_y = (y0.min(y1) - pad).floor().max(0.0) as usize;
+    let max_y = ((y0.max(y1) + pad).ceil().min(hf - 1.0).max(0.0) as usize).min(height - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    for py in min_y..=max_y {
+        let fy = py as f32 + 0.5;
+        let row_off = py * width;
+        for px in min_x..=max_x {
+            let fx = px as f32 + 0.5;
+            let t = if seg_len2 > 1e-5 {
+                (((fx - x0) * dx + (fy - y0) * dy) / seg_len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cx = x0 + dx * t;
+            let cy = y0 + dy * t;
+            let dist = (fx - cx).hypot(fy - cy);
+            if dist > pad {
+                continue;
+            }
+            let z = (z0 + (z1 - z0) * t + z_bias).clamp(0.0, 1.0);
+            let idx = row_off + px;
+            if z >= depth_buf[idx] {
+                continue;
+            }
+
+            let cov = if dist <= half_w_px {
+                1.0_f32
+            } else {
+                ((pad - dist) / 0.65).clamp(0.0, 1.0)
+            };
+            if cov <= 0.02 {
+                continue;
+            }
+            if dist <= half_w_px {
+                depth_buf[idx] = z;
+            }
+
+            let u = (dist / half_w_px.max(0.5)).clamp(0.0, 1.0);
+            let cyl = (1.0 - u * u).sqrt();
+            let shade = 0.56 + 0.44 * cyl;
+            let spec = cyl.powf(3.0) * 0.45;
+            let r = (base_rgb[0] * shade + (spec_rgb[0] - base_rgb[0]) * spec).min(255.0);
+            let g = (base_rgb[1] * shade + (spec_rgb[1] - base_rgb[1]) * spec).min(255.0);
+            let b_ch = (base_rgb[2] * shade + (spec_rgb[2] - base_rgb[2]) * spec).min(255.0);
+
+            let out_off = idx * 4;
+            if cov >= 0.99 {
+                color_buf[out_off] = r as u8;
+                color_buf[out_off + 1] = g as u8;
+                color_buf[out_off + 2] = b_ch as u8;
+                color_buf[out_off + 3] = 255;
+            } else {
+                let inv_c = 1.0 - cov;
+                color_buf[out_off] = (r * cov + f32::from(color_buf[out_off]) * inv_c) as u8;
+                color_buf[out_off + 1] =
+                    (g * cov + f32::from(color_buf[out_off + 1]) * inv_c) as u8;
+                color_buf[out_off + 2] =
+                    (b_ch * cov + f32::from(color_buf[out_off + 2]) * inv_c) as u8;
+                color_buf[out_off + 3] = 255;
+            }
+        }
+    }
+}
+
+/// Alpha-blends cool translucent X-ray concrete shells around RC beams, columns, and floor
+/// plates so the internal steel cages remain sharply legible.
+fn rasterize_xray_concrete_shells(
+    ctx: &RasterContext<'_>,
+    scene: &CachedCpuScene,
+    instance_states: &[i32],
+    opaque_depth: &[f32],
+    color_buf: &mut [u8],
+) {
+    let mut frame_depth = opaque_depth.to_vec();
+    let mut slab_depth = opaque_depth.to_vec();
+    let wf = ctx.width as f32;
+    let hf = ctx.height as f32;
+
+    for tri in scene.indices.as_chunks::<3>().0 {
+        let (Ok(i0), Ok(i1), Ok(i2)) = (
+            usize::try_from(tri[0]),
+            usize::try_from(tri[1]),
+            usize::try_from(tri[2]),
+        ) else {
+            continue;
+        };
+        let Some(v0) = load_vertex(
+            i0,
+            &scene.positions,
+            &scene.normals,
+            &scene.vertex_instance,
+            &scene.instance_transforms,
+            instance_states,
+            &scene.instance_fea_profiles,
+            &ctx.vp,
+            false,
+        ) else {
+            continue;
+        };
+        if v0.state == OverlayState::Added as u32 && ctx.render_mode != RenderMode::DiffOverlay {
+            continue;
+        }
+        let role = scene
+            .instance_xray_roles
+            .get(v0.inst_idx)
+            .copied()
+            .unwrap_or(RebarXrayRole::Opaque);
+        if role == RebarXrayRole::Opaque {
+            continue;
+        }
+        let (Some(v1), Some(v2)) = (
+            load_vertex(
+                i1,
+                &scene.positions,
+                &scene.normals,
+                &scene.vertex_instance,
+                &scene.instance_transforms,
+                instance_states,
+                &scene.instance_fea_profiles,
+                &ctx.vp,
+                false,
+            ),
+            load_vertex(
+                i2,
+                &scene.positions,
+                &scene.normals,
+                &scene.vertex_instance,
+                &scene.instance_transforms,
+                instance_states,
+                &scene.instance_fea_profiles,
+                &ctx.vp,
+                false,
+            ),
+        ) else {
+            continue;
+        };
+
+        let mut clipped = [v0, v1, v2, v0];
+        let count = clip_triangle_near(&mut clipped);
+        if count < 3 {
+            continue;
+        }
+
+        let (base_rgb, base_alpha, layer_depth) = match role {
+            RebarXrayRole::FrameMember => {
+                let col = if v0.state == OverlayState::Selected as u32 {
+                    match ctx.theme {
+                        ThemeMode::Dark => [96.0_f32, 165.0, 250.0],
+                        ThemeMode::Light => [59.0_f32, 130.0, 246.0],
+                    }
+                } else {
+                    match ctx.theme {
+                        ThemeMode::Dark => [118.0_f32, 156.0, 198.0],
+                        ThemeMode::Light => [92.0_f32, 128.0, 168.0],
+                    }
+                };
+                let alpha = match (ctx.theme, v0.state == OverlayState::Selected as u32) {
+                    (ThemeMode::Dark, true) => 0.24_f32,
+                    (ThemeMode::Dark, false) => 0.19_f32,
+                    (ThemeMode::Light, true) => 0.22_f32,
+                    (ThemeMode::Light, false) => 0.17_f32,
+                };
+                (col, alpha, &mut frame_depth)
+            }
+            RebarXrayRole::SuspendedSlab => {
+                let col = match ctx.theme {
+                    ThemeMode::Dark => [112.0_f32, 138.0, 174.0],
+                    ThemeMode::Light => [120.0_f32, 142.0, 168.0],
+                };
+                (col, 0.065_f32, &mut slab_depth)
+            }
+            RebarXrayRole::Opaque => continue,
+        };
+
+        let tris = if count == 4 {
+            [
+                (clipped[0], clipped[1], clipped[2]),
+                (clipped[0], clipped[2], clipped[3]),
+            ]
+        } else {
+            [
+                (clipped[0], clipped[1], clipped[2]),
+                (clipped[0], clipped[1], clipped[2]),
+            ]
+        };
+        let tri_count = if count == 4 { 2 } else { 1 };
+        for &(tv0, tv1, tv2) in &tris[..tri_count] {
+            if tv0.clip[3] <= 1e-5 || tv1.clip[3] <= 1e-5 || tv2.clip[3] <= 1e-5 {
+                continue;
+            }
+            let inv_w0 = 1.0 / tv0.clip[3];
+            let inv_w1 = 1.0 / tv1.clip[3];
+            let inv_w2 = 1.0 / tv2.clip[3];
+            let s0 = [
+                (tv0.clip[0] * inv_w0 * 0.5 + 0.5) * wf,
+                (0.5 - tv0.clip[1] * inv_w0 * 0.5) * hf,
+                tv0.clip[2] * inv_w0,
+            ];
+            let s1 = [
+                (tv1.clip[0] * inv_w1 * 0.5 + 0.5) * wf,
+                (0.5 - tv1.clip[1] * inv_w1 * 0.5) * hf,
+                tv1.clip[2] * inv_w1,
+            ];
+            let s2 = [
+                (tv2.clip[0] * inv_w2 * 0.5 + 0.5) * wf,
+                (0.5 - tv2.clip[1] * inv_w2 * 0.5) * hf,
+                tv2.clip[2] * inv_w2,
+            ];
+            let area2 = edge_fn(s0, s1, s2[0], s2[1]);
+            if !area2.is_finite() || area2 <= 1e-3 {
+                continue;
+            }
+            let inv_area2 = 1.0 / area2;
+            let min_x = s0[0].min(s1[0]).min(s2[0]).floor().max(0.0) as usize;
+            let max_x = (s0[0].max(s1[0]).max(s2[0]).ceil().min(wf - 1.0).max(0.0) as usize)
+                .min(ctx.width - 1);
+            let min_y = s0[1].min(s1[1]).min(s2[1]).floor().max(0.0) as usize;
+            let max_y = (s0[1].max(s1[1]).max(s2[1]).ceil().min(hf - 1.0).max(0.0) as usize)
+                .min(ctx.height - 1);
+            if min_x > max_x || min_y > max_y {
+                continue;
+            }
+
+            for py in min_y..=max_y {
+                let fy = py as f32 + 0.5;
+                let row_off = py * ctx.width;
+                for px in min_x..=max_x {
+                    let fx = px as f32 + 0.5;
+                    let b0 = edge_fn(s1, s2, fx, fy) * inv_area2;
+                    let b1 = edge_fn(s2, s0, fx, fy) * inv_area2;
+                    let b2 = edge_fn(s0, s1, fx, fy) * inv_area2;
+                    if b0 < -1e-5 || b1 < -1e-5 || b2 < -1e-5 {
+                        continue;
+                    }
+                    let w_interp = b0 * inv_w0 + b1 * inv_w1 + b2 * inv_w2;
+                    if w_interp <= 1e-7 {
+                        continue;
+                    }
+                    let z = b0 * s0[2] + b1 * s1[2] + b2 * s2[2];
+                    if !(0.0..=1.0).contains(&z) {
+                        continue;
+                    }
+                    let idx = row_off + px;
+                    if z >= opaque_depth[idx] || z >= layer_depth[idx] {
+                        continue;
+                    }
+
+                    let pw0 = b0 * inv_w0 / w_interp;
+                    let pw1 = b1 * inv_w1 / w_interp;
+                    let pw2 = b2 * inv_w2 / w_interp;
+                    let world_pos = [
+                        tv0.world_pos[0] * pw0 + tv1.world_pos[0] * pw1 + tv2.world_pos[0] * pw2,
+                        tv0.world_pos[1] * pw0 + tv1.world_pos[1] * pw1 + tv2.world_pos[1] * pw2,
+                        tv0.world_pos[2] * pw0 + tv1.world_pos[2] * pw1 + tv2.world_pos[2] * pw2,
+                    ];
+                    if ctx.section_enabled
+                        && ctx.section_planes.iter().any(|p| {
+                            p[0] * world_pos[0] + p[1] * world_pos[1] + p[2] * world_pos[2] + p[3]
+                                < 0.0
+                        })
+                    {
+                        continue;
+                    }
+
+                    layer_depth[idx] = z;
+
+                    let nrm = normalize3_f32([
+                        tv0.world_nrm[0] * pw0 + tv1.world_nrm[0] * pw1 + tv2.world_nrm[0] * pw2,
+                        tv0.world_nrm[1] * pw0 + tv1.world_nrm[1] * pw1 + tv2.world_nrm[1] * pw2,
+                        tv0.world_nrm[2] * pw0 + tv1.world_nrm[2] * pw1 + tv2.world_nrm[2] * pw2,
+                    ]);
+                    let ndotl = dot3_f32(nrm, ctx.light_dir).max(0.0);
+                    let view_dir = normalize3_f32([
+                        ctx.eye[0] - world_pos[0],
+                        ctx.eye[1] - world_pos[1],
+                        ctx.eye[2] - world_pos[2],
+                    ]);
+                    let fresnel = (1.0 - dot3_f32(nrm, view_dir).abs())
+                        .clamp(0.0, 1.0)
+                        .powi(2);
+                    let shade = 0.72 + 0.28 * ndotl + 0.16 * fresnel;
+                    let alpha = (base_alpha + 0.06 * fresnel).clamp(0.04, 0.36);
+                    let inv_a = 1.0 - alpha;
+                    let out_off = idx * 4;
+                    color_buf[out_off] = ((base_rgb[0] * shade).min(255.0) * alpha
+                        + f32::from(color_buf[out_off]) * inv_a)
+                        as u8;
+                    color_buf[out_off + 1] = ((base_rgb[1] * shade).min(255.0) * alpha
+                        + f32::from(color_buf[out_off + 1]) * inv_a)
+                        as u8;
+                    color_buf[out_off + 2] = ((base_rgb[2] * shade).min(255.0) * alpha
+                        + f32::from(color_buf[out_off + 2]) * inv_a)
+                        as u8;
+                    color_buf[out_off + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
+/// Renders crisp 3D fixed-support pyramids and steel base plates at Level 01 column bases
+/// (`z = 0.0`) when the FEA Analysis overlay is active.
+#[allow(clippy::too_many_arguments)]
+fn draw_fea_support_symbols(
+    snapshot: &PigSnapshot,
+    color_buf: &mut [u8],
+    depth_buf: &mut [f32],
+    width: usize,
+    height: usize,
+    vp: &[[f32; 4]; 4],
+    section_planes: &[[f32; 4]; 6],
+    section_enabled: bool,
+    theme: ThemeMode,
+) {
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut indices = Vec::new();
+    let mut vertex_instance = Vec::new();
+    let mut is_plate_inst = Vec::new();
+    let mut buffers = MeshBuffers {
+        positions: &mut positions,
+        normals: &mut normals,
+        indices: &mut indices,
+        vertex_instance: &mut vertex_instance,
+    };
+
+    for node in snapshot.nodes.values() {
+        let lower = node.name.to_ascii_lowercase();
+        let center_xy = match &node.payload {
+            NodePayload::BoxSolid { origin, size }
+                if (lower.starts_with("column c-1")
+                    || (lower.contains("col") && origin[2] <= 0.35)) =>
+            {
+                Some([
+                    (origin[0] + size[0] * 0.5) as f32,
+                    (origin[1] + size[1] * 0.5) as f32,
+                ])
+            }
+            NodePayload::CylinderSolid { origin, .. }
+                if (lower.starts_with("column c-1")
+                    || (lower.contains("col") && origin[2] <= 0.35)) =>
+            {
+                Some([origin[0] as f32, origin[1] as f32])
+            }
+            _ => None,
+        };
+        let Some([cx, cy]) = center_xy else {
+            continue;
+        };
+
+        let hw = 0.42_f32;
+        let z_base = -0.50_f32;
+        let apex = [cx, cy, 0.0_f32];
+        let b0 = [cx - hw, cy - hw, z_base];
+        let b1 = [cx + hw, cy - hw, z_base];
+        let b2 = [cx + hw, cy + hw, z_base];
+        let b3 = [cx - hw, cy + hw, z_base];
+
+        let cone_inst = is_plate_inst.len() as i32;
+        is_plate_inst.push(false);
+        for (p0, p1) in [(b0, b1), (b1, b2), (b2, b3), (b3, b0)] {
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [apex[0] - p0[0], apex[1] - p0[1], apex[2] - p0[2]];
+            let n = normalize3_f32(cross3_f32(e1, e2));
+            buffers.push_tri([p0, p1, apex], n, cone_inst);
+        }
+        buffers.push_quad([b0, b3, b2, b1], [0.0, 0.0, -1.0], cone_inst);
+
+        let plate_inst = is_plate_inst.len() as i32;
+        is_plate_inst.push(true);
+        let phw = 0.48_f32;
+        buffers.push_box(
+            [cx - phw, cy - phw, z_base - 0.06],
+            [phw * 2.0, phw * 2.0, 0.06],
+            plate_inst,
+        );
+    }
+
+    if indices.is_empty() {
+        return;
+    }
+
+    let mut transforms = Vec::with_capacity(is_plate_inst.len() * 16);
+    for _ in 0..is_plate_inst.len() {
+        transforms.extend_from_slice(&[
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]);
+    }
+    let edges = extract_feature_edges(&positions, &indices, &vertex_instance, &transforms);
+    let wf = width as f32;
+    let hf = height as f32;
+    let light_dir = normalize3_f32([0.48, -0.58, 0.66]);
+
+    let (cone_rgb, plate_rgb, edge_rgba) = match theme {
+        ThemeMode::Dark => (
+            [0.961_f32, 0.565, 0.095],
+            [0.240_f32, 0.300, 0.390],
+            [15_u8, 23, 42, 230],
+        ),
+        ThemeMode::Light => (
+            [0.918_f32, 0.380, 0.055],
+            [0.220_f32, 0.275, 0.360],
+            [15_u8, 23, 42, 230],
+        ),
+    };
+
+    for tri in indices.as_chunks::<3>().0 {
+        let (Ok(i0), Ok(i1), Ok(i2)) = (
+            usize::try_from(tri[0]),
+            usize::try_from(tri[1]),
+            usize::try_from(tri[2]),
+        ) else {
+            continue;
+        };
+        let inst_idx = usize::try_from(vertex_instance[i0]).unwrap_or(0);
+        let base_col = if is_plate_inst.get(inst_idx).copied().unwrap_or(false) {
+            plate_rgb
+        } else {
+            cone_rgb
+        };
+        let p0 = [
+            positions[i0 * 3],
+            positions[i0 * 3 + 1],
+            positions[i0 * 3 + 2],
+        ];
+        let p1 = [
+            positions[i1 * 3],
+            positions[i1 * 3 + 1],
+            positions[i1 * 3 + 2],
+        ];
+        let p2 = [
+            positions[i2 * 3],
+            positions[i2 * 3 + 1],
+            positions[i2 * 3 + 2],
+        ];
+        let nrm = [normals[i0 * 3], normals[i0 * 3 + 1], normals[i0 * 3 + 2]];
+
+        let c0 = mul_mat4_vec4(vp, [p0[0], p0[1], p0[2], 1.0]);
+        let c1 = mul_mat4_vec4(vp, [p1[0], p1[1], p1[2], 1.0]);
+        let c2 = mul_mat4_vec4(vp, [p2[0], p2[1], p2[2], 1.0]);
+        if c0[3] <= 1e-4 || c1[3] <= 1e-4 || c2[3] <= 1e-4 {
+            continue;
+        }
+        let iw0 = 1.0 / c0[3];
+        let iw1 = 1.0 / c1[3];
+        let iw2 = 1.0 / c2[3];
+        let s0 = [
+            (c0[0] * iw0 * 0.5 + 0.5) * wf,
+            (0.5 - c0[1] * iw0 * 0.5) * hf,
+            c0[2] * iw0,
+        ];
+        let s1 = [
+            (c1[0] * iw1 * 0.5 + 0.5) * wf,
+            (0.5 - c1[1] * iw1 * 0.5) * hf,
+            c1[2] * iw1,
+        ];
+        let s2 = [
+            (c2[0] * iw2 * 0.5 + 0.5) * wf,
+            (0.5 - c2[1] * iw2 * 0.5) * hf,
+            c2[2] * iw2,
+        ];
+        let area2 = edge_fn(s0, s1, s2[0], s2[1]);
+        if !area2.is_finite() || area2 <= 1e-3 {
+            continue;
+        }
+        let inv_area2 = 1.0 / area2;
+        let min_x = s0[0].min(s1[0]).min(s2[0]).floor().max(0.0) as usize;
+        let max_x =
+            (s0[0].max(s1[0]).max(s2[0]).ceil().min(wf - 1.0).max(0.0) as usize).min(width - 1);
+        let min_y = s0[1].min(s1[1]).min(s2[1]).floor().max(0.0) as usize;
+        let max_y =
+            (s0[1].max(s1[1]).max(s2[1]).ceil().min(hf - 1.0).max(0.0) as usize).min(height - 1);
+        if min_x > max_x || min_y > max_y {
+            continue;
+        }
+        let ndotl = dot3_f32(nrm, light_dir).max(0.0);
+        let shade = 0.55 + 0.45 * ndotl;
+
+        for py in min_y..=max_y {
+            let fy = py as f32 + 0.5;
+            let row_off = py * width;
+            for px in min_x..=max_x {
+                let fx = px as f32 + 0.5;
+                let b0 = edge_fn(s1, s2, fx, fy) * inv_area2;
+                let b1 = edge_fn(s2, s0, fx, fy) * inv_area2;
+                let b2 = edge_fn(s0, s1, fx, fy) * inv_area2;
+                if b0 < -1e-5 || b1 < -1e-5 || b2 < -1e-5 {
+                    continue;
+                }
+                let w_interp = b0 * iw0 + b1 * iw1 + b2 * iw2;
+                if w_interp <= 1e-7 {
+                    continue;
+                }
+                let z = b0 * s0[2] + b1 * s1[2] + b2 * s2[2];
+                if !(0.0..=1.0).contains(&z) {
+                    continue;
+                }
+                let idx = row_off + px;
+                if z >= depth_buf[idx] {
+                    continue;
+                }
+                if section_enabled {
+                    let pw0 = b0 * iw0 / w_interp;
+                    let pw1 = b1 * iw1 / w_interp;
+                    let pw2 = b2 * iw2 / w_interp;
+                    let wp = [
+                        p0[0] * pw0 + p1[0] * pw1 + p2[0] * pw2,
+                        p0[1] * pw0 + p1[1] * pw1 + p2[1] * pw2,
+                        p0[2] * pw0 + p1[2] * pw1 + p2[2] * pw2,
+                    ];
+                    if section_planes
+                        .iter()
+                        .any(|pl| pl[0] * wp[0] + pl[1] * wp[1] + pl[2] * wp[2] + pl[3] < 0.0)
+                    {
+                        continue;
+                    }
+                }
+                depth_buf[idx] = z;
+                let out_off = idx * 4;
+                color_buf[out_off] = to_u8_channel(base_col[0] * shade);
+                color_buf[out_off + 1] = to_u8_channel(base_col[1] * shade);
+                color_buf[out_off + 2] = to_u8_channel(base_col[2] * shade);
+                color_buf[out_off + 3] = 255;
+            }
+        }
+    }
+
+    for (a, b, _) in edges {
+        draw_edge_line_3d(
+            color_buf,
+            depth_buf,
+            width,
+            height,
+            vp,
+            a,
+            b,
+            edge_rgba,
+            section_planes,
+            section_enabled,
+        );
+    }
+}
+
 fn draw_authoring_ghost_solid(
     snap: &ViewportSnapshot,
     color_buf: &mut [u8],
@@ -3164,6 +4082,14 @@ fn draw_authoring_ghost_solid(
     height: usize,
     vp: &[[f32; 4]; 4],
 ) {
+    if snap.active_tool == AuthoringTool::PlaceFamily {
+        if let Some(ref fam_ghost) = snap.family_ghost {
+            draw_family_ghost_solid(
+                fam_ghost, snap.theme, color_buf, depth_buf, width, height, vp,
+            );
+        }
+        return;
+    }
     if !matches!(
         snap.active_tool,
         AuthoringTool::PlaceBeam | AuthoringTool::DrawWall
@@ -3338,6 +4264,222 @@ fn draw_authoring_ghost_solid(
             vp,
             corners[a],
             corners[b],
+            edge_rgba,
+            &no_planes,
+            false,
+        );
+    }
+}
+
+/// Renders a translucent cyan 3D placement ghost of the active library family at the live cursor.
+fn draw_family_ghost_solid(
+    ghost: &FamilyPlacementGhost,
+    theme: ThemeMode,
+    color_buf: &mut [u8],
+    depth_buf: &[f32],
+    width: usize,
+    height: usize,
+    vp: &[[f32; 4]; 4],
+) {
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut indices = Vec::new();
+    let mut vertex_instance = Vec::new();
+    let mut buffers = MeshBuffers {
+        positions: &mut positions,
+        normals: &mut normals,
+        indices: &mut indices,
+        vertex_instance: &mut vertex_instance,
+    };
+
+    let fid = ghost.family_id.as_str();
+    let cat = ghost.category.as_str();
+    let origin = ghost.origin;
+    let dims = ghost.dimensions_m;
+    if fid == "site-broadleaf-tree" {
+        buffers.push_broadleaf_tree(origin, dims, 0, 0, 0, 0, 0, 0);
+    } else if fid == "site-palm-tree" {
+        buffers.push_palm_tree(origin, dims, 0, 0);
+    } else if matches!(fid, "furn-plaza-bench" | "bench-concrete-plaza") {
+        buffers.push_precast_concrete_bench(origin, dims, 0, 0, 0);
+    } else if matches!(fid, "furn-timber-bench" | "bench-timber-slatted") {
+        buffers.push_slatted_timber_bench(origin, dims, 0, 0);
+    } else if fid == "ramp-accessible-1-12" || cat == "ramp" {
+        buffers.push_sloped_ramp(origin, dims, 0);
+    } else if fid == "railing-glass-balustrade" || cat == "railing" {
+        buffers.push_glass_balustrade(origin, dims, 0, 0);
+    } else if matches!(fid, "struct-pad-footing" | "struct-pile-cap") || cat == "foundation" {
+        buffers.push_stepped_footing(origin, dims, 0);
+    } else if fid.contains("gable") {
+        buffers.push_gable_roof(origin, dims, 0, 0, 0);
+    } else if cat == "stair" {
+        buffers.push_stepped_stair(origin, dims, 0, 0);
+    } else {
+        buffers.push_box(origin, dims, 0);
+    }
+
+    if indices.is_empty() {
+        return;
+    }
+
+    if ghost.rotation_rad.abs() > 1e-6 {
+        let (s, c) = ghost.rotation_rad.sin_cos();
+        let [ox, oy, _] = origin;
+        for p in positions.as_chunks_mut::<3>().0 {
+            let rx = p[0] - ox;
+            let ry = p[1] - oy;
+            p[0] = ox + rx * c - ry * s;
+            p[1] = oy + rx * s + ry * c;
+        }
+        for n in normals.as_chunks_mut::<3>().0 {
+            let nx = n[0];
+            let ny = n[1];
+            n[0] = nx * c - ny * s;
+            n[1] = nx * s + ny * c;
+        }
+    }
+
+    let identity = [
+        1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let edges = extract_feature_edges(&positions, &indices, &vertex_instance, &identity);
+
+    let wf = width as f32;
+    let hf = height as f32;
+    let light_dir = normalize3_f32([0.48, -0.58, 0.66]);
+    let ghost_base = match theme {
+        ThemeMode::Dark => [34.0_f32, 211.0, 238.0],
+        ThemeMode::Light => [6.0_f32, 162.0, 212.0],
+    };
+    let mut ghost_front_depth = vec![1.0_f32; width * height];
+
+    for tri in indices.as_chunks::<3>().0 {
+        let (Ok(i0), Ok(i1), Ok(i2)) = (
+            usize::try_from(tri[0]),
+            usize::try_from(tri[1]),
+            usize::try_from(tri[2]),
+        ) else {
+            continue;
+        };
+        let p0 = [
+            positions[i0 * 3],
+            positions[i0 * 3 + 1],
+            positions[i0 * 3 + 2],
+        ];
+        let p1 = [
+            positions[i1 * 3],
+            positions[i1 * 3 + 1],
+            positions[i1 * 3 + 2],
+        ];
+        let p2 = [
+            positions[i2 * 3],
+            positions[i2 * 3 + 1],
+            positions[i2 * 3 + 2],
+        ];
+        let nrm = [normals[i0 * 3], normals[i0 * 3 + 1], normals[i0 * 3 + 2]];
+
+        let c0 = mul_mat4_vec4(vp, [p0[0], p0[1], p0[2], 1.0]);
+        let c1 = mul_mat4_vec4(vp, [p1[0], p1[1], p1[2], 1.0]);
+        let c2 = mul_mat4_vec4(vp, [p2[0], p2[1], p2[2], 1.0]);
+        if c0[3] <= 1e-4 || c1[3] <= 1e-4 || c2[3] <= 1e-4 {
+            continue;
+        }
+        let iw0 = 1.0 / c0[3];
+        let iw1 = 1.0 / c1[3];
+        let iw2 = 1.0 / c2[3];
+        let s0 = [
+            (c0[0] * iw0 * 0.5 + 0.5) * wf,
+            (0.5 - c0[1] * iw0 * 0.5) * hf,
+            c0[2] * iw0,
+        ];
+        let s1 = [
+            (c1[0] * iw1 * 0.5 + 0.5) * wf,
+            (0.5 - c1[1] * iw1 * 0.5) * hf,
+            c1[2] * iw1,
+        ];
+        let s2 = [
+            (c2[0] * iw2 * 0.5 + 0.5) * wf,
+            (0.5 - c2[1] * iw2 * 0.5) * hf,
+            c2[2] * iw2,
+        ];
+        let area2 = edge_fn(s0, s1, s2[0], s2[1]);
+        if !area2.is_finite() || area2 <= 1e-3 {
+            continue;
+        }
+        let inv_area2 = 1.0 / area2;
+        let min_x = s0[0].min(s1[0]).min(s2[0]).floor().max(0.0) as usize;
+        let max_x =
+            (s0[0].max(s1[0]).max(s2[0]).ceil().min(wf - 1.0).max(0.0) as usize).min(width - 1);
+        let min_y = s0[1].min(s1[1]).min(s2[1]).floor().max(0.0) as usize;
+        let max_y =
+            (s0[1].max(s1[1]).max(s2[1]).ceil().min(hf - 1.0).max(0.0) as usize).min(height - 1);
+        if min_x > max_x || min_y > max_y {
+            continue;
+        }
+        let ndotl = dot3_f32(nrm, light_dir).max(0.0);
+        let shade = 0.72 + 0.28 * ndotl;
+        let col_rgb = [
+            (ghost_base[0] * shade).min(255.0),
+            (ghost_base[1] * shade).min(255.0),
+            (ghost_base[2] * shade).min(255.0),
+        ];
+
+        for py in min_y..=max_y {
+            let fy = py as f32 + 0.5;
+            let row_off = py * width;
+            for px in min_x..=max_x {
+                let fx = px as f32 + 0.5;
+                let b0 = edge_fn(s1, s2, fx, fy) * inv_area2;
+                let b1 = edge_fn(s2, s0, fx, fy) * inv_area2;
+                let b2 = edge_fn(s0, s1, fx, fy) * inv_area2;
+                if b0 < -1e-5 || b1 < -1e-5 || b2 < -1e-5 {
+                    continue;
+                }
+                let z = b0 * s0[2] + b1 * s1[2] + b2 * s2[2];
+                if !(0.0..=1.0).contains(&z) {
+                    continue;
+                }
+                let idx = row_off + px;
+                if z >= ghost_front_depth[idx] {
+                    continue;
+                }
+                ghost_front_depth[idx] = z;
+                let alpha = if z <= depth_buf[idx] + 0.005 {
+                    0.50_f32
+                } else {
+                    0.18_f32
+                };
+                let inv_a = 1.0 - alpha;
+                let out_off = idx * 4;
+                color_buf[out_off] =
+                    (col_rgb[0] * alpha + f32::from(color_buf[out_off]) * inv_a) as u8;
+                color_buf[out_off + 1] =
+                    (col_rgb[1] * alpha + f32::from(color_buf[out_off + 1]) * inv_a) as u8;
+                color_buf[out_off + 2] =
+                    (col_rgb[2] * alpha + f32::from(color_buf[out_off + 2]) * inv_a) as u8;
+                color_buf[out_off + 3] = 255;
+            }
+        }
+    }
+
+    let edge_rgba = match theme {
+        ThemeMode::Dark => [165_u8, 243, 252, 240],
+        ThemeMode::Light => [3_u8, 105, 161, 235],
+    };
+    let no_planes = [[0.0_f32; 4]; 6];
+    let mut edge_depth = vec![1.0_f32; width * height];
+    for (idx, d) in edge_depth.iter_mut().enumerate() {
+        *d = (depth_buf[idx] + 0.005).min(1.0);
+    }
+    for (a, b, _) in edges {
+        draw_edge_line_3d(
+            color_buf,
+            &edge_depth,
+            width,
+            height,
+            vp,
+            a,
+            b,
             edge_rgba,
             &no_planes,
             false,
@@ -3856,6 +4998,106 @@ mod tests {
 
         assert_eq!(colors_for(stair_id).len(), 2);
         assert_eq!(colors_for(roof_id).len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn rebar_cage_mode_generates_steel_bars_for_beam_and_column() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let base_snap = ViewportSnapshot::from_state(&state);
+        let base_rgba = render_cpu_rgba8(&base_snap, 320, 200).ok_or_else(|| {
+            AppError::InvalidInput("baseline cpu render returned None".to_owned())
+        })?;
+
+        let b201 = state
+            .bus
+            .graph()
+            .nodes()
+            .values()
+            .find(|n| n.name == "Beam B-201")
+            .cloned()
+            .ok_or_else(|| AppError::InvalidInput("missing Beam B-201".to_owned()))?;
+        let c101 = state
+            .bus
+            .graph()
+            .nodes()
+            .values()
+            .find(|n| n.name == "Column C-101")
+            .cloned()
+            .ok_or_else(|| AppError::InvalidInput("missing Column C-101".to_owned()))?;
+
+        let beam_sched = super::build_member_rebar_schedule(&b201)?.ok_or_else(|| {
+            AppError::InvalidInput("missing Beam B-201 rebar schedule".to_owned())
+        })?;
+        beam_sched.cage.validate_invariants()?;
+        assert_eq!(beam_sched.cover_mm, 40);
+        assert_eq!(beam_sched.grade_label, "B500B");
+        assert!(beam_sched.total_mass_kg > 150.0);
+        assert_eq!(beam_sched.marks.len(), 3);
+        assert_eq!(beam_sched.marks[0].bar_mark, "01");
+        assert_eq!(beam_sched.marks[0].role, "Top");
+        assert_eq!(beam_sched.marks[1].bar_mark, "02");
+        assert_eq!(beam_sched.marks[1].role, "Bottom");
+        assert_eq!(beam_sched.marks[2].bar_mark, "03");
+        assert_eq!(beam_sched.marks[2].shape_code, "51");
+        assert!(
+            beam_sched
+                .cage
+                .bars
+                .iter()
+                .any(|b| b.shape_code == "51" && b.points().len() > 8),
+            "expected closed Shape51 stirrup polylines with 135-deg seismic hooks"
+        );
+
+        let col_sched = super::build_member_rebar_schedule(&c101)?.ok_or_else(|| {
+            AppError::InvalidInput("missing Column C-101 rebar schedule".to_owned())
+        })?;
+        col_sched.cage.validate_invariants()?;
+        assert_eq!(col_sched.cover_mm, 40);
+        assert!(col_sched.bar_count > 16);
+
+        state.select_node(Some(b201.id));
+        state.toggle_show_rebar_cages();
+        assert!(state.show_rebar_cages);
+
+        let rebar_snap = ViewportSnapshot::from_state(&state);
+        assert!(rebar_snap.show_rebar_cages);
+        let scene = super::CachedCpuScene::build(&rebar_snap)
+            .ok_or_else(|| AppError::InvalidInput("rebar scene build failed".to_owned()))?;
+        assert!(scene.rebar_cages.iter().any(|c| c.node_id == b201.id));
+        assert!(scene.rebar_cages.iter().any(|c| c.node_id == c101.id));
+
+        let rebar_rgba = render_cpu_rgba8(&rebar_snap, 320, 200)
+            .ok_or_else(|| AppError::InvalidInput("rebar cpu render returned None".to_owned()))?;
+        assert_ne!(base_rgba, rebar_rgba);
+        Ok(())
+    }
+
+    #[test]
+    fn place_family_ghost_and_fea_support_symbols_affect_rendered_pixels() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let _ = state.fit_view();
+        let baseline_snap = ViewportSnapshot::from_state(&state);
+        let baseline_rgba = render_cpu_rgba8(&baseline_snap, 320, 200).ok_or_else(|| {
+            AppError::InvalidInput("baseline cpu render returned None".to_owned())
+        })?;
+
+        // 1. PlaceFamily ghost at plaza coordinates renders translucent cyan preview.
+        state.select_library_family("furn-plaza-bench", "2200-backless");
+        state.authoring.preview_cursor = Some([4.5, -2.8, 0.0]);
+        let ghost_snap = ViewportSnapshot::from_state(&state);
+        assert!(ghost_snap.family_ghost.is_some());
+        let ghost_rgba = render_cpu_rgba8(&ghost_snap, 320, 200)
+            .ok_or_else(|| AppError::InvalidInput("ghost cpu render returned None".to_owned()))?;
+        assert_ne!(baseline_rgba, ghost_rgba);
+
+        // 2. Analysis overlay mode renders FEA deflection contours and L01 support symbols.
+        state.cancel_authoring_tool();
+        state.set_analysis_overlay(true);
+        let fea_snap = ViewportSnapshot::from_state(&state);
+        let fea_rgba = render_cpu_rgba8(&fea_snap, 320, 200)
+            .ok_or_else(|| AppError::InvalidInput("fea cpu render returned None".to_owned()))?;
+        assert_ne!(baseline_rgba, fea_rgba);
         Ok(())
     }
 }

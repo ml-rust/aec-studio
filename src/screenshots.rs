@@ -1,7 +1,7 @@
 //! Pure-Rust headless screenshot capture for `AEC Studio` via `DioxusDocument`,
 //! `blitz-paint`, `anyrender_vello_cpu`, and `png`.
 //!
-//! Captures the two-part 13-shot zero-overlap suite across Dark and Light themes (`26 PNGs`).
+//! Captures the two-part 14-shot zero-overlap suite across Dark and Light themes (`28 PNGs`).
 
 use std::path::{Path, PathBuf};
 
@@ -42,8 +42,10 @@ pub struct ScreenshotSpec {
     pub tool: AuthoringTool,
     /// Whether to seed an active `pending_start` anchor for live authoring ghost preview.
     pub seed_authoring_ghost: bool,
-    /// Whether the `[Model | Analysis]` FEA overlay is enabled.
+    /// Whether the `[Model | Analysis | Rebar]` FEA overlay is enabled.
     pub analysis_overlay: bool,
+    /// Whether live 3D BS 8666 rebar cages and X-ray concrete shells are active.
+    pub show_rebar_cages: bool,
     /// Initial Left Browser tab (`Model | Views | Library | Coord`).
     pub browser_tab: BrowserTab,
     /// Initial Right Inspector tab (`Properties | Results | Meta`).
@@ -80,6 +82,7 @@ impl ScreenshotSpec {
             tool: AuthoringTool::Select,
             seed_authoring_ghost: false,
             analysis_overlay: false,
+            show_rebar_cages: false,
             browser_tab: BrowserTab::Model,
             inspector_tab: InspectorTab::Properties,
             bottom_drawer: None,
@@ -91,11 +94,11 @@ impl ScreenshotSpec {
     }
 }
 
-/// Returns the two-part 13-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
-/// themes at `1440 x 900` (`26 PNGs` total).
+/// Returns the two-part 14-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
+/// themes at `1440 x 900` (`28 PNGs` total).
 #[must_use]
 pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
-    let mut shots = Vec::with_capacity(26);
+    let mut shots = Vec::with_capacity(28);
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
         // Part 1 (Hero — 6 shots)
         let mut beam = ScreenshotSpec::new(
@@ -240,6 +243,19 @@ pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
         family_lib.tool = AuthoringTool::PlaceFamily;
         family_lib.seed_family_library_demo = true;
         shots.push(family_lib);
+
+        let mut rebar_cage = ScreenshotSpec::new(
+            "studio-rebar-cage",
+            StudioView::Model3D,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        rebar_cage.show_rebar_cages = true;
+        rebar_cage.browser_tab = BrowserTab::Model;
+        rebar_cage.inspector_tab = InspectorTab::Properties;
+        rebar_cage.selected_name = Some("Beam B-201");
+        shots.push(rebar_cage);
     }
     shots
 }
@@ -273,6 +289,7 @@ pub fn render_shot_rgba8(spec: &ScreenshotSpec) -> Result<Vec<u8>, AppError> {
             initial_tool: spec.tool,
             seed_authoring_ghost: spec.seed_authoring_ghost,
             initial_analysis_overlay: spec.analysis_overlay,
+            initial_show_rebar_cages: spec.show_rebar_cages,
             initial_browser_tab: spec.browser_tab,
             initial_inspector_tab: spec.inspector_tab,
             initial_bottom_drawer: spec.bottom_drawer,
@@ -387,20 +404,20 @@ mod tests {
     use crate::state::{StudioView, ThemeMode};
 
     #[test]
-    fn default_studio_shots_covers_thirteen_views_in_both_themes() {
+    fn default_studio_shots_covers_fourteen_views_in_both_themes() {
         let shots = default_studio_shots();
-        assert_eq!(shots.len(), 26);
+        assert_eq!(shots.len(), 28);
         let dark_count = shots.iter().filter(|s| s.theme == ThemeMode::Dark).count();
         let light_count = shots.iter().filter(|s| s.theme == ThemeMode::Light).count();
-        assert_eq!(dark_count, 13);
-        assert_eq!(light_count, 13);
+        assert_eq!(dark_count, 14);
+        assert_eq!(light_count, 14);
 
         let dark_slugs: HashSet<&str> = shots
             .iter()
             .filter(|s| s.theme == ThemeMode::Dark)
             .map(|s| s.slug)
             .collect();
-        assert_eq!(dark_slugs.len(), 13);
+        assert_eq!(dark_slugs.len(), 14);
         assert!(dark_slugs.contains("studio-authoring-beam"));
         assert!(dark_slugs.contains("studio-fea-results"));
         assert!(dark_slugs.contains("studio-2d-sheet"));
@@ -414,6 +431,17 @@ mod tests {
         assert!(dark_slugs.contains("studio-sync-cde"));
         assert!(dark_slugs.contains("studio-command-palette"));
         assert!(dark_slugs.contains("studio-family-library"));
+        assert!(dark_slugs.contains("studio-rebar-cage"));
+
+        let rebar_shots = shots
+            .iter()
+            .filter(|s| {
+                s.slug == "studio-rebar-cage"
+                    && s.show_rebar_cages
+                    && s.selected_name == Some("Beam B-201")
+            })
+            .count();
+        assert_eq!(rebar_shots, 2);
 
         let palette_shots = shots
             .iter()

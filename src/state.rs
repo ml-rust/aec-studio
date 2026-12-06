@@ -20,9 +20,9 @@ use aecr_draw::{
 use aecr_pig::physics::{Tier2Config, Tier2Report, register_and_run_tier2_cpu};
 use aecr_pig::{
     ActorId, CadrGeometryCache, CheckKind, Command, CommandBus, ContentHash, DatumAnchor,
-    Diagnostic, DiagnosticSeverity, ElementGuid, FamilyCatalog, FamilyCategory, NodeId, NodeKind,
-    NodePayload, PigNode, PinRegistry, RevisionId, SharedCoordinates, VerificationPipeline,
-    VerificationState, VerificationTier,
+    Diagnostic, DiagnosticSeverity, ElementGuid, FamilyCatalog, FamilyCategory, FamilyParamValue,
+    NodeId, NodeKind, NodePayload, PigNode, PinRegistry, RevisionId, SharedCoordinates,
+    VerificationPipeline, VerificationState, VerificationTier,
 };
 use aecr_sync::CdeState;
 use aecr_view::{
@@ -309,6 +309,8 @@ pub struct AppState {
     pub placement_rotation_deg: u16,
     /// Vertical offset in millimeters relative to [`Self::placement_level_name`].
     pub placement_offset_mm: i32,
+    /// Live parametric dimension overrides applied to newly placed [`AuthoringTool::PlaceFamily`] instances.
+    pub family_param_overrides: BTreeMap<String, FamilyParamValue>,
     /// Live search query filtering the Left Browser `Library` tab.
     pub library_search_query: String,
     /// Optional BIM category filter for the Left Browser `Library` tab.
@@ -367,8 +369,11 @@ pub struct AppState {
     pub theme: ThemeMode,
     /// Active full-canvas AECR Studio view selected in the left navigation rail.
     pub studio_view: StudioView,
-    /// Whether the `[Model | Analysis]` FEA overlay mode is active in the viewport.
+    /// Whether the `[Model | Analysis | Rebar]` FEA overlay mode is active in the viewport.
     pub analysis_overlay: bool,
+    /// Whether live 3D [`aecr::rebar_cage::RebarCage3D`] reinforcement cages and X-ray concrete
+    /// shells are displayed in the 3D viewport.
+    pub show_rebar_cages: bool,
     /// Active structural analysis load combination label (default `"ULS 01"`).
     pub active_load_case: String,
     /// Active tab in the `248px` Left Browser (`Model | Views | Coord`).
@@ -894,6 +899,7 @@ impl AppState {
             placement_level_name: "Level 01".to_owned(),
             placement_rotation_deg: 0,
             placement_offset_mm: 0,
+            family_param_overrides: BTreeMap::new(),
             library_search_query: String::new(),
             library_category_filter: None,
             view_registry: ViewRegistry::new(),
@@ -924,6 +930,7 @@ impl AppState {
             theme: ThemeMode::Dark,
             studio_view: StudioView::Model3D,
             analysis_overlay: false,
+            show_rebar_cages: false,
             active_load_case: "ULS 01".to_owned(),
             browser_tab: BrowserTab::Model,
             inspector_tab: InspectorTab::Properties,
@@ -994,17 +1001,56 @@ impl AppState {
         self.command_palette_open = open;
     }
 
-    /// Toggles the `[Model | Analysis]` FEA overlay mode in the center viewport.
+    /// Toggles the `[Model | Analysis | Rebar]` FEA overlay mode in the center viewport.
     pub fn set_analysis_overlay(&mut self, enabled: bool) {
+        let mut changed = false;
+        if enabled && self.show_rebar_cages {
+            self.show_rebar_cages = false;
+            changed = true;
+        }
         if self.analysis_overlay != enabled {
             self.analysis_overlay = enabled;
+            changed = true;
+        }
+        if changed {
             self.status_message = if enabled {
                 format!("Analysis overlay active ({})", self.active_load_case)
-            } else {
+            } else if !self.show_rebar_cages {
                 "Model view active".to_owned()
+            } else {
+                self.status_message.clone()
             };
             self.bump_scene_revision();
         }
+    }
+
+    /// Enables or disables live 3D [`aecr::rebar_cage::RebarCage3D`] reinforcement cage rendering.
+    pub fn set_show_rebar_cages(&mut self, enabled: bool) {
+        let mut changed = false;
+        if enabled && self.analysis_overlay {
+            self.analysis_overlay = false;
+            changed = true;
+        }
+        if self.show_rebar_cages != enabled {
+            self.show_rebar_cages = enabled;
+            changed = true;
+        }
+        if changed {
+            self.status_message = if enabled {
+                "Rebar cage mode active (BS 8666:2020 · c_nom = 40 mm)".to_owned()
+            } else if !self.analysis_overlay {
+                "Model view active".to_owned()
+            } else {
+                self.status_message.clone()
+            };
+            self.bump_scene_revision();
+        }
+    }
+
+    /// Toggles live 3D [`aecr::rebar_cage::RebarCage3D`] reinforcement cage mode on or off.
+    pub fn toggle_show_rebar_cages(&mut self) {
+        let next = !self.show_rebar_cages;
+        self.set_show_rebar_cages(next);
     }
 
     /// Switches the active Left Browser tab (`Model | Views | Library | Coord`).
@@ -1043,12 +1089,141 @@ impl AppState {
 
         self.active_family_id = family_id.to_owned();
         self.active_family_type_id = resolved_type_id;
+        self.family_param_overrides.clear();
         self.authoring.active_tool = AuthoringTool::PlaceFamily;
         self.authoring.pending_start = None;
         self.authoring.preview_cursor = None;
         self.studio_view = StudioView::Model3D;
         self.status_message = format!("Place {family_name} ({type_label}) — click in 3D viewport");
         self.bump_overlay_revision_pub();
+    }
+
+    /// Resolves effective parameters for [`Self::active_family_id`] and
+    /// [`Self::active_family_type_id`] merged with [`Self::family_param_overrides`].
+    #[must_use]
+    pub fn effective_active_family_params(&self) -> BTreeMap<String, FamilyParamValue> {
+        let mut params = BTreeMap::new();
+        if let Some(def) = self.family_catalog.family(&self.active_family_id) {
+            for spec in &def.parameter_specs {
+                params.insert(spec.name.clone(), spec.default_value.clone());
+            }
+            let active_type = def
+                .types
+                .get(&self.active_family_type_id)
+                .or_else(|| def.types.values().next());
+            if let Some(ft) = active_type {
+                for (k, v) in &ft.parameters {
+                    params.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        for (k, v) in &self.family_param_overrides {
+            params.insert(k.clone(), v.clone());
+        }
+        params
+    }
+
+    /// Sets a parametric length override in meters for the active [`AuthoringTool::PlaceFamily`]
+    /// family and updates the live 3D placement ghost.
+    pub fn set_family_length_param(&mut self, param_key: &str, value_m: f64) {
+        if !value_m.is_finite() {
+            return;
+        }
+        let clamped_mm = (value_m * 1000.0).round().clamp(50.0, 50_000.0);
+        let normalized_m = clamped_mm * 0.001;
+        self.family_param_overrides.insert(
+            param_key.to_owned(),
+            FamilyParamValue::LengthM(normalized_m),
+        );
+        self.status_message = format!(
+            "{}: {} = {:.0} mm",
+            self.active_family_id, param_key, clamped_mm
+        );
+        self.bump_overlay_revision_pub();
+    }
+
+    /// Steps parametric length `param_key` by `delta_m` meters for the active library family.
+    pub fn adjust_family_length_param(&mut self, param_key: &str, delta_m: f64) {
+        if !delta_m.is_finite() {
+            return;
+        }
+        let params = self.effective_active_family_params();
+        let current_m = params
+            .get(param_key)
+            .and_then(FamilyParamValue::as_length_m)
+            .unwrap_or(1.0);
+        self.set_family_length_param(param_key, current_m + delta_m);
+    }
+
+    /// Steps [`Self::placement_offset_mm`] by `delta_mm` millimeters.
+    pub fn adjust_placement_offset_mm(&mut self, delta_mm: i32) {
+        let next = self
+            .placement_offset_mm
+            .saturating_add(delta_mm)
+            .clamp(-10_000, 20_000);
+        self.set_placement_offset_mm(next);
+    }
+
+    /// Resolves `(family_id, category_slug, [dx_m, dy_m, dz_m])` for the active family using
+    /// [`Self::effective_active_family_params`] for live 3D placement ghost rendering.
+    #[must_use]
+    pub fn active_family_ghost_spec(&self) -> Option<(String, String, [f32; 3])> {
+        let def = self.family_catalog.family(&self.active_family_id)?;
+        let effective = self.effective_active_family_params();
+        let get_len = |k: &str| effective.get(k).and_then(FamilyParamValue::as_length_m);
+
+        let dims = match def.category {
+            FamilyCategory::Column => {
+                if let Some(dia) = get_len("diameter_m") {
+                    [dia, dia, get_len("height_m").unwrap_or(3.0)]
+                } else {
+                    let w = get_len("width_m").unwrap_or(0.4);
+                    [
+                        w,
+                        get_len("depth_m").unwrap_or(w),
+                        get_len("height_m").unwrap_or(3.0),
+                    ]
+                }
+            }
+            FamilyCategory::Wall => [
+                get_len("length_m").unwrap_or(4.0),
+                get_len("thickness_m").unwrap_or(0.2),
+                get_len("height_m").unwrap_or(3.0),
+            ],
+            FamilyCategory::CurtainWall => [
+                get_len("width_m").unwrap_or(1.5),
+                get_len("thickness_m").unwrap_or(0.12),
+                get_len("height_m").unwrap_or(3.2),
+            ],
+            FamilyCategory::Beam => [
+                get_len("span_m").unwrap_or(6.0),
+                get_len("width_m").unwrap_or(0.3),
+                get_len("depth_m").unwrap_or(0.6),
+            ],
+            FamilyCategory::Slab => [
+                get_len("length_m").unwrap_or(6.0),
+                get_len("width_m").unwrap_or(6.0),
+                get_len("thickness_m").unwrap_or(0.2),
+            ],
+            _ => [
+                get_len("width_m")
+                    .or_else(|| get_len("length_m"))
+                    .unwrap_or(1.0),
+                get_len("depth_m")
+                    .or_else(|| get_len("thickness_m"))
+                    .or_else(|| get_len("length_m"))
+                    .unwrap_or(0.1),
+                get_len("height_m").unwrap_or(1.0),
+            ],
+        };
+        if dims.iter().any(|&v| !v.is_finite() || v <= 1e-4) {
+            return None;
+        }
+        Some((
+            def.family_id.clone(),
+            def.category.as_str().to_owned(),
+            [dims[0] as f32, dims[1] as f32, dims[2] as f32],
+        ))
     }
 
     /// Sets the target reference level name used for [`AuthoringTool::PlaceFamily`] placement.

@@ -1896,19 +1896,50 @@
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
+}
+
+.drawer-chart-badges {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.drawer-svg-wrap {
+  position: relative;
+  width: 360px;
+  height: 96px;
+  margin: 0 auto;
+  flex-shrink: 0;
 }
 
 .drawer-svg-chart {
-  width: 100%;
+  width: 360px;
   height: 96px;
   display: block;
+}
+
+.drawer-axis-zero {
+  position: absolute;
+  left: 12px;
+  top: 41px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--text-muted);
+  pointer-events: none;
 }
 
 .drawer-station-ticks {
   display: flex;
   flex-direction: row;
   justify-content: space-between;
-  padding: 0 24px 2px 24px;
+  width: 360px;
+  margin: 0 auto;
+  padding: 0 8px 2px 20px;
   font-family: var(--font-mono);
   font-size: 9px;
   color: var(--text-muted);
@@ -2413,4 +2444,190 @@
   font-weight: 700;
   color: var(--accent);
   pointer-events: none;
+}
+
+/* Editable Place Family Parametric Dimension Steppers */
+.dim-stepper {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  width: 100%;
+  height: 24px;
+  padding: 1px 2px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-input);
+}
+
+.dim-step-btn {
+  width: 22px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.dim-step-btn:hover {
+  background-color: var(--accent);
+  color: #ffffff;
+}
+
+.dim-step-val {
+  flex: 1;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+/* Live BS 8666:2020 Rebar Cage Schedule & Viewport Legend */
+.rebar-schedule-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-card);
+}
+
+.rebar-spec-bar {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.rebar-cover-pill {
+  text-transform: none;
+}
+
+.rebar-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.rebar-kpi-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 5px 6px;
+  border-radius: 5px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.rebar-kpi-lbl {
+  font-size: 9px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+}
+
+.rebar-kpi-val {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.rebar-marks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.rebar-mark-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 6px;
+  border-radius: 5px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.rebar-mark-top {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.rebar-mark-id {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.rebar-mark-sub {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-muted);
+  padding-left: 13px;
+}
+
+.rebar-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  flex-shrink: 0;
+}
+
+.rebar-dot-main {
+  background-color: #f2982c;
+}
+
+.rebar-dot-link {
+  background-color: #18c6e8;
+}
+
+.rebar-legend-hud {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 4;
+  width: 196px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg-hud);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-hud);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.rebar-legend-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 7px;
+}
+
+.rebar-legend-text {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-secondary);
 }

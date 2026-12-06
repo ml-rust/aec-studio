@@ -49,6 +49,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         preview_cursor,
         last_snap,
         analysis_overlay,
+        show_rebar_cages,
         section_enabled,
         camera,
         viewport_size,
@@ -60,6 +61,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
             app.authoring.preview_cursor,
             app.authoring.last_snap,
             app.analysis_overlay,
+            app.show_rebar_cages,
             app.section_enabled,
             app.camera,
             app.viewport_size,
@@ -162,10 +164,16 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                 },
                 onmousemove: move |evt| {
                     let current_drag = *drag.read();
+                    let coords = evt.element_coordinates();
                     if current_drag.kind == DragKind::None {
+                        if active_tool == AuthoringTool::PlaceFamily {
+                            let mut app = state.write();
+                            if app.update_family_preview_cursor(coords.x, coords.y).is_some() {
+                                sync_bridge(&bridge.read(), &app);
+                            }
+                        }
                         return;
                     }
-                    let coords = evt.element_coordinates();
                     let dx = coords.x - current_drag.last_x;
                     let dy = coords.y - current_drag.last_y;
                     let step = dx.hypot(dy);
@@ -419,7 +427,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                 }
             }
 
-            // Bottom-right FEA displacement legend when Analysis overlay is active
+            // Bottom-right FEA displacement or BS 8666 Rebar Cage legend
             if analysis_overlay {
                 div { class: "fea-legend-hud",
                     div { class: "fea-legend-title",
@@ -431,6 +439,21 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                         span { "0.0 mm" }
                         span { "2.5 mm" }
                         span { "5.0 mm" }
+                    }
+                }
+            } else if show_rebar_cages {
+                div { class: "rebar-legend-hud",
+                    div { class: "fea-legend-title",
+                        span { "Rebar Cage 3D" }
+                        span { class: "tabular-nums", "B500B" }
+                    }
+                    div { class: "rebar-legend-row",
+                        span { class: "rebar-dot rebar-dot-main" }
+                        span { class: "rebar-legend-text", "B20 / B25 Main Bars" }
+                    }
+                    div { class: "rebar-legend-row",
+                        span { class: "rebar-dot rebar-dot-link" }
+                        span { class: "rebar-legend-text", "B10 Shape 51 · 40 mm" }
                     }
                 }
             }

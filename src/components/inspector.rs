@@ -10,6 +10,10 @@ use dioxus_native::prelude::*;
 
 use crate::authoring::AuthoringTool;
 use crate::components::icons::IconTrash;
+use crate::rebar_detail::{
+    BEAM_GOVERNING_M_ED_NEG_KNM, BEAM_GOVERNING_M_ED_POS_KNM, BEAM_GOVERNING_V_ED_KN,
+    beam_ec2_capacity_for_payload, build_member_rebar_schedule,
+};
 use crate::state::{AppState, InspectorTab};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -29,6 +33,7 @@ pub fn Inspector() -> Element {
         pending_start,
         preview_cursor,
         last_snap,
+        show_rebar_cages,
     ) = {
         let app = state.read();
         let node = app
@@ -43,6 +48,7 @@ pub fn Inspector() -> Element {
             app.authoring.pending_start,
             app.authoring.preview_cursor,
             app.authoring.last_snap,
+            app.show_rebar_cages,
         )
     };
 
@@ -65,35 +71,51 @@ pub fn Inspector() -> Element {
                     .map(|t| t.type_id.clone())
                     .unwrap_or_else(|| type_id.clone());
 
-                let mut params = std::collections::BTreeMap::new();
-                for spec in &def.parameter_specs {
-                    params.insert(spec.name.clone(), spec.default_value.clone());
-                }
-                if let Some(ft) = active_type {
-                    for (k, v) in &ft.parameters {
-                        params.insert(k.clone(), v.clone());
-                    }
-                }
+                let params = app.effective_active_family_params();
 
-                let width_str = params
+                let mut dim_fields: Vec<(&'static str, &'static str, String, f64)> = Vec::new();
+                if let Some(w) = params
                     .get("width_m")
                     .and_then(FamilyParamValue::as_length_m)
-                    .map(format_mm);
-                let depth_str = params
-                    .get("depth_m")
-                    .or_else(|| params.get("length_m"))
-                    .or_else(|| params.get("span_m"))
-                    .or_else(|| params.get("thickness_m"))
-                    .and_then(FamilyParamValue::as_length_m)
-                    .map(format_mm);
-                let height_str = params
+                {
+                    let step = if w <= 0.65 { 0.05 } else { 0.10 };
+                    dim_fields.push(("Width", "width_m", format_mm(w), step));
+                }
+                for (key, lbl) in [
+                    ("length_m", "Length"),
+                    ("span_m", "Span"),
+                    ("depth_m", "Depth"),
+                    ("thickness_m", "Thick."),
+                ] {
+                    if let Some(val_m) = params.get(key).and_then(FamilyParamValue::as_length_m) {
+                        let step = if key == "thickness_m" || val_m <= 0.80 {
+                            0.05
+                        } else {
+                            0.10
+                        };
+                        dim_fields.push((lbl, key, format_mm(val_m), step));
+                        break;
+                    }
+                }
+                if let Some(h) = params
                     .get("height_m")
                     .and_then(FamilyParamValue::as_length_m)
-                    .map(format_mm);
-                let diameter_str = params
+                {
+                    let step = if h <= 0.80 { 0.05 } else { 0.10 };
+                    dim_fields.push(("Height", "height_m", format_mm(h), step));
+                }
+                if let Some(dia) = params
+                    .get("diameter_m")
+                    .and_then(FamilyParamValue::as_length_m)
+                {
+                    dim_fields.push(("Diameter", "diameter_m", format_mm(dia), 0.05));
+                } else if let Some(r) = params
                     .get("radius_m")
                     .and_then(FamilyParamValue::as_length_m)
-                    .map(|r| format_mm(r * 2.0));
+                {
+                    dim_fields.push(("Diameter", "radius_m", format_mm(r * 2.0), 0.025));
+                }
+
                 let material_str = params
                     .get("material")
                     .and_then(|v| match v {
@@ -116,10 +138,7 @@ pub fn Inspector() -> Element {
                     def.category.display_label(),
                     def.hosted,
                     resolved_type_id,
-                    width_str,
-                    depth_str,
-                    height_str,
-                    diameter_str,
+                    dim_fields,
                     material_str,
                     active_level_name,
                     rotation_deg,
@@ -136,10 +155,7 @@ pub fn Inspector() -> Element {
             cat_label,
             hosted,
             resolved_type_id,
-            width_str,
-            depth_str,
-            height_str,
-            diameter_str,
+            dim_fields,
             material_str,
             active_level_name,
             rotation_deg,
@@ -250,26 +266,58 @@ pub fn Inspector() -> Element {
                         div { class: "form-grid",
                             span { class: "field-label", "Category" }
                             span { class: "field-value-mono", "{cat_label}" }
-                            if let Some(ref w) = width_str {
-                                span { class: "field-label", "Width" }
-                                span { class: "field-value-mono tabular-nums", "{w}" }
-                            }
-                            if let Some(ref d) = depth_str {
-                                span { class: "field-label", "Depth" }
-                                span { class: "field-value-mono tabular-nums", "{d}" }
-                            }
-                            if let Some(ref h) = height_str {
-                                span { class: "field-label", "Height" }
-                                span { class: "field-value-mono tabular-nums", "{h}" }
-                            }
-                            if let Some(ref dia) = diameter_str {
-                                span { class: "field-label", "Diameter" }
-                                span { class: "field-value-mono tabular-nums", "{dia}" }
+                            for (lbl, param_key, val_str, step_m) in dim_fields {
+                                span { key: "dim-lbl-{param_key}", class: "field-label", "{lbl}" }
+                                div { class: "dim-stepper",
+                                    button {
+                                        class: "dim-step-btn",
+                                        title: "Decrease {lbl}",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            app.adjust_family_length_param(param_key, -step_m);
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "-"
+                                    }
+                                    span { class: "dim-step-val tabular-nums", "{val_str}" }
+                                    button {
+                                        class: "dim-step-btn",
+                                        title: "Increase {lbl}",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            app.adjust_family_length_param(param_key, step_m);
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "+"
+                                    }
+                                }
                             }
                             span { class: "field-label", "Material" }
                             span { class: "field-value-mono truncate", "{material_str}" }
                             span { class: "field-label", "Offset" }
-                            span { class: "field-value-mono tabular-nums", "{offset_mm} mm" }
+                            div { class: "dim-stepper",
+                                button {
+                                    class: "dim-step-btn",
+                                    title: "Decrease Offset",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        app.adjust_placement_offset_mm(-50);
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "-"
+                                }
+                                span { class: "dim-step-val tabular-nums", "{offset_mm} mm" }
+                                button {
+                                    class: "dim-step-btn",
+                                    title: "Increase Offset",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        app.adjust_placement_offset_mm(50);
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "+"
+                                }
+                            }
                             span { class: "field-label", "Placement" }
                             span { class: "field-value-mono",
                                 if hosted { "Hosted (Auto Wall)" } else { "Click-to-Place" }
@@ -283,7 +331,11 @@ pub fn Inspector() -> Element {
                             onclick: move |_| {
                                 let mut app = state.write();
                                 let z = app.placement_level_z_m();
-                                if let Err(err) = app.handle_viewport_world_click([3.0, -3.0, z]) {
+                                let target = app
+                                    .authoring
+                                    .preview_cursor
+                                    .map_or([3.0, -3.0, z], |c| [c[0], c[1], z]);
+                                if let Err(err) = app.handle_viewport_world_click(target) {
                                     app.status_message = format!("Place error: {err}");
                                 }
                                 sync_bridge(&bridge.read(), &app);
@@ -465,7 +517,13 @@ pub fn Inspector() -> Element {
                 match active_tab {
                     InspectorTab::Properties => {
                         if let Some(node) = selected_node.clone() {
-                            let specs = structural_specs_for(&node.name, &node.payload);
+                            let specs =
+                                structural_specs_for(&node.name, &node.payload, show_rebar_cages);
+                            let rebar_schedule = if show_rebar_cages {
+                                build_member_rebar_schedule(&node).ok().flatten()
+                            } else {
+                                None
+                            };
                             rsx! {
                                 div { class: "section-subtitle", "Structural Specification" }
                                 div { class: "form-grid",
@@ -473,16 +531,70 @@ pub fn Inspector() -> Element {
                                     span { class: "field-value-mono tabular-nums", "{specs.section}" }
                                     span { class: "field-label", "Material" }
                                     span { class: "field-value-mono", "{specs.material}" }
-                                    span { class: "field-label", "Base Level" }
-                                    span { class: "field-value-mono", "{specs.base_level}" }
-                                    span { class: "field-label", "Top Level" }
-                                    span { class: "field-value-mono", "{specs.top_level}" }
+                                    span { class: "field-label", "{specs.level_1_label}" }
+                                    span { class: "field-value-mono", "{specs.level_1_value}" }
+                                    span { class: "field-label", "{specs.level_2_label}" }
+                                    span { class: "field-value-mono", "{specs.level_2_value}" }
                                     span { class: "field-label", "Height" }
                                     span { class: "field-value-mono tabular-nums", "{specs.height}" }
                                     span { class: "field-label", "Rebar" }
                                     span { class: "field-value-mono", "{specs.rebar}" }
                                 }
                                 PayloadEditor { node_id: node.id, payload: node.payload }
+                                if let Some(sched) = rebar_schedule {
+                                    div { class: "section-subtitle", "BS 8666:2020 Bar Schedule" }
+                                    div { class: "rebar-schedule-card",
+                                        div { class: "rebar-spec-bar",
+                                            span { class: "pill-badge badge-accent", "{sched.grade_label}" }
+                                            span { class: "pill-badge badge-muted rebar-cover-pill tabular-nums", "c_nom = {sched.cover_mm} mm" }
+                                            span { class: "field-value-mono", "{sched.member_ref}" }
+                                        }
+                                        div { class: "rebar-kpi-grid",
+                                            div { class: "rebar-kpi-cell",
+                                                span { class: "rebar-kpi-lbl", "Total Mass" }
+                                                span { class: "rebar-kpi-val tabular-nums", "{sched.total_mass_kg:.1} kg" }
+                                            }
+                                            div { class: "rebar-kpi-cell",
+                                                span { class: "rebar-kpi-lbl", "Bar Count" }
+                                                span { class: "rebar-kpi-val tabular-nums", "{sched.bar_count}" }
+                                            }
+                                            div { class: "rebar-kpi-cell",
+                                                span { class: "rebar-kpi-lbl", "Rebar Ratio" }
+                                                span { class: "rebar-kpi-val tabular-nums", "{sched.rebar_ratio_kg_per_m3:.1} kg/m³" }
+                                            }
+                                        }
+                                        div { class: "rebar-marks-list",
+                                            for mark in sched.marks {
+                                                {
+                                                    let dot_cls = if mark.shape_code == "51" {
+                                                        "rebar-dot rebar-dot-link"
+                                                    } else {
+                                                        "rebar-dot rebar-dot-main"
+                                                    };
+                                                    let cut_len = format_u32_mm(mark.cutting_length_mm);
+                                                    let shape_detail = if let Some(sp) = mark.spacing_note {
+                                                        format!("Shape {} · {} · L={}", mark.shape_code, sp, cut_len)
+                                                    } else {
+                                                        format!("Shape {} · L={}", mark.shape_code, cut_len)
+                                                    };
+                                                    rsx! {
+                                                        div { key: "mark-{mark.bar_mark}", class: "rebar-mark-row",
+                                                            div { class: "rebar-mark-top",
+                                                                div { class: "rebar-mark-id",
+                                                                    span { class: "{dot_cls}" }
+                                                                    span { class: "pill-badge badge-muted tabular-nums", "{mark.bar_mark}" }
+                                                                    span { class: "field-value-mono", "{mark.role} · {mark.count} {mark.type_size}" }
+                                                                }
+                                                                span { class: "field-value-mono tabular-nums", "{mark.total_mass_kg:.1} kg" }
+                                                            }
+                                                            div { class: "rebar-mark-sub tabular-nums", "{shape_detail}" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         } else {
                             rsx! {
@@ -494,27 +606,55 @@ pub fn Inspector() -> Element {
                         let is_beam = selected_node
                             .as_ref()
                             .is_some_and(|n| n.name.to_ascii_lowercase().contains("beam"));
+                        let (m_rd_knm, v_rds_kn) = beam_ec2_capacity_for_payload(
+                            selected_node
+                                .as_ref()
+                                .filter(|n| n.name.to_ascii_lowercase().contains("beam"))
+                                .map(|n| &n.payload),
+                        );
+                        let m_dc = if m_rd_knm > 0.0 {
+                            BEAM_GOVERNING_M_ED_POS_KNM / m_rd_knm
+                        } else {
+                            0.0
+                        };
+                        let v_dc = if v_rds_kn > 0.0 {
+                            BEAM_GOVERNING_V_ED_KN / v_rds_kn
+                        } else {
+                            0.0
+                        };
+                        let gov_dc = if is_beam { m_dc.max(v_dc) } else { 0.84 };
+                        let (badge_cls, badge_lbl) = if gov_dc <= 1.0 {
+                            ("pill-badge badge-success", "PASS")
+                        } else {
+                            ("pill-badge badge-danger", "FAIL")
+                        };
+                        let m_summary = format!(
+                            "{BEAM_GOVERNING_M_ED_POS_KNM:.1} / {m_rd_knm:.1} kN·m ({m_dc:.2})"
+                        );
+                        let m_neg_summary = format!("{BEAM_GOVERNING_M_ED_NEG_KNM:.1} kN·m");
+                        let v_summary =
+                            format!("{BEAM_GOVERNING_V_ED_KN:.1} / {v_rds_kn:.1} kN ({v_dc:.2})");
                         rsx! {
                             div { class: "section-subtitle", "Eurocode 2 Design Check" }
                             div { class: "dc-ratio-banner",
                                 div { class: "dc-ratio-main",
                                     span { class: "field-label", "Utilization Ratio" }
-                                    span { class: "dc-ratio-value tabular-nums", "D/C = 0.84" }
+                                    span { class: "dc-ratio-value tabular-nums", "D/C = {gov_dc:.2}" }
                                 }
-                                span { class: "pill-badge badge-success", "PASS" }
+                                span { class: "{badge_cls}", "{badge_lbl}" }
                             }
                             if is_beam {
                                 div { class: "form-grid form-grid-ec2",
                                     span { class: "field-label", "Load Case" }
                                     span { class: "field-value-mono", "{load_case}" }
-                                    span { class: "field-label", "Center-to-Center Span" }
-                                    span { class: "field-value-mono tabular-nums", "6,000 mm" }
+                                    span { class: "field-label", "Governing Bay" }
+                                    span { class: "field-value-mono tabular-nums", "2A–3A (6,000 mm)" }
                                     span { class: "field-label", "M_Ed / M_Rd" }
-                                    span { class: "field-value-mono tabular-nums", "74.7 / 88.9 kN·m (0.84)" }
+                                    span { class: "field-value-mono tabular-nums", "{m_summary}" }
                                     span { class: "field-label", "M_Ed,neg" }
-                                    span { class: "field-value-mono tabular-nums", "-64.2 kN·m" }
+                                    span { class: "field-value-mono tabular-nums", "{m_neg_summary}" }
                                     span { class: "field-label", "V_Ed / V_Rd,s" }
-                                    span { class: "field-value-mono tabular-nums", "92.6 / 138.0 kN (0.67)" }
+                                    span { class: "field-value-mono tabular-nums", "{v_summary}" }
                                 }
                                 div { class: "section-subtitle", "Serviceability (SLS 01)" }
                                 div { class: "form-grid form-grid-ec2",
@@ -612,13 +752,27 @@ pub fn Inspector() -> Element {
 struct ElementSpecs {
     section: String,
     material: &'static str,
-    base_level: &'static str,
-    top_level: &'static str,
+    level_1_label: &'static str,
+    level_1_value: String,
+    level_2_label: &'static str,
+    level_2_value: String,
     height: String,
     rebar: &'static str,
 }
 
-fn structural_specs_for(name: &str, payload: &NodePayload) -> ElementSpecs {
+fn format_elev_m(z_m: f64) -> String {
+    if z_m.abs() < 1.0e-6 {
+        "0.0 m".to_owned()
+    } else {
+        format!("{z_m:+.2} m")
+    }
+}
+
+fn structural_specs_for(
+    name: &str,
+    payload: &NodePayload,
+    rebar_cage_active: bool,
+) -> ElementSpecs {
     let lower = name.to_ascii_lowercase();
     let (base_level, top_level) = if lower.contains("c-1") || lower.contains("level 01") {
         ("Level 01 (0.0 m)", "Level 02 (+3.6 m)")
@@ -645,35 +799,75 @@ fn structural_specs_for(name: &str, payload: &NodePayload) -> ElementSpecs {
         ElementSpecs {
             section: format!("{w} × {d} mm"),
             material: "C30/37",
-            base_level,
-            top_level,
+            level_1_label: "Base Level",
+            level_1_value: base_level.to_owned(),
+            level_2_label: "Top Level",
+            level_2_value: top_level.to_owned(),
             height: "3,600 mm".to_owned(),
-            rebar: "8B20 / B10@150",
+            rebar: if rebar_cage_active {
+                "8B20 / B10@100-200"
+            } else {
+                "8B20 / B10@150"
+            },
         }
     } else if lower.contains("beam") {
+        let (w_mm, h_mm, soffit_m) = match payload {
+            NodePayload::BoxSolid { origin, size } => (
+                (size[0].abs().min(size[1].abs()) * 1000.0).round() as i64,
+                (size[2].abs() * 1000.0).round() as i64,
+                origin[2],
+            ),
+            _ => {
+                let z = if lower.contains("b-3") || lower.contains("level 03") {
+                    6.65
+                } else if lower.contains("b-4") || lower.contains("roof") {
+                    10.25
+                } else {
+                    3.05
+                };
+                (300, 550, z)
+            }
+        };
+        let reference_level = if lower.contains("b-3") || lower.contains("level 03") {
+            "Level 03 (+7.2 m)"
+        } else if lower.contains("b-4") || lower.contains("roof") {
+            "Roof (+10.8 m)"
+        } else {
+            "Level 02 (+3.6 m)"
+        };
         ElementSpecs {
-            section: "300 × 550 mm".to_owned(),
+            section: format!("{w_mm} × {h_mm} mm"),
             material: "C30/37",
-            base_level,
-            top_level,
-            height: "550 mm".to_owned(),
-            rebar: "2B16T + 3B20B / B10@150",
+            level_1_label: "Reference Level",
+            level_1_value: reference_level.to_owned(),
+            level_2_label: "Soffit Elev",
+            level_2_value: format_elev_m(soffit_m),
+            height: format!("{h_mm} mm"),
+            rebar: "3B20T + 3B25B / B10@200-250",
         }
     } else if lower.contains("wall") {
         ElementSpecs {
             section: "300 mm Shear Wall".to_owned(),
             material: "C35/45",
-            base_level: "Level 01 (0.0 m)",
-            top_level: "Roof (+10.8 m)",
+            level_1_label: "Base Level",
+            level_1_value: "Level 01 (0.0 m)".to_owned(),
+            level_2_label: "Top Level",
+            level_2_value: "Roof (+10.8 m)".to_owned(),
             height: "10,550 mm".to_owned(),
             rebar: "B16@150 EF / B12@200",
         }
     } else {
+        let soffit_elev = match payload {
+            NodePayload::BoxSolid { origin, .. } => format_elev_m(origin[2]),
+            _ => "+3.38 m".to_owned(),
+        };
         ElementSpecs {
             section: "220 mm RC Slab".to_owned(),
             material: "C30/37",
-            base_level,
-            top_level,
+            level_1_label: "Reference Level",
+            level_1_value: base_level.to_owned(),
+            level_2_label: "Soffit Elev",
+            level_2_value: soffit_elev,
             height: "220 mm".to_owned(),
             rebar: "B12@200 T&B",
         }
@@ -943,6 +1137,14 @@ fn snap_kind_label(kind: SnapKind) -> &'static str {
 
 fn format_mm(meters: f64) -> String {
     let mm = (meters * 1000.0).round() as i64;
+    if mm >= 1000 {
+        format!("{},{:03} mm", mm / 1000, mm % 1000)
+    } else {
+        format!("{mm} mm")
+    }
+}
+
+fn format_u32_mm(mm: u32) -> String {
     if mm >= 1000 {
         format!("{},{:03} mm", mm / 1000, mm % 1000)
     } else {

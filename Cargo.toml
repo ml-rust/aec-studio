@@ -17,14 +17,14 @@ name = "aec-studio-screenshots"
 path = "src/bin/aec-studio-screenshots.rs"
 
 [dependencies]
-aecr = { version = "0.8", features = ["wgpu", "store"] }
-aecr-ai = "0.8"
-aecr-arch = "0.8"
-aecr-cost = "0.8"
-aecr-draw = "0.8"
-aecr-pig = { version = "0.8", default-features = false, features = ["store"] }
-aecr-sync = "0.8"
-aecr-view = { version = "0.8", features = ["wgpu"] }
+aecr = { version = "0.9", features = ["wgpu", "store"] }
+aecr-ai = "0.9"
+aecr-arch = "0.9"
+aecr-cost = "0.9"
+aecr-draw = "0.9"
+aecr-pig = { version = "0.9", default-features = false, features = ["store"] }
+aecr-sync = "0.9"
+aecr-view = { version = "0.9", features = ["wgpu"] }
 anyrender = "0.15"
 anyrender_vello_cpu = "0.19"
 anyrender_vello_gpu = "0.12"
@@ -50,7 +50,7 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "syn
 wgpu_context = "0.11"
 
 [dev-dependencies]
-aecr-sync = { version = "0.8", features = ["server"] }
+aecr-sync = { version = "0.9", features = ["server"] }
 
 [lints.rust]
 unsafe_code = "forbid"

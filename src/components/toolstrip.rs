@@ -17,6 +17,7 @@ enum ToolAction {
     PlaceFamily(&'static str, &'static str),
     OpenLibrary,
     ToggleSection,
+    ToggleRebarCages,
     OpenAnalysis,
     OpenView(StudioView),
 }
@@ -79,7 +80,7 @@ const STRUCTURE_GROUPS: &[ToolGroup] = &[
                 label: "Rebar",
                 icon: RibbonIcon::Rebar,
                 has_flyout: false,
-                action: ToolAction::PlaceFamily("struct-pile-cap", "4-pile"),
+                action: ToolAction::ToggleRebarCages,
             },
             ToolItem {
                 label: "Opening",
@@ -671,7 +672,15 @@ pub fn Toolstrip() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
 
-    let (role, active_tool, active_family_id, section_enabled, analysis_overlay, studio_view) = {
+    let (
+        role,
+        active_tool,
+        active_family_id,
+        section_enabled,
+        analysis_overlay,
+        show_rebar_cages,
+        studio_view,
+    ) = {
         let app = state.read();
         (
             app.workspace_role,
@@ -679,6 +688,7 @@ pub fn Toolstrip() -> Element {
             app.active_family_id.clone(),
             app.section_enabled,
             app.analysis_overlay,
+            app.show_rebar_cages,
             app.studio_view,
         )
     };
@@ -719,6 +729,7 @@ pub fn Toolstrip() -> Element {
                                             && !has_specific_family_match
                                     }
                                     ToolAction::ToggleSection => section_enabled,
+                                    ToolAction::ToggleRebarCages => show_rebar_cages,
                                     ToolAction::OpenAnalysis => {
                                         analysis_overlay
                                             && active_tool != AuthoringTool::Select
@@ -758,6 +769,10 @@ pub fn Toolstrip() -> Element {
                                                 }
                                                 ToolAction::ToggleSection => {
                                                     app.toggle_section_box();
+                                                }
+                                                ToolAction::ToggleRebarCages => {
+                                                    app.set_studio_view(StudioView::Model3D);
+                                                    app.toggle_show_rebar_cages();
                                                 }
                                                 ToolAction::OpenAnalysis => {
                                                     app.set_studio_view(StudioView::Model3D);
