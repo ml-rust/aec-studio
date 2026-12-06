@@ -19,7 +19,7 @@ pub fn Header() -> Element {
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mut command_draft = use_signal(String::new);
 
-    let (container_code, cde_state, active_role, can_undo, can_redo, theme) = {
+    let (container_code, cde_state, active_role, can_undo, can_redo, undo_depth, redo_depth, theme) = {
         let app = state.read();
         (
             app.cde.container_id().canonical_code(),
@@ -27,8 +27,26 @@ pub fn Header() -> Element {
             app.workspace_role,
             app.bus.can_undo(),
             app.bus.can_redo(),
+            app.undo_depth(),
+            app.redo_depth(),
             app.theme,
         )
+    };
+    let undo_title = if undo_depth > 0 {
+        format!(
+            "Undo (Ctrl+Z · {undo_depth} step{})",
+            if undo_depth == 1 { "" } else { "s" }
+        )
+    } else {
+        "Undo (Ctrl+Z)".to_owned()
+    };
+    let redo_title = if redo_depth > 0 {
+        format!(
+            "Redo (Ctrl+Y · {redo_depth} step{})",
+            if redo_depth == 1 { "" } else { "s" }
+        )
+    } else {
+        "Redo (Ctrl+Y)".to_owned()
     };
 
     let (cde_pill_class, cde_short, dot_class) = match cde_state {
@@ -157,8 +175,8 @@ pub fn Header() -> Element {
 
             div { class: "header-right",
                 button {
-                    class: "icon-btn",
-                    title: "Undo (Ctrl+Z)",
+                    class: "icon-btn icon-btn-badged",
+                    title: "{undo_title}",
                     disabled: !can_undo,
                     onclick: move |_| {
                         let mut app = state.write();
@@ -168,10 +186,13 @@ pub fn Header() -> Element {
                         sync_bridge(&bridge.read(), &app);
                     },
                     IconUndo {}
+                    if undo_depth > 0 {
+                        span { class: "header-undo-badge tabular-nums", "{undo_depth}" }
+                    }
                 }
                 button {
-                    class: "icon-btn",
-                    title: "Redo (Ctrl+Y)",
+                    class: "icon-btn icon-btn-badged",
+                    title: "{redo_title}",
                     disabled: !can_redo,
                     onclick: move |_| {
                         let mut app = state.write();
@@ -181,6 +202,9 @@ pub fn Header() -> Element {
                         sync_bridge(&bridge.read(), &app);
                     },
                     IconRedo {}
+                    if redo_depth > 0 {
+                        span { class: "header-undo-badge tabular-nums", "{redo_depth}" }
+                    }
                 }
                 button {
                     class: "btn-primary-pill",

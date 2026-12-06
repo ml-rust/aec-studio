@@ -8,7 +8,7 @@
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use aecr_pig::SnapKind;
-use aecr_view::{OrbitCamera, ProjectionMode};
+use aecr_view::{FACE_MAX_X, FACE_MAX_Y, FACE_MAX_Z, OrbitCamera, ProjectionMode};
 use dioxus_native::CustomWidgetAttr;
 use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
 use dioxus_native::prelude::*;
@@ -63,7 +63,6 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         show_thermal_envelope,
         section_enabled,
         section_box,
-        world_bounds,
         camera,
         theme,
         viewport_size,
@@ -82,7 +81,6 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
             app.show_thermal_envelope,
             app.section_enabled,
             app.section_box,
-            app.world_bounds,
             app.camera,
             app.theme,
             app.viewport_size,
@@ -151,11 +149,13 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
 
     let section_chip_label = if section_enabled {
         let mut parts = Vec::new();
-        let axes = [('X', 0_usize), ('Y', 1_usize), ('Z', 2_usize)];
-        for (ch, axis) in axes {
-            let trimmed =
-                !world_bounds.is_empty() && section_box.max[axis] < world_bounds.max[axis] - 0.05;
-            if trimmed {
+        let axes = [
+            ('X', 0_usize, FACE_MAX_X),
+            ('Y', 1_usize, FACE_MAX_Y),
+            ('Z', 2_usize, FACE_MAX_Z),
+        ];
+        for (ch, axis, face) in axes {
+            if section_box.active[face] {
                 parts.push(format!("{ch} {:.2}m", section_box.max[axis]));
             }
         }
@@ -717,7 +717,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                     }
                     div { class: "rebar-legend-row",
                         span { class: "rebar-dot mep-dot-duct" }
-                        span { class: "rebar-legend-text", "Supply Duct (500×300)" }
+                        span { class: "rebar-legend-text", "Supply Duct (500×300 mm)" }
                     }
                     div { class: "rebar-legend-row",
                         span { class: "rebar-dot mep-dot-chw-s" }
@@ -733,7 +733,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                     }
                     div { class: "rebar-legend-row",
                         span { class: "rebar-dot mep-dot-diffuser" }
-                        span { class: "rebar-legend-text", "Supply Diffuser (600×600)" }
+                        span { class: "rebar-legend-text", "Supply Diffuser (600×600 mm)" }
                     }
                 }
             } else if show_civil_site {
@@ -769,15 +769,15 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                     }
                     div { class: "rebar-legend-row",
                         span { class: "rebar-dot elec-dot-busbar" }
-                        span { class: "rebar-legend-text", "Busbar BB-01 (800A)" }
+                        span { class: "rebar-legend-text", "Busbar BB-01 (800 A)" }
                     }
                     div { class: "rebar-legend-row",
                         span { class: "rebar-dot elec-dot-tray" }
-                        span { class: "rebar-legend-text", "Cable Tray (300x60)" }
+                        span { class: "rebar-legend-text", "Cable Tray (300×60 mm)" }
                     }
                     div { class: "rebar-legend-row",
                         span { class: "rebar-dot elec-dot-led" }
-                        span { class: "rebar-legend-text", "LED Panel (600x600)" }
+                        span { class: "rebar-legend-text", "LED Panel (600×600 mm)" }
                     }
                 }
             } else if show_thermal_envelope {

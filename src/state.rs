@@ -425,6 +425,8 @@ pub struct AppState {
     pub overlay_revision: u64,
     /// Monotonic counter incremented whenever the 3D scene or viewport parameters change.
     pub scene_revision: u64,
+    undo_depth: usize,
+    redo_depth: usize,
     next_timestamp_ns: u64,
 }
 
@@ -898,6 +900,12 @@ impl AppState {
             .history()
             .last()
             .map_or(1, |rec| rec.timestamp_utc_ns.saturating_add(1));
+        let initial_undo_depth = if bus.can_undo() {
+            bus.history().len().max(1)
+        } else {
+            0
+        };
+        let initial_redo_depth = usize::from(bus.can_redo());
 
         let camera = OrbitCamera::new(
             [9.0, 6.0, 5.4],
@@ -971,6 +979,8 @@ impl AppState {
             geometry_revision: 1,
             overlay_revision: 1,
             scene_revision: 1,
+            undo_depth: initial_undo_depth,
+            redo_depth: initial_redo_depth,
             next_timestamp_ns: next_ts,
         };
         state.rebuild_cpu_scene()?;
@@ -1919,6 +1929,7 @@ impl AppState {
 
         let ts = self.next_timestamp();
         let record = self.bus.apply_batch(ActorId::new("author"), ts, commands)?;
+        self.record_bus_commit(1);
         self.after_graph_mutation(&record.affected_nodes)?;
         self.select_node(Some(wall_id));
         self.status_message = format!("Created wall '{trimmed}' (#{})", wall_id.get());
@@ -1943,6 +1954,7 @@ impl AppState {
 
         let ts = self.next_timestamp();
         let record = self.bus.apply_batch(ActorId::new("author"), ts, commands)?;
+        self.record_bus_commit(1);
         self.selected.clear();
         self.after_graph_mutation(&record.affected_nodes)?;
         self.status_message = format!("Deleted {count} element(s)");
@@ -2039,11 +2051,33 @@ impl AppState {
         self.next_timestamp()
     }
 
+    /// Returns the number of committed transactions available on the undo stack.
+    #[must_use]
+    pub const fn undo_depth(&self) -> usize {
+        self.undo_depth
+    }
+
+    /// Returns the number of undone transactions available on the redo stack.
+    #[must_use]
+    pub const fn redo_depth(&self) -> usize {
+        self.redo_depth
+    }
+
+    pub(crate) fn record_bus_commit(&mut self, count: usize) {
+        self.undo_depth = if self.bus.can_undo() {
+            self.undo_depth.saturating_add(count).max(1)
+        } else {
+            0
+        };
+        self.redo_depth = 0;
+    }
+
     pub(crate) fn finish_external_mutation(
         &mut self,
         affected_nodes: &[NodeId],
         message: String,
     ) -> Result<(), AppError> {
+        self.record_bus_commit(1);
         self.after_graph_mutation(affected_nodes)?;
         self.status_message = message;
         Ok(())
@@ -2146,6 +2180,7 @@ impl AppState {
     pub fn apply_command(&mut self, actor: &str, command: Command) -> Result<(), AppError> {
         let ts = self.next_timestamp();
         let record = self.bus.apply(ActorId::new(actor), ts, command)?;
+        self.record_bus_commit(1);
         self.after_graph_mutation(&record.affected_nodes)?;
         self.status_message = format!(
             "Committed rev {} ({} node(s) affected)",
@@ -2163,6 +2198,16 @@ impl AppState {
     /// Undoes the latest committed transaction on [`CommandBus`].
     pub fn undo(&mut self) -> Result<(), AppError> {
         let record = self.bus.undo()?;
+        self.undo_depth = if self.bus.can_undo() {
+            self.undo_depth.saturating_sub(1).max(1)
+        } else {
+            0
+        };
+        self.redo_depth = if self.bus.can_redo() {
+            self.redo_depth.saturating_add(1).max(1)
+        } else {
+            0
+        };
         self.after_graph_mutation(&record.affected_nodes)?;
         self.status_message = format!("Undo -> rev {}", self.bus.graph().revision().get());
         Ok(())
@@ -2171,6 +2216,16 @@ impl AppState {
     /// Redoes the most recently undone transaction on [`CommandBus`].
     pub fn redo(&mut self) -> Result<(), AppError> {
         let record = self.bus.redo()?;
+        self.redo_depth = if self.bus.can_redo() {
+            self.redo_depth.saturating_sub(1).max(1)
+        } else {
+            0
+        };
+        self.undo_depth = if self.bus.can_undo() {
+            self.undo_depth.saturating_add(1).max(1)
+        } else {
+            0
+        };
         self.after_graph_mutation(&record.affected_nodes)?;
         self.status_message = format!("Redo -> rev {}", self.bus.graph().revision().get());
         Ok(())
@@ -2382,6 +2437,7 @@ impl AppState {
             self.diff_session
                 .commit_accepted(&mut self.bus, ActorId::new("ai-approved"), ts)?;
         if let Some(record) = committed {
+            self.record_bus_commit(1);
             self.after_graph_mutation(&record.affected_nodes)?;
             self.status_message = format!(
                 "Committed AI diff at rev {} ({} node(s))",
@@ -2769,7 +2825,7 @@ fn linked_box_element(
 }
 
 fn fallback_empty_plan_svg() -> String {
-    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 297"><rect width="420" height="297" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="210" y="148" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10" fill="#64748b">No 2D plan geometry available</text></svg>"##.to_owned()
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 297"><rect width="420" height="297" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="210" y="148" text-anchor="middle" font-family="Inter, sans-serif" font-size="10" fill="#64748b">No 2D plan geometry available</text></svg>"##.to_owned()
 }
 
 #[cfg(test)]
@@ -2802,6 +2858,9 @@ mod tests {
     fn command_bus_undo_redo_preserves_bit_exact_root_hash() -> Result<(), AppError> {
         let mut state = AppState::with_demo_scene()?;
         let initial_hash = state.bus.graph().root_hash();
+        let initial_undo = state.undo_depth();
+        assert_eq!(initial_undo, 1);
+        assert_eq!(state.redo_depth(), 0);
 
         state.set_payload(
             NodeId(10),
@@ -2812,12 +2871,18 @@ mod tests {
         )?;
         let edited_hash = state.bus.graph().root_hash();
         assert_ne!(initial_hash, edited_hash);
+        assert_eq!(state.undo_depth(), initial_undo + 1);
+        assert_eq!(state.redo_depth(), 0);
 
         state.undo()?;
         assert_eq!(state.bus.graph().root_hash(), initial_hash);
+        assert_eq!(state.undo_depth(), initial_undo);
+        assert_eq!(state.redo_depth(), 1);
 
         state.redo()?;
         assert_eq!(state.bus.graph().root_hash(), edited_hash);
+        assert_eq!(state.undo_depth(), initial_undo + 1);
+        assert_eq!(state.redo_depth(), 0);
         Ok(())
     }
 

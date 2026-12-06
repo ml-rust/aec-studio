@@ -21,7 +21,7 @@ use crate::components::viewport::Viewport;
 use crate::io::{
     SheetExportFormat, compile_pavilion_bbs, export_bbs_csv, export_bcf3_file, export_boq_csv,
     export_boq_xlsx, export_dossier_pdf, export_saf_file, export_sheet_file, export_sld_svg_file,
-    export_to_temp_status, pavilion_duct_summary,
+    export_to_temp_status, is_sheet_mono_text, pavilion_duct_summary,
 };
 use crate::state::AppState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -119,8 +119,8 @@ pub fn PlanSheet2DView() -> Element {
                                 div { class: "sheet-canvas-wrap",
                                     svg {
                                         class: "sheet-svg",
-                                        width: "960",
-                                        height: "678",
+                                        width: "900",
+                                        height: "636",
                                         view_box: "{view_box}",
                                         fill: "none",
                                         rect {
@@ -134,6 +134,74 @@ pub fn PlanSheet2DView() -> Element {
                                         }
                                         for (idx, prim) in vector_prims.into_iter().enumerate() {
                                             {render_sheet_primitive(idx, prim, h)}
+                                        }
+                                        // Crisp Section A-A cut line & callout targets (Y = 4.3 m -> y_svg = 146.0 mm)
+                                        g {
+                                            circle {
+                                                cx: "68.0",
+                                                cy: "146.0",
+                                                r: "4.2",
+                                                fill: "#ffffff",
+                                                stroke: "#0f172a",
+                                                stroke_width: "0.7",
+                                            }
+                                            circle {
+                                                cx: "318.0",
+                                                cy: "146.0",
+                                                r: "4.2",
+                                                fill: "#ffffff",
+                                                stroke: "#0f172a",
+                                                stroke_width: "0.7",
+                                            }
+                                            line {
+                                                x1: "72.2",
+                                                y1: "146.0",
+                                                x2: "313.8",
+                                                y2: "146.0",
+                                                stroke: "#0f172a",
+                                                stroke_width: "0.65",
+                                                stroke_dasharray: "6 2 1.2 2",
+                                            }
+                                            line {
+                                                x1: "72.2",
+                                                y1: "146.0",
+                                                x2: "78.5",
+                                                y2: "146.0",
+                                                stroke: "#0f172a",
+                                                stroke_width: "1.15",
+                                            }
+                                            line {
+                                                x1: "307.5",
+                                                y1: "146.0",
+                                                x2: "313.8",
+                                                y2: "146.0",
+                                                stroke: "#0f172a",
+                                                stroke_width: "1.15",
+                                            }
+                                            line {
+                                                x1: "75.0",
+                                                y1: "146.0",
+                                                x2: "75.0",
+                                                y2: "141.5",
+                                                stroke: "#0f172a",
+                                                stroke_width: "0.85",
+                                            }
+                                            polygon {
+                                                points: "75.0 137.5 73.0 142.2 77.0 142.2",
+                                                fill: "#0f172a",
+                                            }
+                                            line {
+                                                x1: "311.0",
+                                                y1: "146.0",
+                                                x2: "311.0",
+                                                y2: "141.5",
+                                                stroke: "#0f172a",
+                                                stroke_width: "0.85",
+                                            }
+                                            polygon {
+                                                points: "311.0 137.5 309.0 142.2 313.0 142.2",
+                                                fill: "#0f172a",
+                                            }
                                         }
                                         // Crisp architectural North Arrow (top-right inside sheet frame)
                                         g {
@@ -156,20 +224,35 @@ pub fn PlanSheet2DView() -> Element {
                                     for (idx, prim) in text_prims.into_iter().enumerate() {
                                         {render_sheet_text_overlay(idx, prim, w, h)}
                                     }
-                                    // Crisp North Arrow label & structural member tags (1:100, origin [106, 108] mm on 420x297)
+                                    // Crisp Section A-A target labels, North Arrow label & structural member tags
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 89.05%; top: 18.2%; font-size: 9.5px; color: #0f172a; transform: translate(-50%, -50%);",
+                                        style: "left: 16.190%; top: 49.158%; font-family: \"JetBrains Mono\", monospace; font-size: 8.5px; font-weight: 600; color: #0f172a; transform: translate(-50%, -50%);",
+                                        "A"
+                                    }
+                                    span {
+                                        class: "sheet-text-label",
+                                        style: "left: 75.714%; top: 49.158%; font-family: \"JetBrains Mono\", monospace; font-size: 8.5px; font-weight: 600; color: #0f172a; transform: translate(-50%, -50%);",
+                                        "A"
+                                    }
+                                    span {
+                                        class: "sheet-text-label",
+                                        style: "left: 75.714%; top: 51.55%; font-family: \"Inter\", sans-serif; font-size: 6.8px; font-weight: 600; color: #0f172a; transform: translate(-50%, -50%);",
+                                        "A–A"
+                                    }
+                                    span {
+                                        class: "sheet-text-label",
+                                        style: "left: 89.05%; top: 18.2%; font-family: \"Inter\", sans-serif; font-size: 9.5px; font-weight: 600; color: #0f172a; transform: translate(-50%, -50%);",
                                         "N"
                                     }
-                                    span { class: "sheet-member-tag", style: "left: 26.8%; top: 61.5%;", "C-201" }
-                                    span { class: "sheet-member-tag", style: "left: 41.1%; top: 61.5%;", "C-202" }
-                                    span { class: "sheet-member-tag", style: "left: 55.4%; top: 61.5%;", "C-203" }
-                                    span { class: "sheet-member-tag", style: "left: 69.7%; top: 61.5%;", "C-204" }
-                                    span { class: "sheet-member-tag", style: "left: 33.2%; top: 63.6%;", "B-201" }
-                                    span { class: "sheet-member-tag", style: "left: 47.5%; top: 63.6%;", "B-202" }
-                                    span { class: "sheet-member-tag", style: "left: 61.8%; top: 63.6%;", "B-203" }
-                                    span { class: "sheet-member-tag", style: "left: 27.6%; top: 53.2%;", "B-204" }
+                                    span { class: "sheet-member-tag", style: "left: 27.6%; top: 61.1%;", "C-201" }
+                                    span { class: "sheet-member-tag", style: "left: 41.9%; top: 61.1%;", "C-202" }
+                                    span { class: "sheet-member-tag", style: "left: 56.2%; top: 61.1%;", "C-203" }
+                                    span { class: "sheet-member-tag", style: "left: 70.5%; top: 61.1%;", "C-204" }
+                                    span { class: "sheet-member-tag", style: "left: 33.2%; top: 65.4%;", "B-201" }
+                                    span { class: "sheet-member-tag", style: "left: 47.5%; top: 65.4%;", "B-202" }
+                                    span { class: "sheet-member-tag", style: "left: 61.8%; top: 65.4%;", "B-203" }
+                                    span { class: "sheet-member-tag", style: "left: 27.9%; top: 56.5%;", "B-204" }
                                     span { class: "sheet-slab-tag", style: "left: 54.0%; top: 34.0%;", "180mm RC SLAB" }
                                 }
                             }
@@ -545,24 +628,37 @@ fn render_sheet_text_overlay(
     };
     let style = layer.style();
     let hex = rgb_hex(style.rgb);
+    let is_west_dim = layer == DrawingLayer::Dim && pos[0] < 104.0;
     let (adjusted_x_mm, adjusted_y_mm) =
         if content.contains("FRAMING PLAN") && content.contains("CUT AT") {
-            // Place viewport title cleanly below the bottom 18.000 m dimension chain and left of the title block.
+            // Place viewport title cleanly below the bottom 18,000 mm dimension chain and left of the title block.
             (pos[0] - 28.0, (pos[1] - 22.0).max(62.0))
+        } else if is_west_dim {
+            (pos[0] - 1.2, pos[1])
         } else {
             (pos[0], pos[1])
         };
     let left_pct = (adjusted_x_mm / sheet_width_mm) * 100.0;
     let top_pct = ((sheet_height_mm - adjusted_y_mm) / sheet_height_mm) * 100.0;
-    let px_per_mm = 678.0 / sheet_height_mm;
+    let px_per_mm = 636.0 / sheet_height_mm;
     let font_px = (height_mm * px_per_mm * 1.05).clamp(7.5, 16.0);
-    let translate_x = match align {
-        TextAlign::Left => "0%",
-        TextAlign::Center => "-50%",
-        TextAlign::Right => "-100%",
+    let font_family = if is_sheet_mono_text(layer, &content) {
+        "\"JetBrains Mono\", monospace"
+    } else {
+        "\"Inter\", sans-serif"
+    };
+    let transform = if is_west_dim {
+        "translate(-50%, -50%) rotate(-90deg)".to_owned()
+    } else {
+        let translate_x = match align {
+            TextAlign::Left => "0%",
+            TextAlign::Center => "-50%",
+            TextAlign::Right => "-100%",
+        };
+        format!("translate({translate_x}, -72%)")
     };
     let inline_style = format!(
-        "left: {left_pct:.3}%; top: {top_pct:.3}%; font-size: {font_px:.1}px; color: {hex}; transform: translate({translate_x}, -72%);"
+        "left: {left_pct:.3}%; top: {top_pct:.3}%; font-family: {font_family}; font-size: {font_px:.1}px; color: {hex}; transform: {transform};"
     );
     rsx! {
         span {

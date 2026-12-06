@@ -261,17 +261,17 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
                     anchor: None,
                 },
                 DimensionTick {
-                    label: None,
+                    label: Some("6,000".to_owned()),
                     world_point: [6.0, 0.0, 0.0],
                     anchor: None,
                 },
                 DimensionTick {
-                    label: None,
+                    label: Some("6,000".to_owned()),
                     world_point: [12.0, 0.0, 0.0],
                     anchor: None,
                 },
                 DimensionTick {
-                    label: None,
+                    label: Some("6,000".to_owned()),
                     world_point: [18.0, 0.0, 0.0],
                     anchor: None,
                 },
@@ -311,7 +311,7 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
                             anchor: None,
                         },
                         DimensionTick {
-                            label: None,
+                            label: Some("18,000 mm".to_owned()),
                             world_point: [18.0, 0.0, 0.0],
                             anchor: None,
                         },
@@ -330,12 +330,12 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
                     anchor: None,
                 },
                 DimensionTick {
-                    label: None,
+                    label: Some("6,000".to_owned()),
                     world_point: [0.0, 6.0, 0.0],
                     anchor: None,
                 },
                 DimensionTick {
-                    label: None,
+                    label: Some("6,000".to_owned()),
                     world_point: [0.0, 12.0, 0.0],
                     anchor: None,
                 },
@@ -375,7 +375,7 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
                             anchor: None,
                         },
                         DimensionTick {
-                            label: None,
+                            label: Some("12,000 mm".to_owned()),
                             world_point: [0.0, 12.0, 0.0],
                             anchor: None,
                         },
@@ -434,6 +434,61 @@ pub fn evaluate_plan_sheet(state: &AppState) -> Result<EvaluatedSheet, AppError>
     rebuild_plan_sheet(&mut sheet, state)
 }
 
+/// Returns `true` when sheet annotation text should render in `JetBrains Mono, monospace`.
+pub(crate) fn is_sheet_mono_text(layer: DrawingLayer, content: &str) -> bool {
+    if matches!(layer, DrawingLayer::Dim | DrawingLayer::Grid) {
+        return true;
+    }
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("REG NO:") || trimmed.starts_with("REV ") {
+        return true;
+    }
+    matches!(
+        trimmed,
+        "1:100" | "1:50" | "1:200" | "S-101" | "1 OF 1" | "0" | "1" | "2" | "3" | "4" | "5 m"
+    ) || trimmed.chars().all(|c| c.is_ascii_digit() || c == '-')
+}
+
+fn apply_bundled_svg_fonts(svg: &str) -> String {
+    let mut out = String::with_capacity(svg.len() + 256);
+    let mut in_mono_layer = false;
+    for line in svg.lines() {
+        if line.contains("id=\"layer-A-DIM\"") || line.contains("id=\"layer-A-GRID\"") {
+            in_mono_layer = true;
+        } else if line.contains("</g>") {
+            in_mono_layer = false;
+        }
+        if line.contains("font-family=\"Helvetica, Arial, sans-serif\"") {
+            let content = line
+                .split('>')
+                .nth(1)
+                .and_then(|rest| rest.split('<').next())
+                .unwrap_or("");
+            let layer = if in_mono_layer {
+                DrawingLayer::Dim
+            } else {
+                DrawingLayer::AnnoText
+            };
+            let family = if is_sheet_mono_text(layer, content) {
+                "JetBrains Mono, monospace"
+            } else {
+                "Inter, sans-serif"
+            };
+            out.push_str(&line.replace(
+                "font-family=\"Helvetica, Arial, sans-serif\"",
+                &format!("font-family=\"{family}\""),
+            ));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Compiles a 2D plan drawing sheet from `state.bus.graph()` via `aecr-draw` into raw bytes in
 /// the requested [`SheetExportFormat`].
 pub fn compile_plan_sheet_bytes(
@@ -443,6 +498,11 @@ pub fn compile_plan_sheet_bytes(
     let mut sheet = compile_plan_sheet(state)?;
     let evaluated = rebuild_plan_sheet(&mut sheet, state)?;
     let bytes = sheet.export(&evaluated, format.to_draw_format())?;
+    if format == SheetExportFormat::Svg
+        && let Ok(svg) = String::from_utf8(bytes.clone())
+    {
+        return Ok(apply_bundled_svg_fonts(&svg).into_bytes());
+    }
     Ok(bytes)
 }
 
@@ -1030,6 +1090,12 @@ mod tests {
 
         let svg_text = std::fs::read_to_string(&svg_path)?;
         assert!(svg_text.contains("<svg"));
+        assert!(svg_text.contains("font-family=\"Inter, sans-serif\""));
+        assert!(svg_text.contains("font-family=\"JetBrains Mono, monospace\""));
+        assert!(!svg_text.contains("Helvetica"));
+        assert!(svg_text.contains("6,000"));
+        assert!(svg_text.contains("18,000 mm"));
+        assert!(svg_text.contains("12,000 mm"));
         let pdf_raw = std::fs::read(&pdf_path)?;
         assert!(pdf_raw.starts_with(b"%PDF-"));
         let dxf_text = std::fs::read_to_string(&dxf_path)?;

@@ -190,6 +190,7 @@ pub fn CdePanel() -> Element {
                                             Ok(applied) => {
                                                 if applied > 0 {
                                                     app.bus = bus_snapshot;
+                                                    app.record_bus_commit(applied);
                                                     let rev = app.bus.graph().revision();
                                                     let root = app.bus.graph().root_hash();
                                                     app.cde.sync_graph_head(rev, root);

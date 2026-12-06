@@ -2053,7 +2053,7 @@ fn rasterize_cpu_scene(
             } else {
                 (a, b)
             };
-            if (snap.analysis_overlay || snap.show_rebar_cages)
+            if (snap.analysis_overlay || snap.show_rebar_cages || snap.section_enabled)
                 && inst_state == OverlayState::Selected as i32
             {
                 selected_edges.push((pa, pb));
@@ -3163,7 +3163,7 @@ fn draw_ground_contact_shadow(
 }
 
 /// Draws a crisp thickened 3D selection outline layer (`Halo` or `Core`) for the active
-/// selected structural member in FEA Analysis contour and Rebar Cage modes.
+/// selected structural member in FEA Analysis contour, Rebar Cage, and Section Cut modes.
 #[allow(clippy::too_many_arguments)]
 fn draw_selected_outline_3d(
     color_buf: &mut [u8],
@@ -5623,7 +5623,9 @@ pub struct ProjectedSectionHandle {
     pub face: usize,
     /// Short axis tag (`"+X"`, `"+Y"`, `"+Z"`).
     pub label: &'static str,
-    /// World-space 3D handle anchor `[x, y, z]` in meters.
+    /// World-space 3D shaft origin `[x, y, z]` anchored on the cut face in meters.
+    pub face_anchor: [f64; 3],
+    /// World-space 3D handle anchor `[x, y, z]` offset `1.4 m` outside `face_anchor` in meters.
     pub world_pos: [f64; 3],
     /// Projected 2D viewport X coordinate in pixels.
     pub screen_x: f64,
@@ -5649,6 +5651,9 @@ fn project_world_f64(vp: &[[f64; 4]; 4], vp_w: f64, vp_h: f64, p: [f64; 3]) -> O
     (sx.is_finite() && sy.is_finite()).then_some((sx, sy))
 }
 
+/// Outward normal offset (meters) placing section drag grips cleanly outside cut faces.
+const SECTION_HANDLE_OUTWARD_OFFSET_M: f64 = 1.4;
+
 /// Projects the three interactive `+X`, `+Y`, `+Z` section-box face handles into viewport pixels.
 #[must_use]
 pub fn project_section_handles(
@@ -5661,6 +5666,8 @@ pub fn project_section_handles(
     let Ok(vp) = camera.view_proj_f64(aspect) else {
         return Vec::new();
     };
+    let fwd = camera.forward();
+    let to_eye = [-fwd[0], -fwd[1], -fwd[2]];
     let mid = [
         0.5 * (section_box.min[0] + section_box.max[0]),
         0.5 * (section_box.min[1] + section_box.max[1]),
@@ -5676,8 +5683,24 @@ pub fn project_section_handles(
         if !section_box.active[face] {
             continue;
         }
-        let mut world_pos = mid;
-        world_pos[axis] = section_box.max[axis];
+        let mut face_anchor = mid;
+        face_anchor[axis] = section_box.max[axis];
+        if axis == 2 {
+            // Anchor +Z on an outer perimeter top corner so the vertical handle rises cleanly
+            // into open sky outside the cut frame instead of floating over interior beams.
+            face_anchor[0] = section_box.min[0];
+            face_anchor[1] = section_box.max[1];
+        } else if to_eye[axis] < 0.0 {
+            // When a vertical cut face (+X/+Y) faces away from the camera, anchor on its visible
+            // top/bottom rim so the outward arrow clears the cut beam and never floats mid-room.
+            face_anchor[2] = if to_eye[2] >= 0.0 {
+                section_box.max[2]
+            } else {
+                section_box.min[2]
+            };
+        }
+        let mut world_pos = face_anchor;
+        world_pos[axis] += SECTION_HANDLE_OUTWARD_OFFSET_M;
         let mut tip = world_pos;
         tip[axis] += 1.0;
 
@@ -5697,6 +5720,7 @@ pub fn project_section_handles(
             axis,
             face,
             label,
+            face_anchor,
             world_pos,
             screen_x: sx,
             screen_y: sy,
@@ -6404,45 +6428,95 @@ fn draw_section_box_gizmo(
         }
     }
 
-    // Interactive +X, +Y, +Z face drag handles (outward amber arrow + diamond grip).
+    // Interactive +X, +Y, +Z face drag handles (1.4 m outward cyan/amber shaft + arrowhead + grip).
     for handle in
         project_section_handles(&snap.camera, &snap.section_box, width as f64, height as f64)
     {
+        let anchor = handle.face_anchor.map(|v| v as f32);
         let p = handle.world_pos.map(|v| v as f32);
         let mut tip = p;
         tip[handle.axis] += 0.90;
+        draw_gizmo_line_3d(
+            color_buf, depth_buf, width, height, vp, anchor, tip, cyan_front, cyan_front, true,
+        );
         draw_gizmo_line_3d(
             color_buf,
             depth_buf,
             width,
             height,
             vp,
-            p,
+            anchor,
             tip,
             amber_front,
             amber_front,
-            true,
+            false,
         );
 
-        let tan_a = (handle.axis + 1) % 3;
-        let tan_b = (handle.axis + 2) % 3;
-        for (sign_a, sign_b) in [(1.0_f32, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-            let mut barb = tip;
-            barb[handle.axis] -= 0.26;
-            barb[tan_a] += sign_a * 0.16;
-            barb[tan_b] += sign_b * 0.16;
-            draw_gizmo_line_3d(
-                color_buf,
-                depth_buf,
-                width,
-                height,
-                vp,
-                tip,
-                barb,
-                amber_front,
-                amber_front,
-                true,
-            );
+        // Bold filled screen-space directional arrowhead at the projected shaft tip.
+        let aspect_f64 = (width as f64) / (height.max(1) as f64);
+        let tip_f64 = tip.map(f64::from);
+        let tip_2d = snap
+            .camera
+            .view_proj_f64(aspect_f64)
+            .ok()
+            .and_then(|vp64| project_world_f64(&vp64, width as f64, height as f64, tip_f64));
+        if let Some((tx64, ty64)) = tip_2d {
+            let tx = tx64 as f32;
+            let ty = ty64 as f32;
+            let ux = handle.axis_ux as f32;
+            let uy = handle.axis_uy as f32;
+            let len = ux.hypot(uy);
+            if len > 1.0e-3 {
+                let dx = ux / len;
+                let dy = uy / len;
+                let px = -dy;
+                let py = dx;
+                let head_len = 11.5_f32;
+                let half_w = 5.5_f32;
+                let base_x = tx - dx * head_len;
+                let base_y = ty - dy * head_len;
+                let tri = [
+                    [tx + dx * 2.0, ty + dy * 2.0],
+                    [base_x + px * half_w, base_y + py * half_w],
+                    [base_x - px * half_w, base_y - py * half_w],
+                ];
+                let min_x = tri[0][0].min(tri[1][0]).min(tri[2][0]).floor().max(0.0) as usize;
+                let max_x = tri[0][0]
+                    .max(tri[1][0])
+                    .max(tri[2][0])
+                    .ceil()
+                    .min((width.saturating_sub(1)) as f32) as usize;
+                let min_y = tri[0][1].min(tri[1][1]).min(tri[2][1]).floor().max(0.0) as usize;
+                let max_y = tri[0][1]
+                    .max(tri[1][1])
+                    .max(tri[2][1])
+                    .ceil()
+                    .min((height.saturating_sub(1)) as f32) as usize;
+                let edge_fn = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
+                    (c[0] - a[0]) * (b[1] - a[1]) - (c[1] - a[1]) * (b[0] - a[0])
+                };
+                let area = edge_fn(tri[0], tri[1], tri[2]);
+                if area.abs() > 1.0e-3 {
+                    let sign = area.signum();
+                    for py_i in min_y..=max_y {
+                        for px_i in min_x..=max_x {
+                            let pt = [px_i as f32 + 0.5, py_i as f32 + 0.5];
+                            let w0 = edge_fn(tri[1], tri[2], pt) * sign;
+                            let w1 = edge_fn(tri[2], tri[0], pt) * sign;
+                            let w2 = edge_fn(tri[0], tri[1], pt) * sign;
+                            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                                let idx = (py_i * width + px_i) * 4;
+                                if idx + 3 < color_buf.len() {
+                                    color_buf[idx] = amber_front[0];
+                                    color_buf[idx + 1] = amber_front[1];
+                                    color_buf[idx + 2] = amber_front[2];
+                                    color_buf[idx + 3] = 255;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         draw_diamond_grip_2d(
@@ -7298,6 +7372,13 @@ mod tests {
         let handles =
             super::project_section_handles(&state.camera, &state.section_box, 904.0, 728.0);
         assert_eq!(handles.len(), 3);
+        for h in &handles {
+            assert!(
+                (h.world_pos[h.axis] - h.face_anchor[h.axis] - 1.4).abs() < 1e-6,
+                "section handle {} must be offset 1.4 m outside cut face",
+                h.label
+            );
+        }
         let z_handle = handles
             .iter()
             .find(|h| h.axis == 2)
@@ -7314,10 +7395,36 @@ mod tests {
         .ok_or_else(|| AppError::InvalidInput("expected +Z section handle hit".to_owned()))?;
         assert_eq!(hit.axis, 2);
 
+        state.select_node(None);
         let cut_snap = ViewportSnapshot::from_state(&state);
         let cut_rgba = render_cpu_rgba8(&cut_snap, 320, 200)
             .ok_or_else(|| AppError::InvalidInput("cut cpu render returned None".to_owned()))?;
         assert_ne!(uncut_rgba, cut_rgba);
+
+        let c203_id = state
+            .bus
+            .graph()
+            .nodes()
+            .values()
+            .find(|n| n.name == "Column C-203")
+            .map(|n| n.id)
+            .ok_or_else(|| AppError::InvalidInput("missing Column C-203".to_owned()))?;
+        state.select_node(Some(c203_id));
+        let sel_cut_rgba = render_cpu_rgba8(&ViewportSnapshot::from_state(&state), 320, 200)
+            .ok_or_else(|| {
+                AppError::InvalidInput("selected cut cpu render returned None".to_owned())
+            })?;
+        let bright_white = |buf: &[u8]| -> usize {
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] == 248 && px[1] == 250 && px[2] == 252)
+                .count()
+        };
+        assert!(
+            bright_white(&sel_cut_rgba) > bright_white(&cut_rgba) + 10,
+            "expected dashed #f8fafc selection outline pixels on Column C-203 in section cut mode"
+        );
 
         let cyan_pixels = cut_rgba
             .as_chunks::<4>()

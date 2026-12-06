@@ -590,7 +590,7 @@ pub fn Inspector() -> Element {
                             let export_node = node.clone();
                             rsx! {
                                 div { class: "section-subtitle", "Structural Specification" }
-                                div { class: "form-grid",
+                                div { class: "form-grid form-grid-spec",
                                     span { class: "field-label", "Section" }
                                     span { class: "field-value-mono tabular-nums", "{specs.section}" }
                                     span { class: "field-label", "Material" }
@@ -608,7 +608,7 @@ pub fn Inspector() -> Element {
                                     {
                                         let export_ref = sched.member_ref.clone();
                                         rsx! {
-                                            div { class: "section-subtitle section-subtitle-action",
+                                            div { class: "section-subtitle section-subtitle-action rebar-schedule-subtitle",
                                                 span { "BS 8666:2020 Bar Schedule" }
                                                 button {
                                                     class: "btn-compact-export",

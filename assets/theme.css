@@ -357,6 +357,29 @@
   cursor: default;
 }
 
+.icon-btn-badged {
+  position: relative;
+}
+
+.header-undo-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: var(--radius-pill);
+  background-color: var(--accent);
+  color: #ffffff;
+  border: 1px solid var(--bg-header);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 600;
+  line-height: 12px;
+  text-align: center;
+  pointer-events: none;
+}
+
 /* Segmented Controls & Floating Viewport HUD */
 .viewport-top-hud {
   display: flex;
@@ -674,6 +697,18 @@
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--text-primary);
+}
+
+.form-grid-spec {
+  grid-template-columns: 94px 1fr;
+  grid-auto-rows: minmax(22px, auto);
+  gap: 5px 8px;
+  margin-bottom: 8px;
+}
+
+.form-grid-spec .field-label {
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 .form-grid-ec2 {
@@ -2074,7 +2109,7 @@
   font-size: 8.5px;
   font-weight: 600;
   line-height: 1;
-  color: var(--warning);
+  color: var(--sfd-cap-amber);
   pointer-events: none;
 }
 
@@ -2086,7 +2121,7 @@
   font-size: 8.5px;
   font-weight: 600;
   line-height: 1;
-  color: var(--warning);
+  color: var(--sfd-cap-amber);
   pointer-events: none;
 }
 
@@ -2394,7 +2429,7 @@
   border: 0.75px solid #94a3b8;
   background-color: rgba(255, 255, 255, 0.92);
   color: #334155;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 7.5px;
   font-weight: 500;
   line-height: 1.2;
@@ -2918,7 +2953,7 @@
 .mep-legend-hud,
 .civil-legend-hud,
 .elec-legend-hud {
-  width: 210px;
+  width: 224px;
 }
 
 .rebar-legend-hud {
@@ -2948,6 +2983,7 @@
   font-family: var(--font-mono);
   font-size: 10px;
   color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 /* Compact Inline Action Button in Inspector Section Headers */
@@ -2959,20 +2995,28 @@
   gap: 6px;
 }
 
+.rebar-schedule-subtitle {
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  gap: 4px;
+  white-space: nowrap;
+}
+
 .btn-compact-export {
-  padding: 1px 7px;
+  padding: 1px 6px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--accent-border);
   background-color: var(--accent-soft);
   color: var(--accent);
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: 9px;
   font-weight: 500;
   line-height: 1.35;
   text-transform: none;
   letter-spacing: 0.01em;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .btn-compact-export:hover {

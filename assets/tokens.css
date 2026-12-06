@@ -30,6 +30,7 @@
   --success-soft: rgba(16, 185, 129, 0.16);
   --warning: #f59e0b;
   --warning-soft: rgba(245, 158, 11, 0.16);
+  --sfd-cap-amber: #fbbf24;
   --danger: #ef4444;
   --danger-soft: rgba(239, 68, 68, 0.16);
   --magenta: #ec4899;
@@ -78,6 +79,7 @@
   --success-soft: rgba(5, 150, 105, 0.14);
   --warning: #d97706;
   --warning-soft: rgba(217, 119, 6, 0.14);
+  --sfd-cap-amber: #92400e;
   --danger: #dc2626;
   --danger-soft: rgba(220, 38, 38, 0.13);
   --magenta: #db2777;

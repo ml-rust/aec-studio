@@ -112,6 +112,10 @@ pub fn BottomDrawer() -> Element {
         format!("M 28 46 L 28 {sfd_y_ed_pos:.1} L 186 46 L 344 {sfd_y_ed_neg:.1} L 344 46 Z");
     let sfd_cap_pos_lbl = format!("+V_Rd,s +{v_rds_kn:.1}");
     let sfd_cap_neg_lbl = format!("-V_Rd,s -{v_rds_kn:.1}");
+    let sfd_cap_stroke = match theme {
+        ThemeMode::Dark => "#fbbf24",
+        ThemeMode::Light => "#b45309",
+    };
 
     let Some(tab) = active_tab else {
         return rsx! {};
@@ -257,20 +261,20 @@ pub fn BottomDrawer() -> Element {
                                             y1: "{sfd_y_cap_pos:.1}",
                                             x2: "344",
                                             y2: "{sfd_y_cap_pos:.1}",
-                                            stroke: "#f59e0b",
+                                            stroke: "{sfd_cap_stroke}",
                                             stroke_width: "1.2",
                                             stroke_dasharray: "5 3",
-                                            opacity: "0.85",
+                                            opacity: "0.9",
                                         }
                                         line {
                                             x1: "28",
                                             y1: "{sfd_y_cap_neg:.1}",
                                             x2: "344",
                                             y2: "{sfd_y_cap_neg:.1}",
-                                            stroke: "#f59e0b",
+                                            stroke: "{sfd_cap_stroke}",
                                             stroke_width: "1.2",
                                             stroke_dasharray: "5 3",
-                                            opacity: "0.85",
+                                            opacity: "0.9",
                                         }
                                         // Linear shear force diagram (+92.6 kN left, -92.6 kN right)
                                         path {
