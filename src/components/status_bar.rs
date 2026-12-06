@@ -133,6 +133,15 @@ pub fn StatusBar() -> Element {
                     "Results"
                 }
                 button {
+                    class: drawer_btn(BottomDrawerTab::ElectricalSld),
+                    onclick: move |_| {
+                        state
+                            .write()
+                            .toggle_bottom_drawer(BottomDrawerTab::ElectricalSld);
+                    },
+                    "SLD"
+                }
+                button {
                     class: drawer_btn(BottomDrawerTab::Clashes),
                     onclick: move |_| {
                         state.write().toggle_bottom_drawer(BottomDrawerTab::Clashes);

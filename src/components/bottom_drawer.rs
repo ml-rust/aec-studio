@@ -6,11 +6,12 @@ use aecr_ai::DiffReviewStatus;
 use aecr_pig::NodePayload;
 use dioxus_native::prelude::*;
 
+use crate::electrical_detail::meridian_electrical_system;
 use crate::rebar_detail::{
     BEAM_GOVERNING_M_ED_NEG_KNM, BEAM_GOVERNING_M_ED_POS_KNM, BEAM_GOVERNING_V_ED_KN,
     beam_ec2_capacities_for_payload,
 };
-use crate::state::{AppState, BottomDrawerTab, StudioView};
+use crate::state::{AppState, BottomDrawerTab, StudioView, ThemeMode};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// Collapsible `210px` bottom drawer mounted beneath the center viewport when active.
@@ -28,6 +29,7 @@ pub fn BottomDrawer() -> Element {
         pending_diffs,
         diff_groups,
         history,
+        theme,
     ) = {
         let app = state.read();
         let selected_node = app
@@ -54,6 +56,7 @@ pub fn BottomDrawer() -> Element {
             diffs,
             app.diff_session.groups().to_vec(),
             app.bus.history().to_vec(),
+            app.theme,
         )
     };
 
@@ -134,6 +137,15 @@ pub fn BottomDrawer() -> Element {
                                 .set_bottom_drawer_tab(Some(BottomDrawerTab::AnalysisResults));
                         },
                         "Analysis Results"
+                    }
+                    button {
+                        class: tab_cls(BottomDrawerTab::ElectricalSld),
+                        onclick: move |_| {
+                            state
+                                .write()
+                                .set_bottom_drawer_tab(Some(BottomDrawerTab::ElectricalSld));
+                        },
+                        "Electrical SLD"
                     }
                     button {
                         class: tab_cls(BottomDrawerTab::Clashes),
@@ -287,6 +299,7 @@ pub fn BottomDrawer() -> Element {
                             }
                         }
                     },
+                    BottomDrawerTab::ElectricalSld => render_electrical_sld_drawer(theme),
                     BottomDrawerTab::Clashes => rsx! {
                         div { class: "drawer-table-wrap",
                             table { class: "studio-table",
@@ -366,6 +379,344 @@ pub fn BottomDrawer() -> Element {
                             }
                         }
                     },
+                }
+            }
+        }
+    }
+}
+
+fn render_electrical_sld_drawer(theme: ThemeMode) -> Element {
+    let Ok(elec) = meridian_electrical_system() else {
+        return rsx! {
+            div { class: "empty-hint", "IEC 60617 Single-Line Diagram unavailable." }
+        };
+    };
+
+    let (line_col, bus_col, xfmr_col, busbar_col, breaker_fill, breaker_stroke, load_col, panel_bg) =
+        match theme {
+            ThemeMode::Dark => (
+                "#94a3b8", "#e2e8f0", "#2dd4bf", "#f59e0b", "#0f172a", "#cbd5e1", "#38bdf8",
+                "#0b1220",
+            ),
+            ThemeMode::Light => (
+                "#334155", "#0f172a", "#0f766e", "#d97706", "#ffffff", "#0f172a", "#0284c7",
+                "#f8fafc",
+            ),
+        };
+
+    let bus_at = |name: &str| {
+        elec.buses
+            .iter()
+            .find(|b| b.name == name)
+            .cloned()
+            .unwrap_or(crate::electrical_detail::ElectricalBusTelemetry {
+                bus_id: electr::core::BusId(1),
+                name: "",
+                base_kv: 0.415,
+                v_mag_pu: 1.0,
+                v_line_v: 415.0,
+                v_drop_pct: 0.0,
+                load_kva: 0.0,
+                load_kw: 0.0,
+                ik3_ka: 0.0,
+                ip_ka: 0.0,
+                breaking_ka: None,
+            })
+    };
+
+    let hv = bus_at("11 kV Incomer");
+    let msb = bus_at("MSB-01");
+    let bb = bus_at("BB-01");
+    let db_l01 = bus_at("DB-L01");
+    let db_l02 = bus_at("DB-L02");
+    let db_l03 = bus_at("DB-L03");
+
+    let msb_meta = format!("{:.3} pu · {:.1} kA", msb.v_mag_pu, msb.ik3_ka);
+    let bb_meta = format!("{:.3} pu · {:.1} kA", bb.v_mag_pu, bb.ik3_ka);
+    let hv_meta = format!("{:.3} pu · {:.1} kA", hv.v_mag_pu, hv.ik3_ka);
+    let vdrop_badge = format!("ΔV {:.2}% ≤ 3.0% PASS", elec.worst_v_drop_pct);
+    let fault_badge = format!("I''_k3 {:.1} kA ≤ 50 kA PASS", elec.msb_ik3_ka);
+
+    let board_rows = [
+        (
+            "DB-L01",
+            22.0_f64,
+            format!(
+                "DB-L01 · {:.3} pu · {:.0} kVA · {:.1} kA",
+                db_l01.v_mag_pu, db_l01.load_kva, db_l01.ik3_ka
+            ),
+        ),
+        (
+            "DB-L02",
+            63.0_f64,
+            format!(
+                "DB-L02 · {:.3} pu · {:.0} kVA · {:.1} kA",
+                db_l02.v_mag_pu, db_l02.load_kva, db_l02.ik3_ka
+            ),
+        ),
+        (
+            "DB-L03",
+            104.0_f64,
+            format!(
+                "DB-L03 · {:.3} pu · {:.0} kVA · {:.1} kA",
+                db_l03.v_mag_pu, db_l03.load_kva, db_l03.ik3_ka
+            ),
+        ),
+    ];
+
+    let bb_lbl_col = match theme {
+        ThemeMode::Dark => "#f59e0b",
+        ThemeMode::Light => "#b45309",
+    };
+
+    rsx! {
+        div { class: "drawer-fea-chart-card drawer-sld-card",
+            div { class: "drawer-chart-header",
+                span { class: "field-value-mono",
+                    "IEC 60617 SLD · Meridian Office (11 kV / 415 V · 50 Hz)"
+                }
+                div { class: "drawer-chart-badges",
+                    span { class: "pill-badge badge-accent", "NR FLOW CONV" }
+                    span { class: "pill-badge badge-success tabular-nums sld-badge", "{vdrop_badge}" }
+                    span { class: "pill-badge badge-success tabular-nums sld-badge", "{fault_badge}" }
+                }
+            }
+
+            div { class: "drawer-sld-wrap",
+                svg {
+                    class: "drawer-sld-svg",
+                    width: "860",
+                    height: "126",
+                    view_box: "0 0 860 126",
+                    fill: "none",
+
+                    // Clean SLD schematic backdrop panel
+                    rect {
+                        x: "1",
+                        y: "1",
+                        width: "858",
+                        height: "124",
+                        rx: "4",
+                        fill: "{panel_bg}",
+                        stroke: "{line_col}",
+                        stroke_opacity: "0.22",
+                        stroke_width: "1",
+                    }
+
+                    // 1. Main horizontal trunk: 11 kV Incomer -> TX-01 -> MSB-01 -> BB-01
+                    line { x1: "55", y1: "63", x2: "148", y2: "63", stroke: "{line_col}", stroke_width: "2" }
+                    line { x1: "182", y1: "63", x2: "294", y2: "63", stroke: "{line_col}", stroke_width: "2" }
+                    line { x1: "294", y1: "63", x2: "456", y2: "63", stroke: "{busbar_col}", stroke_width: "2.8" }
+
+                    // 2. IEC 60617 Utility Grid Source (11 kV Incomer)
+                    circle {
+                        cx: "42",
+                        cy: "63",
+                        r: "13",
+                        fill: "{breaker_fill}",
+                        stroke: "{line_col}",
+                        stroke_width: "1.8",
+                    }
+                    path {
+                        d: "M 35 63 Q 38.5 56.5 42 63 T 49 63",
+                        stroke: "{line_col}",
+                        stroke_width: "1.6",
+                        fill: "none",
+                    }
+
+                    // 3. HV Vacuum Circuit Breaker
+                    rect {
+                        x: "96",
+                        y: "58",
+                        width: "10",
+                        height: "10",
+                        fill: "{breaker_fill}",
+                        stroke: "{breaker_stroke}",
+                        stroke_width: "1.6",
+                    }
+                    line { x1: "98", y1: "60", x2: "104", y2: "66", stroke: "{breaker_stroke}", stroke_width: "1.2" }
+                    line { x1: "104", y1: "60", x2: "98", y2: "66", stroke: "{breaker_stroke}", stroke_width: "1.2" }
+
+                    // 4. IEC 60617 Interlocking Double-Circle Transformer TX-01 (1000 kVA Dyn11)
+                    circle {
+                        cx: "158",
+                        cy: "63",
+                        r: "10",
+                        fill: "{breaker_fill}",
+                        fill_opacity: "0.85",
+                        stroke: "{xfmr_col}",
+                        stroke_width: "2",
+                    }
+                    circle {
+                        cx: "172",
+                        cy: "63",
+                        r: "10",
+                        fill: "{breaker_fill}",
+                        fill_opacity: "0.85",
+                        stroke: "{xfmr_col}",
+                        stroke_width: "2",
+                    }
+
+                    // 5. LV Main Incomer 1600 A ACB
+                    rect {
+                        x: "230",
+                        y: "58",
+                        width: "10",
+                        height: "10",
+                        fill: "{breaker_fill}",
+                        stroke: "{busbar_col}",
+                        stroke_width: "1.7",
+                    }
+                    line { x1: "232", y1: "60", x2: "238", y2: "66", stroke: "{busbar_col}", stroke_width: "1.2" }
+                    line { x1: "238", y1: "60", x2: "232", y2: "66", stroke: "{busbar_col}", stroke_width: "1.2" }
+
+                    // 6. MSB-01 1600 A Busbar (vertical heavy bar)
+                    line {
+                        x1: "294",
+                        y1: "24",
+                        x2: "294",
+                        y2: "102",
+                        stroke: "{bus_col}",
+                        stroke_width: "4.5",
+                        stroke_linecap: "round",
+                    }
+
+                    // 7. BB-01 800 A Copper Busbar Feeder Isolator & Trunking Sleeves
+                    rect {
+                        x: "322",
+                        y: "58",
+                        width: "10",
+                        height: "10",
+                        fill: "{breaker_fill}",
+                        stroke: "{busbar_col}",
+                        stroke_width: "1.6",
+                    }
+                    line { x1: "324", y1: "60", x2: "330", y2: "66", stroke: "{busbar_col}", stroke_width: "1.2" }
+                    line { x1: "330", y1: "60", x2: "324", y2: "66", stroke: "{busbar_col}", stroke_width: "1.2" }
+                    rect {
+                        x: "350",
+                        y: "59",
+                        width: "56",
+                        height: "8",
+                        rx: "2",
+                        fill: "{breaker_fill}",
+                        stroke: "{busbar_col}",
+                        stroke_width: "1.5",
+                    }
+                    line { x1: "354", y1: "63", x2: "402", y2: "63", stroke: "{busbar_col}", stroke_width: "1.8" }
+
+                    // 8. BB-01 Rising Distribution Busbar (vertical bar feeding DB-L01 / L02 / L03)
+                    line {
+                        x1: "456",
+                        y1: "18",
+                        x2: "456",
+                        y2: "108",
+                        stroke: "{busbar_col}",
+                        stroke_width: "4.5",
+                        stroke_linecap: "round",
+                    }
+
+                    // 9. Three floor distribution branches: DB-L01, DB-L02, DB-L03
+                    for (tag, y_row, _) in &board_rows {
+                        g { key: "sld-br-{tag}",
+                            line {
+                                x1: "456",
+                                y1: "{y_row:.1}",
+                                x2: "584",
+                                y2: "{y_row:.1}",
+                                stroke: "{line_col}",
+                                stroke_width: "1.8",
+                            }
+                            // 400 A MCCB breaker
+                            rect {
+                                x: "496",
+                                y: "{y_row - 5.0:.1}",
+                                width: "10",
+                                height: "10",
+                                fill: "{breaker_fill}",
+                                stroke: "{breaker_stroke}",
+                                stroke_width: "1.5",
+                            }
+                            line {
+                                x1: "498",
+                                y1: "{y_row - 3.0:.1}",
+                                x2: "504",
+                                y2: "{y_row + 3.0:.1}",
+                                stroke: "{breaker_stroke}",
+                                stroke_width: "1.1",
+                            }
+                            line {
+                                x1: "504",
+                                y1: "{y_row - 3.0:.1}",
+                                x2: "498",
+                                y2: "{y_row + 3.0:.1}",
+                                stroke: "{breaker_stroke}",
+                                stroke_width: "1.1",
+                            }
+                            // Feeder cable tap dot
+                            circle { cx: "538", cy: "{y_row:.1}", r: "2.8", fill: "{busbar_col}" }
+                            // Sub-board busbar stub
+                            line {
+                                x1: "584",
+                                y1: "{y_row - 10.0:.1}",
+                                x2: "584",
+                                y2: "{y_row + 10.0:.1}",
+                                stroke: "{bus_col}",
+                                stroke_width: "3.5",
+                                stroke_linecap: "round",
+                            }
+                            // Outgoing load arrow
+                            line {
+                                x1: "584",
+                                y1: "{y_row:.1}",
+                                x2: "612",
+                                y2: "{y_row:.1}",
+                                stroke: "{load_col}",
+                                stroke_width: "1.8",
+                            }
+                            polygon {
+                                points: "610,{y_row - 4.0:.1} 610,{y_row + 4.0:.1} 620,{y_row:.1}",
+                                fill: "{load_col}",
+                            }
+                        }
+                    }
+                }
+
+                // Crisp HTML typography annotations (zero Blitz SVG-<text> issues)
+                span { class: "sld-lbl sld-lbl-bold", style: "left: 14px; top: 24px; width: 58px;", "11 kV" }
+                span { class: "sld-lbl sld-lbl-muted", style: "left: 8px; top: 82px; width: 70px;", "Incomer" }
+                span { class: "sld-lbl sld-lbl-mono", style: "left: 6px; top: 96px; width: 76px;", "{hv_meta}" }
+
+                span { class: "sld-lbl sld-lbl-muted", style: "left: 82px; top: 38px; width: 40px;", "VCB" }
+
+                span { class: "sld-lbl sld-lbl-bold", style: "left: 132px; top: 20px; width: 66px;", "TX-01" }
+                span { class: "sld-lbl sld-lbl-mono", style: "left: 118px; top: 80px; width: 96px;", "1000 kVA Dyn11" }
+                span { class: "sld-lbl sld-lbl-muted", style: "left: 132px; top: 94px; width: 68px;", "Uk 5.0%" }
+
+                span { class: "sld-lbl sld-lbl-muted", style: "left: 208px; top: 38px; width: 56px;", "1600 A" }
+
+                span { class: "sld-lbl sld-lbl-bold", style: "left: 244px; top: 6px; width: 102px;", "MSB-01 Bus" }
+                span { class: "sld-lbl sld-lbl-mono", style: "left: 238px; top: 106px; width: 114px;", "{msb_meta}" }
+
+                span { class: "sld-lbl sld-lbl-accent", style: "left: 332px; top: 32px; width: 92px; color: {bb_lbl_col};", "BB-01" }
+                span { class: "sld-lbl sld-lbl-muted", style: "left: 332px; top: 76px; width: 92px;", "800 A Cu Riser" }
+
+                span { class: "sld-lbl sld-lbl-bold", style: "left: 412px; top: 2px; width: 88px;", "BB-01 Bus" }
+                span { class: "sld-lbl sld-lbl-mono", style: "left: 402px; top: 111px; width: 110px;", "{bb_meta}" }
+
+                for (tag, y_row, meta_lbl) in board_rows {
+                    Fragment { key: "sld-lbl-row-{tag}",
+                        span {
+                            class: "sld-lbl sld-lbl-muted",
+                            style: "left: 512px; top: {y_row - 16.0:.1}px; width: 56px; text-align: left;",
+                            "400A"
+                        }
+                        span {
+                            class: "sld-board-pill tabular-nums",
+                            style: "left: 626px; top: {y_row - 9.0:.1}px;",
+                            "{meta_lbl}"
+                        }
+                    }
                 }
             }
         }

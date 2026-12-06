@@ -8,6 +8,7 @@ use aecr_view::OverlayState;
 use dioxus_native::prelude::*;
 
 use crate::civil_detail::{PAD_ELEVATION_M, ROAD_WIDTH_M, meridian_civil_site};
+use crate::electrical_detail::meridian_electrical_system;
 use crate::mep_detail::meridian_mep_system;
 use crate::state::AppState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -21,6 +22,8 @@ pub enum DisciplineTreeMode {
     Mep,
     /// Civil TIN terrain, road corridor, and stormwater drainage browser.
     Civil,
+    /// Electrical power supply, sub-boards, cable trays, and LED lighting browser.
+    Electrical,
 }
 
 /// Resolves the active [`DisciplineTreeMode`] from the viewport overlay flags.
@@ -28,11 +31,14 @@ pub enum DisciplineTreeMode {
 pub const fn resolve_discipline_tree_mode(
     show_mep_systems: bool,
     show_civil_site: bool,
+    show_electrical: bool,
 ) -> DisciplineTreeMode {
     if show_mep_systems {
         DisciplineTreeMode::Mep
     } else if show_civil_site {
         DisciplineTreeMode::Civil
+    } else if show_electrical {
+        DisciplineTreeMode::Electrical
     } else {
         DisciplineTreeMode::Structure
     }
@@ -63,6 +69,9 @@ pub const DEFAULT_MEP_ITEM_ID: &str = "ahu-01";
 
 /// Default active item identifier in the Civil Site Browser (`Meridian TIN`).
 pub const DEFAULT_CIVIL_ITEM_ID: &str = "tin";
+
+/// Default active item identifier in the Electrical Browser (`MSB-01 1600 A`).
+pub const DEFAULT_ELECTRICAL_ITEM_ID: &str = "msb-01";
 
 /// Builds the live MEP Systems Browser groups backed by [`meridian_mep_system`].
 #[must_use]
@@ -188,7 +197,74 @@ pub fn civil_browser_groups() -> Vec<DisciplineBrowserGroup> {
     ]
 }
 
-/// Hierarchical browser inside the Left Browser `Model` tab (`Structure`, `MEP`, or `Civil`).
+/// Builds the live Electrical Distribution Browser groups backed by [`meridian_electrical_system`].
+#[must_use]
+pub fn electrical_browser_groups() -> Vec<DisciplineBrowserGroup> {
+    let led_count = match meridian_electrical_system() {
+        Ok(elec) => elec.led_panel_count,
+        Err(_) => 8,
+    };
+
+    vec![
+        DisciplineBrowserGroup {
+            title: "Power Supply",
+            items: vec![
+                DisciplineBrowserItem {
+                    id: "tx-01",
+                    label: "TX-01 1000 kVA".to_owned(),
+                    dot_class: "rebar-dot elec-dot-xfmr",
+                },
+                DisciplineBrowserItem {
+                    id: DEFAULT_ELECTRICAL_ITEM_ID,
+                    label: "MSB-01 1600 A".to_owned(),
+                    dot_class: "rebar-dot elec-dot-msb",
+                },
+                DisciplineBrowserItem {
+                    id: "bb-01",
+                    label: "Busbar BB-01 800 A".to_owned(),
+                    dot_class: "rebar-dot elec-dot-busbar",
+                },
+            ],
+        },
+        DisciplineBrowserGroup {
+            title: "Sub-Boards",
+            items: vec![
+                DisciplineBrowserItem {
+                    id: "db-l01",
+                    label: "DB-L01".to_owned(),
+                    dot_class: "rebar-dot elec-dot-db",
+                },
+                DisciplineBrowserItem {
+                    id: "db-l02",
+                    label: "DB-L02".to_owned(),
+                    dot_class: "rebar-dot elec-dot-db",
+                },
+                DisciplineBrowserItem {
+                    id: "db-l03",
+                    label: "DB-L03".to_owned(),
+                    dot_class: "rebar-dot elec-dot-db",
+                },
+            ],
+        },
+        DisciplineBrowserGroup {
+            title: "Containment & Lighting",
+            items: vec![
+                DisciplineBrowserItem {
+                    id: "cable-trays",
+                    label: "L02/L03 Cable Trays".to_owned(),
+                    dot_class: "rebar-dot elec-dot-tray",
+                },
+                DisciplineBrowserItem {
+                    id: "led-panels",
+                    label: format!("{led_count} × LED Panels (600×600)"),
+                    dot_class: "rebar-dot elec-dot-led",
+                },
+            ],
+        },
+    ]
+}
+
+/// Hierarchical browser inside the Left Browser `Model` tab (`Structure`, `MEP`, `Civil`, or `Electrical`).
 #[component]
 pub fn ProjectTree() -> Element {
     let mut state = use_context::<Signal<AppState>>();
@@ -196,10 +272,15 @@ pub fn ProjectTree() -> Element {
     let mut datums_expanded = use_signal(|| false);
     let selected_mep_id = use_signal(|| DEFAULT_MEP_ITEM_ID);
     let selected_civil_id = use_signal(|| DEFAULT_CIVIL_ITEM_ID);
+    let selected_elec_id = use_signal(|| DEFAULT_ELECTRICAL_ITEM_ID);
 
     let (tree_mode, levels_grouped, datums, selected, overlay_map) = {
         let app = state.read();
-        let mode = resolve_discipline_tree_mode(app.show_mep_systems, app.show_civil_site);
+        let mode = resolve_discipline_tree_mode(
+            app.show_mep_systems,
+            app.show_civil_site,
+            app.show_electrical,
+        );
         if mode != DisciplineTreeMode::Structure {
             (
                 mode,
@@ -247,6 +328,14 @@ pub fn ProjectTree() -> Element {
                 "civil",
                 civil_browser_groups(),
                 selected_civil_id,
+                state,
+            );
+        }
+        DisciplineTreeMode::Electrical => {
+            return render_discipline_browser(
+                "elec",
+                electrical_browser_groups(),
+                selected_elec_id,
                 state,
             );
         }
@@ -565,24 +654,52 @@ fn non_ok_badge(state: OverlayState) -> Option<(&'static str, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_CIVIL_ITEM_ID, DEFAULT_MEP_ITEM_ID, DisciplineTreeMode, civil_browser_groups,
-        mep_browser_groups, resolve_discipline_tree_mode,
+        DEFAULT_CIVIL_ITEM_ID, DEFAULT_ELECTRICAL_ITEM_ID, DEFAULT_MEP_ITEM_ID, DisciplineTreeMode,
+        civil_browser_groups, electrical_browser_groups, mep_browser_groups,
+        resolve_discipline_tree_mode,
     };
 
     #[test]
-    fn discipline_tree_mode_tracks_mep_civil_and_structure() {
+    fn discipline_tree_mode_tracks_mep_civil_electrical_and_structure() {
         assert_eq!(
-            resolve_discipline_tree_mode(false, false),
+            resolve_discipline_tree_mode(false, false, false),
             DisciplineTreeMode::Structure
         );
         assert_eq!(
-            resolve_discipline_tree_mode(true, false),
+            resolve_discipline_tree_mode(true, false, false),
             DisciplineTreeMode::Mep
         );
         assert_eq!(
-            resolve_discipline_tree_mode(false, true),
+            resolve_discipline_tree_mode(false, true, false),
             DisciplineTreeMode::Civil
         );
+        assert_eq!(
+            resolve_discipline_tree_mode(false, false, true),
+            DisciplineTreeMode::Electrical
+        );
+    }
+
+    #[test]
+    fn electrical_browser_groups_include_supply_subboards_and_lighting() {
+        let groups = electrical_browser_groups();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].title, "Power Supply");
+        assert_eq!(groups[0].items.len(), 3);
+        assert_eq!(groups[0].items[0].label, "TX-01 1000 kVA");
+        assert_eq!(groups[0].items[1].id, DEFAULT_ELECTRICAL_ITEM_ID);
+        assert_eq!(groups[0].items[1].label, "MSB-01 1600 A");
+        assert_eq!(groups[0].items[2].label, "Busbar BB-01 800 A");
+
+        assert_eq!(groups[1].title, "Sub-Boards");
+        assert_eq!(groups[1].items.len(), 3);
+        assert_eq!(groups[1].items[0].label, "DB-L01");
+        assert_eq!(groups[1].items[1].label, "DB-L02");
+        assert_eq!(groups[1].items[2].label, "DB-L03");
+
+        assert_eq!(groups[2].title, "Containment & Lighting");
+        assert_eq!(groups[2].items.len(), 2);
+        assert_eq!(groups[2].items[0].label, "L02/L03 Cable Trays");
+        assert_eq!(groups[2].items[1].label, "8 × LED Panels (600×600)");
     }
 
     #[test]

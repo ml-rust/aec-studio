@@ -97,6 +97,9 @@ pub fn Header() -> Element {
                                         if app.show_civil_site {
                                             app.set_show_civil_site(false);
                                         }
+                                        if app.show_electrical {
+                                            app.set_show_electrical(false);
+                                        }
                                     }
                                     _ => {}
                                 }

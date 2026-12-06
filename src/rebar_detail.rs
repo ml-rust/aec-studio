@@ -1,6 +1,9 @@
 //! Shared BS 8666:2020 3D reinforcing bar cage generation and schedule reconciliation.
 
-use aecr::rebar_cage::{BarBendingSchedule, H10, H20, H25, RebarCage3D, RebarGrade, RebarSpec};
+use aecr::rebar_cage::{
+    BarBendingSchedule, H10, H20, H25, RebarCage3D, RebarGrade, RebarSpec,
+    STANDARD_BS8666_STOCK_LENGTH_M,
+};
 use aecr_pig::{NodeId, NodePayload, PigNode};
 
 use crate::error::AppError;
@@ -149,7 +152,8 @@ pub fn build_member_rebar_schedule(
             BEAM_LINK_DIA_MM,
             BEAM_LINK_MID_SPACING_M,
         )
-        .with_grade(RebarGrade::B500B);
+        .with_grade(RebarGrade::B500B)
+        .with_stock_length_m(STANDARD_BS8666_STOCK_LENGTH_M);
 
         if length_m >= 1.20 {
             let end_zone = (length_m * 0.22).min(BEAM_END_ZONE_MAX_M);
@@ -454,7 +458,8 @@ fn build_mark_summaries(
 ) -> Vec<RebarMarkSummary> {
     bbs.lines
         .iter()
-        .map(|line| {
+        .enumerate()
+        .map(|(idx, line)| {
             let d_mm = bar_diameter_mm(cage, &line.bar_mark, &line.type_size);
             let raw_mass_kg = f64::from(line.total_bars)
                 * (f64::from(line.cutting_length_mm) / 1_000.0)
@@ -469,7 +474,7 @@ fn build_mark_summaries(
                 (false, _) => ("Links", Some("@100/200")),
             };
             RebarMarkSummary {
-                bar_mark: line.bar_mark.clone(),
+                bar_mark: format!("{:02}", idx + 1),
                 role,
                 type_size: line.type_size.clone(),
                 shape_code: line.shape_code.clone(),
@@ -562,8 +567,27 @@ mod tests {
             })?;
 
             let mut row_sum_kg = 0.0_f64;
-            for mark in &sched.marks {
-                let d_mm = bar_diameter_mm(&sched.cage, &mark.bar_mark, &mark.type_size);
+            for (idx, mark) in sched.marks.iter().enumerate() {
+                assert_eq!(
+                    mark.bar_mark,
+                    format!("{:02}", idx + 1),
+                    "{target_name} should use unique sequential BS 8666 bar marks"
+                );
+                assert!(
+                    mark.cutting_length_mm <= 12_000,
+                    "{target_name} mark {} cut length {} mm exceeded 12,000 mm stock length",
+                    mark.bar_mark,
+                    mark.cutting_length_mm
+                );
+                let d_mm: u16 = mark
+                    .type_size
+                    .chars()
+                    .skip_while(|c| !c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse()
+                    .map_err(|_| {
+                        AppError::InvalidInput(format!("invalid type_size {}", mark.type_size))
+                    })?;
                 let expected_raw = f64::from(mark.count)
                     * (f64::from(mark.cutting_length_mm) / 1_000.0)
                     * REBAR_MASS_FACTOR_KG_PER_M_MM2
@@ -577,6 +601,16 @@ mod tests {
                     expected_row
                 );
                 row_sum_kg += mark.total_mass_kg;
+            }
+            if target_name == "Beam B-201" {
+                assert!(
+                    sched.marks.iter().filter(|m| m.role == "Top").count() >= 2,
+                    "expected 18 m Beam B-201 top bars to split into lap-spliced stock cuts"
+                );
+                assert!(
+                    sched.marks.iter().filter(|m| m.role == "Bottom").count() >= 2,
+                    "expected 18 m Beam B-201 bottom bars to split into lap-spliced stock cuts"
+                );
             }
 
             let rounded_row_sum = round_mass_1dp(row_sum_kg);

@@ -11,6 +11,7 @@ use dioxus_native::prelude::*;
 use crate::authoring::AuthoringTool;
 use crate::civil_detail::{PAD_ELEVATION_M, ROAD_WIDTH_M, meridian_civil_site};
 use crate::components::icons::IconTrash;
+use crate::electrical_detail::{ElectricalElementKind, meridian_electrical_system};
 use crate::mep_detail::{MepElementKind, meridian_mep_system};
 use crate::rebar_detail::{
     BEAM_GOVERNING_M_ED_NEG_KNM, BEAM_GOVERNING_M_ED_POS_KNM, BEAM_GOVERNING_V_ED_KN,
@@ -38,6 +39,7 @@ pub fn Inspector() -> Element {
         show_rebar_cages,
         show_mep_systems,
         show_civil_site,
+        show_electrical,
     ) = {
         let app = state.read();
         let node = app
@@ -55,6 +57,7 @@ pub fn Inspector() -> Element {
             app.show_rebar_cages,
             app.show_mep_systems,
             app.show_civil_site,
+            app.show_electrical,
         )
     };
 
@@ -493,6 +496,12 @@ pub fn Inspector() -> Element {
             "TIN 0.5m · Road Corridor · OSD Pond".to_owned(),
             Some("aecr-civil".to_owned()),
         )
+    } else if show_electrical {
+        (
+            "Meridian Electrical".to_owned(),
+            "11 kV / 415 V · 1000 kVA · 3-Storey".to_owned(),
+            Some("ELECTR 0.2".to_owned()),
+        )
     } else {
         match &selected_node {
             Some(node) => (
@@ -543,6 +552,8 @@ pub fn Inspector() -> Element {
                     {render_mep_telemetry_panel()}
                 } else if show_civil_site && active_tab != InspectorTab::Meta {
                     {render_civil_telemetry_panel()}
+                } else if show_electrical && active_tab != InspectorTab::Meta {
+                    {render_electrical_telemetry_panel()}
                 } else {
                 match active_tab {
                     InspectorTab::Properties => {
@@ -570,7 +581,6 @@ pub fn Inspector() -> Element {
                                     span { class: "field-label", "Rebar" }
                                     span { class: "field-value-mono", "{specs.rebar}" }
                                 }
-                                PayloadEditor { node_id: node.id, payload: node.payload }
                                 if let Some(sched) = rebar_schedule {
                                     div { class: "section-subtitle", "BS 8666:2020 Bar Schedule" }
                                     div { class: "rebar-schedule-card",
@@ -594,7 +604,7 @@ pub fn Inspector() -> Element {
                                             }
                                         }
                                         div { class: "rebar-marks-list",
-                                            for mark in sched.marks {
+                                            for (idx, mark) in sched.marks.into_iter().enumerate() {
                                                 {
                                                     let dot_cls = if mark.shape_code == "51" {
                                                         "rebar-dot rebar-dot-link"
@@ -608,7 +618,7 @@ pub fn Inspector() -> Element {
                                                         format!("Shape {} · L={}", mark.shape_code, cut_len)
                                                     };
                                                     rsx! {
-                                                        div { key: "mark-{mark.bar_mark}", class: "rebar-mark-row",
+                                                        div { key: "mark-{idx}-{mark.bar_mark}-{mark.cutting_length_mm}", class: "rebar-mark-row",
                                                             div { class: "rebar-mark-top",
                                                                 div { class: "rebar-mark-id",
                                                                     span { class: "{dot_cls}" }
@@ -624,6 +634,8 @@ pub fn Inspector() -> Element {
                                             }
                                         }
                                     }
+                                } else {
+                                    PayloadEditor { node_id: node.id, payload: node.payload }
                                 }
                             }
                         } else {
@@ -980,6 +992,109 @@ fn render_civil_telemetry_panel() -> Element {
                         }
                     }
                     div { class: "rebar-mark-sub tabular-nums", "Ø100 mm orifice · 1.5 m weir · TIN {elev_range}" }
+                }
+            }
+        }
+    }
+}
+
+fn render_electrical_telemetry_panel() -> Element {
+    let Ok(elec) = meridian_electrical_system() else {
+        return rsx! {
+            div { class: "empty-hint", "Electrical telemetry unavailable." }
+        };
+    };
+
+    let (badge_cls, badge_lbl, banner_title, banner_sub) = if elec.code_compliant {
+        (
+            "pill-badge badge-success",
+            "PASS",
+            "IEC 60364 / 60909",
+            "NR Flow · Fault Check",
+        )
+    } else {
+        (
+            "pill-badge badge-danger",
+            "FAIL",
+            "IEC 60364 / 60909",
+            "NR Flow · Fault Check",
+        )
+    };
+
+    let connected_lbl = format!(
+        "{:.0} kVA / {:.0} kW",
+        elec.connected_load_kva, elec.connected_load_kw
+    );
+    let demand_lbl = format!(
+        "{:.0} kVA · {:.1} kW (0.90)",
+        elec.demand_load_kva, elec.demand_load_kw
+    );
+    let worst_v_lbl = format!(
+        "{} {:.3} pu ({:.0} V)",
+        elec.worst_bus_name, elec.worst_bus_v_pu, elec.worst_bus_v_v
+    );
+    let vdrop_lbl = format!("ΔV {:.2}% ≤ 3.0%", elec.worst_v_drop_pct);
+    let msb_ik_lbl = format!("{:.1} kA ≤ {:.0} kA", elec.msb_ik3_ka, elec.msb_breaking_ka);
+    let dbl03_ik_lbl = format!(
+        "{:.1} kA (i_p {:.1} kA)",
+        elec.db_l03_ik3_ka, elec.db_l03_ip_ka
+    );
+    let led_short = format!("{} × 600×600 mm", elec.led_panel_count);
+
+    rsx! {
+        div { class: "section-subtitle elec-section-subtitle", "Power Flow & Fault Telemetry" }
+        div { class: "dc-ratio-banner elec-dc-banner",
+            div { class: "dc-ratio-main",
+                span { class: "field-label", "{banner_sub}" }
+                span { class: "dc-ratio-value elec-banner-value tabular-nums", "{banner_title}" }
+            }
+            span { class: "{badge_cls}", "{badge_lbl}" }
+        }
+        div { class: "form-grid form-grid-ec2 form-grid-elec",
+            span { class: "field-label", "Connected" }
+            span { class: "field-value-mono tabular-nums", "{connected_lbl}" }
+            span { class: "field-label", "Demand Load" }
+            span { class: "field-value-mono tabular-nums", "{demand_lbl}" }
+            span { class: "field-label", "Worst Bus V" }
+            span { class: "field-value-mono tabular-nums", "{worst_v_lbl}" }
+            span { class: "field-label", "Voltage Drop" }
+            span { class: "field-value-mono tabular-nums", "{vdrop_lbl}" }
+            span { class: "field-label", "MSB-01 I''_k3" }
+            span { class: "field-value-mono tabular-nums", "{msb_ik_lbl}" }
+            span { class: "field-label", "DB-L03 I''_k3" }
+            span { class: "field-value-mono tabular-nums", "{dbl03_ik_lbl}" }
+            span { class: "field-label", "LED Panels" }
+            span { class: "field-value-mono tabular-nums", "{led_short}" }
+        }
+        div { class: "section-subtitle elec-section-subtitle", "Feeder & Board Schedule" }
+        div { class: "rebar-schedule-card elec-schedule-card",
+            div { class: "rebar-marks-list",
+                for row in &elec.schedule_rows {
+                    {
+                        let dot_cls = match row.kind {
+                            ElectricalElementKind::Transformer => "rebar-dot elec-dot-xfmr",
+                            ElectricalElementKind::Switchboard
+                            | ElectricalElementKind::SwitchgearAccent => "rebar-dot elec-dot-msb",
+                            ElectricalElementKind::RisingBusbar => "rebar-dot elec-dot-busbar",
+                            ElectricalElementKind::DistributionBoard => "rebar-dot elec-dot-db",
+                            ElectricalElementKind::CableTray => "rebar-dot elec-dot-tray",
+                            ElectricalElementKind::LedPanel | ElectricalElementKind::LedBezel => {
+                                "rebar-dot elec-dot-led"
+                            }
+                        };
+                        rsx! {
+                            div { key: "elec-row-{row.tag}", class: "rebar-mark-row",
+                                div { class: "rebar-mark-top",
+                                    div { class: "rebar-mark-id",
+                                        span { class: "{dot_cls}" }
+                                        span { class: "pill-badge badge-muted tabular-nums", "{row.tag}" }
+                                        span { class: "field-value-mono tabular-nums", "{row.rating_label}" }
+                                    }
+                                }
+                                div { class: "rebar-mark-sub tabular-nums", "{row.metrics_label}" }
+                            }
+                        }
+                    }
                 }
             }
         }

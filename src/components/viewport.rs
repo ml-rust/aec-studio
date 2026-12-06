@@ -54,6 +54,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         show_rebar_cages,
         show_mep_systems,
         show_civil_site,
+        show_electrical,
         section_enabled,
         camera,
         theme,
@@ -69,6 +70,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
             app.show_rebar_cages,
             app.show_mep_systems,
             app.show_civil_site,
+            app.show_electrical,
             app.section_enabled,
             app.camera,
             app.theme,
@@ -644,6 +646,29 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                     div { class: "rebar-legend-row",
                         span { class: "rebar-dot civil-dot-water" }
                         span { class: "rebar-legend-text", "OSD Stormwater Pond" }
+                    }
+                }
+            } else if show_electrical {
+                div { class: "rebar-legend-hud elec-legend-hud",
+                    div { class: "fea-legend-title",
+                        span { "Electrical 3D" }
+                        span { class: "tabular-nums", "electr 0.2" }
+                    }
+                    div { class: "rebar-legend-row",
+                        span { class: "rebar-dot elec-dot-msb" }
+                        span { class: "rebar-legend-text", "TX-01 / MSB-01" }
+                    }
+                    div { class: "rebar-legend-row",
+                        span { class: "rebar-dot elec-dot-busbar" }
+                        span { class: "rebar-legend-text", "Busbar BB-01 (800A)" }
+                    }
+                    div { class: "rebar-legend-row",
+                        span { class: "rebar-dot elec-dot-tray" }
+                        span { class: "rebar-legend-text", "Cable Tray (300x60)" }
+                    }
+                    div { class: "rebar-legend-row",
+                        span { class: "rebar-dot elec-dot-led" }
+                        span { class: "rebar-legend-text", "LED Panel (600x600)" }
                     }
                 }
             }

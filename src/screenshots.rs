@@ -1,7 +1,7 @@
 //! Pure-Rust headless screenshot capture for `AEC Studio` via `DioxusDocument`,
 //! `blitz-paint`, `anyrender_vello_cpu`, and `png`.
 //!
-//! Captures the two-part 16-shot zero-overlap suite across Dark and Light themes (`32 PNGs`).
+//! Captures the two-part 17-shot zero-overlap suite across Dark and Light themes (`34 PNGs`).
 
 use std::path::{Path, PathBuf};
 
@@ -50,6 +50,8 @@ pub struct ScreenshotSpec {
     pub show_mep_systems: bool,
     /// Whether live 3D civil TIN terrain, road corridor, and OSD pond are active.
     pub show_civil_site: bool,
+    /// Whether live 3D electrical switchgear, rising busbar, cable trays, and LED panels are active.
+    pub show_electrical: bool,
     /// Initial Left Browser tab (`Model | Views | Library | Coord`).
     pub browser_tab: BrowserTab,
     /// Initial Right Inspector tab (`Properties | Results | Meta`).
@@ -89,6 +91,7 @@ impl ScreenshotSpec {
             show_rebar_cages: false,
             show_mep_systems: false,
             show_civil_site: false,
+            show_electrical: false,
             browser_tab: BrowserTab::Model,
             inspector_tab: InspectorTab::Properties,
             bottom_drawer: None,
@@ -100,11 +103,11 @@ impl ScreenshotSpec {
     }
 }
 
-/// Returns the two-part 16-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
-/// themes at `1440 x 900` (`32 PNGs` total).
+/// Returns the two-part 17-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
+/// themes at `1440 x 900` (`34 PNGs` total).
 #[must_use]
 pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
-    let mut shots = Vec::with_capacity(32);
+    let mut shots = Vec::with_capacity(34);
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
         // Part 1 (Hero — 6 shots)
         let mut beam = ScreenshotSpec::new(
@@ -288,6 +291,20 @@ pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
         civil_site.inspector_tab = InspectorTab::Properties;
         civil_site.selected_name = None;
         shots.push(civil_site);
+
+        let mut electrical_sld = ScreenshotSpec::new(
+            "studio-electrical-sld",
+            StudioView::Model3D,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        electrical_sld.show_electrical = true;
+        electrical_sld.browser_tab = BrowserTab::Model;
+        electrical_sld.inspector_tab = InspectorTab::Properties;
+        electrical_sld.bottom_drawer = Some(BottomDrawerTab::ElectricalSld);
+        electrical_sld.selected_name = None;
+        shots.push(electrical_sld);
     }
     shots
 }
@@ -324,6 +341,7 @@ pub fn render_shot_rgba8(spec: &ScreenshotSpec) -> Result<Vec<u8>, AppError> {
             initial_show_rebar_cages: spec.show_rebar_cages,
             initial_show_mep_systems: spec.show_mep_systems,
             initial_show_civil_site: spec.show_civil_site,
+            initial_show_electrical: spec.show_electrical,
             initial_browser_tab: spec.browser_tab,
             initial_inspector_tab: spec.inspector_tab,
             initial_bottom_drawer: spec.bottom_drawer,
@@ -435,23 +453,23 @@ mod tests {
 
     use super::{ScreenshotSpec, default_studio_shots, render_shot_png, render_shot_rgba8};
     use crate::error::AppError;
-    use crate::state::{StudioView, ThemeMode};
+    use crate::state::{BottomDrawerTab, StudioView, ThemeMode};
 
     #[test]
-    fn default_studio_shots_covers_sixteen_views_in_both_themes() {
+    fn default_studio_shots_covers_seventeen_views_in_both_themes() {
         let shots = default_studio_shots();
-        assert_eq!(shots.len(), 32);
+        assert_eq!(shots.len(), 34);
         let dark_count = shots.iter().filter(|s| s.theme == ThemeMode::Dark).count();
         let light_count = shots.iter().filter(|s| s.theme == ThemeMode::Light).count();
-        assert_eq!(dark_count, 16);
-        assert_eq!(light_count, 16);
+        assert_eq!(dark_count, 17);
+        assert_eq!(light_count, 17);
 
         let dark_slugs: HashSet<&str> = shots
             .iter()
             .filter(|s| s.theme == ThemeMode::Dark)
             .map(|s| s.slug)
             .collect();
-        assert_eq!(dark_slugs.len(), 16);
+        assert_eq!(dark_slugs.len(), 17);
         assert!(dark_slugs.contains("studio-authoring-beam"));
         assert!(dark_slugs.contains("studio-fea-results"));
         assert!(dark_slugs.contains("studio-2d-sheet"));
@@ -468,6 +486,7 @@ mod tests {
         assert!(dark_slugs.contains("studio-rebar-cage"));
         assert!(dark_slugs.contains("studio-mep-systems"));
         assert!(dark_slugs.contains("studio-civil-site"));
+        assert!(dark_slugs.contains("studio-electrical-sld"));
 
         let rebar_shots = shots
             .iter()
@@ -494,6 +513,17 @@ mod tests {
             })
             .count();
         assert_eq!(civil_shots, 2);
+
+        let electrical_shots = shots
+            .iter()
+            .filter(|s| {
+                s.slug == "studio-electrical-sld"
+                    && s.show_electrical
+                    && s.bottom_drawer == Some(BottomDrawerTab::ElectricalSld)
+                    && s.selected_name.is_none()
+            })
+            .count();
+        assert_eq!(electrical_shots, 2);
 
         let palette_shots = shots
             .iter()

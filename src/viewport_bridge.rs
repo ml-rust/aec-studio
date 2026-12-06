@@ -16,6 +16,7 @@ use wgpu_context::DeviceHandle;
 
 use crate::authoring::AuthoringTool;
 use crate::civil_detail::{CivilSurfaceKind, meridian_civil_site};
+use crate::electrical_detail::{ElectricalElementKind, meridian_electrical_system};
 use crate::gpu_compositor::GpuCompositor;
 use crate::mep_detail::{MepElementKind, meridian_mep_system};
 use crate::rebar_detail::{
@@ -73,6 +74,8 @@ pub struct ViewportSnapshot {
     pub show_mep_systems: bool,
     /// Whether live 3D civil TIN terrain, road corridor, and OSD pond are active.
     pub show_civil_site: bool,
+    /// Whether live 3D electrical switchgear, rising busbar, cable trays, and LED panels are active.
+    pub show_electrical: bool,
     /// Active UI color theme driving viewport backdrop and grid palette.
     pub theme: ThemeMode,
     /// Active authoring tool (used for live 3D ghost solid preview).
@@ -112,6 +115,7 @@ impl ViewportSnapshot {
             show_rebar_cages: state.show_rebar_cages,
             show_mep_systems: state.show_mep_systems,
             show_civil_site: state.show_civil_site,
+            show_electrical: state.show_electrical,
             theme: state.theme,
             active_tool: state.authoring.active_tool,
             pending_start: state.authoring.pending_start,
@@ -176,6 +180,7 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &AppState) {
             || guard.latest.show_rebar_cages != state.show_rebar_cages
             || guard.latest.show_mep_systems != state.show_mep_systems
             || guard.latest.show_civil_site != state.show_civil_site
+            || guard.latest.show_electrical != state.show_electrical
             || guard.latest.analysis_overlay != state.analysis_overlay
             || guard.latest.active_tool != state.authoring.active_tool
             || guard.latest.pending_start != state.authoring.pending_start
@@ -1812,7 +1817,7 @@ fn rasterize_cpu_scene(
             h_usize,
             &vp,
             snap.theme,
-            !snap.show_mep_systems,
+            !snap.show_mep_systems && !snap.show_electrical,
         );
         return Some(color_buf);
     }
@@ -1865,7 +1870,7 @@ fn rasterize_cpu_scene(
         draw_civil_site_3d(&ctx, &mut color_buf, &mut depth_buf);
     }
 
-    let xray_active = snap.show_rebar_cages || snap.show_mep_systems;
+    let xray_active = snap.show_rebar_cages || snap.show_mep_systems || snap.show_electrical;
 
     for tri in scene.indices.as_chunks::<3>().0 {
         let (Ok(i0), Ok(i1), Ok(i2)) = (
@@ -1983,13 +1988,16 @@ fn rasterize_cpu_scene(
         if snap.show_mep_systems {
             draw_mep_systems_3d(&ctx, &mut color_buf, &mut depth_buf);
         }
+        if snap.show_electrical {
+            draw_electrical_system_3d(&ctx, &mut color_buf, &mut depth_buf);
+        }
         rasterize_xray_concrete_shells(
             &ctx,
             scene,
             &instance_states,
             &opaque_depth,
             &mut color_buf,
-            snap.show_mep_systems,
+            snap.show_mep_systems || snap.show_electrical,
         );
         Some(opaque_depth)
     } else {
@@ -2122,7 +2130,7 @@ fn rasterize_cpu_scene(
             h_usize,
             &vp,
             snap.theme,
-            !snap.show_mep_systems,
+            !snap.show_mep_systems && !snap.show_electrical,
         );
     }
 
@@ -3414,7 +3422,7 @@ fn is_role_xray_for_mode(role: RebarXrayRole, snap: &ViewportSnapshot) -> bool {
             role,
             RebarXrayRole::FrameMember | RebarXrayRole::SuspendedSlab
         )
-    } else if snap.show_mep_systems {
+    } else if snap.show_mep_systems || snap.show_electrical {
         matches!(
             role,
             RebarXrayRole::FrameMember | RebarXrayRole::SuspendedSlab | RebarXrayRole::CoreWall
@@ -4288,6 +4296,283 @@ fn draw_mep_systems_3d(ctx: &RasterContext<'_>, color_buf: &mut [u8], depth_buf:
             &ctx.section_planes,
             ctx.section_enabled,
         );
+    }
+}
+
+fn electrical_element_color(kind: ElectricalElementKind, theme: ThemeMode) -> [f32; 3] {
+    match (kind, theme) {
+        (ElectricalElementKind::Transformer, ThemeMode::Dark) => [0.245, 0.305, 0.390],
+        (ElectricalElementKind::Transformer, ThemeMode::Light) => [0.285, 0.345, 0.430],
+        (ElectricalElementKind::Switchboard, ThemeMode::Dark) => [0.180, 0.235, 0.315],
+        (ElectricalElementKind::Switchboard, ThemeMode::Light) => [0.220, 0.275, 0.355],
+        (ElectricalElementKind::DistributionBoard, ThemeMode::Dark) => [0.215, 0.285, 0.380],
+        (ElectricalElementKind::DistributionBoard, ThemeMode::Light) => [0.255, 0.325, 0.420],
+        (ElectricalElementKind::SwitchgearAccent, ThemeMode::Dark) => [0.960, 0.665, 0.120],
+        (ElectricalElementKind::SwitchgearAccent, ThemeMode::Light) => [0.900, 0.560, 0.055],
+        (ElectricalElementKind::RisingBusbar, ThemeMode::Dark) => [0.895, 0.485, 0.145],
+        (ElectricalElementKind::RisingBusbar, ThemeMode::Light) => [0.820, 0.415, 0.095],
+        (ElectricalElementKind::CableTray, ThemeMode::Dark) => [0.765, 0.485, 0.145],
+        (ElectricalElementKind::CableTray, ThemeMode::Light) => [0.680, 0.410, 0.100],
+        (ElectricalElementKind::LedBezel, ThemeMode::Dark) => [0.360, 0.430, 0.520],
+        (ElectricalElementKind::LedBezel, ThemeMode::Light) => [0.320, 0.380, 0.470],
+        (ElectricalElementKind::LedPanel, ThemeMode::Dark) => [1.000, 0.960, 0.720],
+        (ElectricalElementKind::LedPanel, ThemeMode::Light) => [1.000, 0.900, 0.520],
+    }
+}
+
+/// Renders color-coded 3D electrical switchgear (`TX-01`, `MSB-01`), copper rising busbar
+/// (`BB-01`), floor sub-boards (`DB-L01..L03`), `300 × 60 mm` cable trays, and glowing
+/// warm-white `600 × 600 mm` LED luminaire panels.
+fn draw_electrical_system_3d(ctx: &RasterContext<'_>, color_buf: &mut [u8], depth_buf: &mut [f32]) {
+    let Ok(report) = meridian_electrical_system() else {
+        return;
+    };
+
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut indices = Vec::new();
+    let mut vertex_instance = Vec::new();
+    let mut inst_kinds: Vec<ElectricalElementKind> = Vec::new();
+
+    {
+        let mut buffers = MeshBuffers {
+            positions: &mut positions,
+            normals: &mut normals,
+            indices: &mut indices,
+            vertex_instance: &mut vertex_instance,
+        };
+        for seg in &report.boxes {
+            let inst_idx = inst_kinds.len() as i32;
+            inst_kinds.push(seg.kind);
+            buffers.push_box(
+                seg.origin.map(|v| v as f32),
+                seg.size.map(|v| v as f32),
+                inst_idx,
+            );
+        }
+    }
+
+    let mut identity_transforms = Vec::with_capacity(inst_kinds.len() * 16);
+    for _ in 0..inst_kinds.len() {
+        identity_transforms.extend_from_slice(&[
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]);
+    }
+    let edges = extract_feature_edges(&positions, &indices, &vertex_instance, &identity_transforms);
+
+    for tri in indices.as_chunks::<3>().0 {
+        let (Ok(i0), Ok(i1), Ok(i2)) = (
+            usize::try_from(tri[0]),
+            usize::try_from(tri[1]),
+            usize::try_from(tri[2]),
+        ) else {
+            continue;
+        };
+        let inst_idx = usize::try_from(vertex_instance[i0]).unwrap_or(0);
+        let kind = inst_kinds
+            .get(inst_idx)
+            .copied()
+            .unwrap_or(ElectricalElementKind::Switchboard);
+        let base_col = electrical_element_color(kind, ctx.theme);
+        let pts = [
+            [
+                positions[i0 * 3],
+                positions[i0 * 3 + 1],
+                positions[i0 * 3 + 2],
+            ],
+            [
+                positions[i1 * 3],
+                positions[i1 * 3 + 1],
+                positions[i1 * 3 + 2],
+            ],
+            [
+                positions[i2 * 3],
+                positions[i2 * 3 + 1],
+                positions[i2 * 3 + 2],
+            ],
+        ];
+        let nrm = [normals[i0 * 3], normals[i0 * 3 + 1], normals[i0 * 3 + 2]];
+        if kind == ElectricalElementKind::LedPanel {
+            rasterize_emissive_tri(ctx, pts, nrm, base_col, color_buf, depth_buf);
+        } else {
+            rasterize_world_tri_shaded(
+                ctx,
+                pts,
+                nrm,
+                0.26,
+                30.0,
+                |_| base_col,
+                color_buf,
+                depth_buf,
+            );
+        }
+    }
+
+    let edge_rgba = match ctx.theme {
+        ThemeMode::Dark => [16_u8, 24, 36, 205],
+        ThemeMode::Light => [30_u8, 41, 59, 190],
+    };
+    let led_edge_rgba = match ctx.theme {
+        ThemeMode::Dark => [245_u8, 196, 68, 225],
+        ThemeMode::Light => [217_u8, 119, 6, 225],
+    };
+    for (a, b, inst_idx) in edges {
+        let kind = inst_kinds
+            .get(inst_idx)
+            .copied()
+            .unwrap_or(ElectricalElementKind::Switchboard);
+        let rgba = if kind == ElectricalElementKind::LedPanel {
+            led_edge_rgba
+        } else {
+            edge_rgba
+        };
+        draw_edge_line_3d(
+            color_buf,
+            depth_buf,
+            ctx.width,
+            ctx.height,
+            &ctx.vp,
+            a,
+            b,
+            rgba,
+            &ctx.section_planes,
+            ctx.section_enabled,
+        );
+    }
+}
+
+/// Rasterizes a self-luminous warm-white LED diffuser triangle that stays bright from all angles.
+fn rasterize_emissive_tri(
+    ctx: &RasterContext<'_>,
+    pts: [[f32; 3]; 3],
+    nrm_in: [f32; 3],
+    emissive_rgb: [f32; 3],
+    color_buf: &mut [u8],
+    depth_buf: &mut [f32],
+) {
+    let n_unit = normalize3_f32(nrm_in);
+    let make_v = |p: [f32; 3]| ClipVertex {
+        clip: mul_mat4_vec4(&ctx.vp, [p[0], p[1], p[2], 1.0]),
+        world_pos: p,
+        world_nrm: n_unit,
+        state: 0,
+        inst_idx: 0,
+    };
+    let mut clipped = [
+        make_v(pts[0]),
+        make_v(pts[1]),
+        make_v(pts[2]),
+        make_v(pts[0]),
+    ];
+    let count = clip_triangle_near(&mut clipped);
+    if count < 3 {
+        return;
+    }
+
+    let wf = ctx.width as f32;
+    let hf = ctx.height as f32;
+    let tris = if count == 4 {
+        [
+            (clipped[0], clipped[1], clipped[2]),
+            (clipped[0], clipped[2], clipped[3]),
+        ]
+    } else {
+        [
+            (clipped[0], clipped[1], clipped[2]),
+            (clipped[0], clipped[1], clipped[2]),
+        ]
+    };
+    let tri_count = if count == 4 { 2 } else { 1 };
+
+    for &(v0, v1, v2) in &tris[..tri_count] {
+        if v0.clip[3] <= 1e-5 || v1.clip[3] <= 1e-5 || v2.clip[3] <= 1e-5 {
+            continue;
+        }
+        let iw0 = 1.0 / v0.clip[3];
+        let iw1 = 1.0 / v1.clip[3];
+        let iw2 = 1.0 / v2.clip[3];
+        let s0 = [
+            (v0.clip[0] * iw0 * 0.5 + 0.5) * wf,
+            (0.5 - v0.clip[1] * iw0 * 0.5) * hf,
+            v0.clip[2] * iw0,
+        ];
+        let s1 = [
+            (v1.clip[0] * iw1 * 0.5 + 0.5) * wf,
+            (0.5 - v1.clip[1] * iw1 * 0.5) * hf,
+            v1.clip[2] * iw1,
+        ];
+        let s2 = [
+            (v2.clip[0] * iw2 * 0.5 + 0.5) * wf,
+            (0.5 - v2.clip[1] * iw2 * 0.5) * hf,
+            v2.clip[2] * iw2,
+        ];
+        let area2 = edge_fn(s0, s1, s2[0], s2[1]);
+        if !area2.is_finite() || area2.abs() < 1e-3 {
+            continue;
+        }
+        let inv_area2 = 1.0 / area2;
+
+        let min_x = s0[0].min(s1[0]).min(s2[0]).floor().max(0.0) as usize;
+        let max_x =
+            (s0[0].max(s1[0]).max(s2[0]).ceil().min(wf - 1.0).max(0.0) as usize).min(ctx.width - 1);
+        let min_y = s0[1].min(s1[1]).min(s2[1]).floor().max(0.0) as usize;
+        let max_y = (s0[1].max(s1[1]).max(s2[1]).ceil().min(hf - 1.0).max(0.0) as usize)
+            .min(ctx.height - 1);
+        if min_x > max_x || min_y > max_y {
+            continue;
+        }
+
+        let gain = 0.92 + 0.08 * n_unit[2].abs();
+        let r = to_u8_channel(emissive_rgb[0] * gain);
+        let g = to_u8_channel(emissive_rgb[1] * gain);
+        let b = to_u8_channel(emissive_rgb[2] * gain);
+
+        for py in min_y..=max_y {
+            let fy = py as f32 + 0.5;
+            let row_off = py * ctx.width;
+            for px in min_x..=max_x {
+                let fx = px as f32 + 0.5;
+                let b0 = edge_fn(s1, s2, fx, fy) * inv_area2;
+                let b1 = edge_fn(s2, s0, fx, fy) * inv_area2;
+                let b2 = edge_fn(s0, s1, fx, fy) * inv_area2;
+                if b0 < -1e-5 || b1 < -1e-5 || b2 < -1e-5 {
+                    continue;
+                }
+                let w_interp = b0 * iw0 + b1 * iw1 + b2 * iw2;
+                if w_interp <= 1e-7 {
+                    continue;
+                }
+                let z = b0 * s0[2] + b1 * s1[2] + b2 * s2[2];
+                if !(0.0..=1.0).contains(&z) {
+                    continue;
+                }
+                let idx = row_off + px;
+                if z >= depth_buf[idx] {
+                    continue;
+                }
+                let pw0 = b0 * iw0 / w_interp;
+                let pw1 = b1 * iw1 / w_interp;
+                let pw2 = b2 * iw2 / w_interp;
+                let world_pos = [
+                    v0.world_pos[0] * pw0 + v1.world_pos[0] * pw1 + v2.world_pos[0] * pw2,
+                    v0.world_pos[1] * pw0 + v1.world_pos[1] * pw1 + v2.world_pos[1] * pw2,
+                    v0.world_pos[2] * pw0 + v1.world_pos[2] * pw1 + v2.world_pos[2] * pw2,
+                ];
+                if ctx.section_enabled
+                    && ctx.section_planes.iter().any(|p| {
+                        p[0] * world_pos[0] + p[1] * world_pos[1] + p[2] * world_pos[2] + p[3] < 0.0
+                    })
+                {
+                    continue;
+                }
+                depth_buf[idx] = z;
+                let out_off = idx * 4;
+                color_buf[out_off] = r;
+                color_buf[out_off + 1] = g;
+                color_buf[out_off + 2] = b;
+                color_buf[out_off + 3] = 255;
+            }
+        }
     }
 }
 
@@ -5615,13 +5900,26 @@ mod tests {
         assert_eq!(beam_sched.cover_mm, 40);
         assert_eq!(beam_sched.grade_label, "B500B");
         assert!(beam_sched.total_mass_kg > 150.0);
-        assert_eq!(beam_sched.marks.len(), 3);
-        assert_eq!(beam_sched.marks[0].bar_mark, "01");
-        assert_eq!(beam_sched.marks[0].role, "Top");
-        assert_eq!(beam_sched.marks[1].bar_mark, "02");
-        assert_eq!(beam_sched.marks[1].role, "Bottom");
-        assert_eq!(beam_sched.marks[2].bar_mark, "03");
-        assert_eq!(beam_sched.marks[2].shape_code, "51");
+        assert!(beam_sched.marks.len() >= 5);
+        assert!(
+            beam_sched
+                .marks
+                .iter()
+                .all(|m| m.cutting_length_mm <= 12_000)
+        );
+        assert!(
+            beam_sched
+                .marks
+                .iter()
+                .any(|m| m.bar_mark == "01" && m.role == "Top")
+        );
+        assert!(beam_sched.marks.iter().any(|m| m.role == "Bottom"));
+        assert!(
+            beam_sched
+                .marks
+                .iter()
+                .any(|m| m.role == "Links" && m.shape_code == "51")
+        );
         assert!(
             beam_sched
                 .cage
@@ -5698,6 +5996,7 @@ mod tests {
         state.set_show_civil_site(true);
         assert!(state.show_civil_site);
         assert!(!state.show_mep_systems);
+        assert!(!state.show_electrical);
         assert!(!state.analysis_overlay);
         assert!(!state.show_rebar_cages);
         let civil_snap = ViewportSnapshot::from_state(&state);
@@ -5706,6 +6005,22 @@ mod tests {
             .ok_or_else(|| AppError::InvalidInput("civil cpu render returned None".to_owned()))?;
         assert_ne!(baseline_rgba, civil_rgba);
         assert_ne!(mep_rgba, civil_rgba);
+
+        // 5. Electrical 3D overlay is mutually exclusive and renders switchgear, busbar, trays, and LEDs.
+        state.set_show_electrical(true);
+        assert!(state.show_electrical);
+        assert!(!state.show_civil_site);
+        assert!(!state.show_mep_systems);
+        assert!(!state.analysis_overlay);
+        assert!(!state.show_rebar_cages);
+        let elec_snap = ViewportSnapshot::from_state(&state);
+        assert!(elec_snap.show_electrical);
+        let elec_rgba = render_cpu_rgba8(&elec_snap, 320, 200).ok_or_else(|| {
+            AppError::InvalidInput("electrical cpu render returned None".to_owned())
+        })?;
+        assert_ne!(baseline_rgba, elec_rgba);
+        assert_ne!(mep_rgba, elec_rgba);
+        assert_ne!(civil_rgba, elec_rgba);
         Ok(())
     }
 

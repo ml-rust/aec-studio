@@ -52,6 +52,12 @@ pub enum AppError {
     /// Electrical network modeling error (`electr`).
     #[error("electrical network error: {0}")]
     Electr(#[from] electr::core::ElectrError),
+    /// Electrical AC power flow solver error (`electr`).
+    #[error("electrical power flow error: {0}")]
+    ElectrFlow(#[from] electr::flow::FlowError),
+    /// Electrical IEC 60909 short-circuit fault error (`electr`).
+    #[error("electrical fault error: {0}")]
+    ElectrFault(#[from] electr::fault::FaultError),
     /// Electrical protection or Single-Line Diagram export error (`electr`).
     #[error("electrical protection/SLD error: {0}")]
     ElectrProtect(#[from] electr::protect::ProtectError),

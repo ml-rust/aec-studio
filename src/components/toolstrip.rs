@@ -20,6 +20,7 @@ enum ToolAction {
     ToggleRebarCages,
     SetMepSystems(bool),
     SetCivilSite(bool),
+    SetElectrical { toggle: bool, open_sld: bool },
     OpenAnalysis,
     OpenView(StudioView),
 }
@@ -426,7 +427,10 @@ const MEP_GROUPS: &[ToolGroup] = &[
                 label: "Tray",
                 icon: RibbonIcon::CableTray,
                 has_flyout: false,
-                action: ToolAction::PlaceFamily("elec-transformer", "1000kva"),
+                action: ToolAction::SetElectrical {
+                    toggle: false,
+                    open_sld: false,
+                },
             },
             ToolItem {
                 label: "Diffuser",
@@ -444,7 +448,10 @@ const MEP_GROUPS: &[ToolGroup] = &[
                 label: "Panel",
                 icon: RibbonIcon::Panel,
                 has_flyout: false,
-                action: ToolAction::PlaceFamily("elec-mdb-panel", "1600a"),
+                action: ToolAction::SetElectrical {
+                    toggle: false,
+                    open_sld: false,
+                },
             },
             ToolItem {
                 label: "Equip",
@@ -508,13 +515,19 @@ const MEP_GROUPS: &[ToolGroup] = &[
                 label: "Load Flow",
                 icon: RibbonIcon::LoadFlow,
                 has_flyout: false,
-                action: ToolAction::OpenView(StudioView::CodeAudit),
+                action: ToolAction::SetElectrical {
+                    toggle: true,
+                    open_sld: true,
+                },
             },
             ToolItem {
                 label: "Fault",
                 icon: RibbonIcon::Fault,
                 has_flyout: false,
-                action: ToolAction::OpenView(StudioView::CodeAudit),
+                action: ToolAction::SetElectrical {
+                    toggle: false,
+                    open_sld: true,
+                },
             },
             ToolItem {
                 label: "Duct Size",
@@ -683,6 +696,7 @@ pub fn Toolstrip() -> Element {
         show_rebar_cages,
         show_mep_systems,
         show_civil_site,
+        show_electrical,
         studio_view,
     ) = {
         let app = state.read();
@@ -695,6 +709,7 @@ pub fn Toolstrip() -> Element {
             app.show_rebar_cages,
             app.show_mep_systems,
             app.show_civil_site,
+            app.show_electrical,
             app.studio_view,
         )
     };
@@ -740,6 +755,9 @@ pub fn Toolstrip() -> Element {
                                         toggle && show_mep_systems
                                     }
                                     ToolAction::SetCivilSite(toggle) => toggle && show_civil_site,
+                                    ToolAction::SetElectrical { toggle, .. } => {
+                                        toggle && show_electrical
+                                    }
                                     ToolAction::OpenAnalysis => {
                                         analysis_overlay
                                             && active_tool != AuthoringTool::Select
@@ -747,10 +765,7 @@ pub fn Toolstrip() -> Element {
                                     }
                                     ToolAction::OpenView(view) => {
                                         studio_view == view
-                                            && matches!(
-                                                item.label,
-                                                "Load Flow" | "Cut/Fill" | "Tag"
-                                            )
+                                            && matches!(item.label, "Cut/Fill" | "Tag")
                                     }
                                 };
                                 let btn_cls = if is_active {
@@ -800,6 +815,25 @@ pub fn Toolstrip() -> Element {
                                                         app.toggle_show_civil_site();
                                                     } else {
                                                         app.set_show_civil_site(true);
+                                                    }
+                                                }
+                                                ToolAction::SetElectrical { toggle, open_sld } => {
+                                                    app.set_studio_view(StudioView::Model3D);
+                                                    app.set_authoring_tool(AuthoringTool::Select);
+                                                    if toggle {
+                                                        app.toggle_show_electrical();
+                                                    } else {
+                                                        app.set_show_electrical(true);
+                                                    }
+                                                    if open_sld && app.show_electrical {
+                                                        app.set_bottom_drawer_tab(Some(
+                                                            BottomDrawerTab::ElectricalSld,
+                                                        ));
+                                                    } else if !app.show_electrical
+                                                        && app.bottom_drawer_tab
+                                                            == Some(BottomDrawerTab::ElectricalSld)
+                                                    {
+                                                        app.set_bottom_drawer_tab(None);
                                                     }
                                                 }
                                                 ToolAction::OpenAnalysis => {

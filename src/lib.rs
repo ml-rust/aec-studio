@@ -9,6 +9,7 @@ pub mod cde;
 pub mod civil_detail;
 pub mod command_bar;
 pub mod components;
+pub mod electrical_detail;
 pub mod error;
 pub mod gpu_compositor;
 pub mod io;

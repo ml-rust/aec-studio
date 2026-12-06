@@ -266,6 +266,8 @@ pub enum InspectorTab {
 pub enum BottomDrawerTab {
     /// Structural FEA member diagrams (BMD/SFD) for the active load case.
     AnalysisResults,
+    /// IEC 60617 Single-Line Diagram for the 415 V electrical distribution network.
+    ElectricalSld,
     /// Active multi-discipline clash list and quick status review.
     Clashes,
     /// Pending AI Spatial Diff staged proposal review.
@@ -280,6 +282,7 @@ enum ViewportOverlaySlot {
     Rebar,
     Mep,
     Civil,
+    Electrical,
 }
 
 /// Active tab displayed in the workbench bottom dock.
@@ -386,6 +389,9 @@ pub struct AppState {
     pub show_mep_systems: bool,
     /// Whether live 3D civil TIN terrain, road corridor, and stormwater OSD pond are displayed.
     pub show_civil_site: bool,
+    /// Whether live 3D electrical distribution switchgear, rising busbar, cable trays, and LED
+    /// luminaires are displayed.
+    pub show_electrical: bool,
     /// Active structural analysis load combination label (default `"ULS 01"`).
     pub active_load_case: String,
     /// Active tab in the `248px` Left Browser (`Model | Views | Coord`).
@@ -945,6 +951,7 @@ impl AppState {
             show_rebar_cages: false,
             show_mep_systems: false,
             show_civil_site: false,
+            show_electrical: false,
             active_load_case: "ULS 01".to_owned(),
             browser_tab: BrowserTab::Model,
             inspector_tab: InspectorTab::Properties,
@@ -1020,11 +1027,13 @@ impl AppState {
         let changed = self.analysis_overlay
             || self.show_rebar_cages
             || self.show_mep_systems
-            || self.show_civil_site;
+            || self.show_civil_site
+            || self.show_electrical;
         self.analysis_overlay = false;
         self.show_rebar_cages = false;
         self.show_mep_systems = false;
         self.show_civil_site = false;
+        self.show_electrical = false;
         changed
     }
 
@@ -1039,9 +1048,11 @@ impl AppState {
             ViewportOverlaySlot::Rebar => self.show_rebar_cages,
             ViewportOverlaySlot::Mep => self.show_mep_systems,
             ViewportOverlaySlot::Civil => self.show_civil_site,
+            ViewportOverlaySlot::Electrical => self.show_electrical,
         };
         if enabled {
-            let was_civil = self.show_civil_site;
+            let was_discipline_cam =
+                self.show_civil_site || self.show_mep_systems || self.show_electrical;
             let mut changed = self.clear_all_viewport_overlays();
             match target {
                 ViewportOverlaySlot::Analysis => {
@@ -1084,10 +1095,28 @@ impl AppState {
                         self.camera = cam;
                     }
                 }
+                ViewportOverlaySlot::Electrical => {
+                    changed |= !was_active;
+                    self.show_electrical = true;
+                    if !self.selected.is_empty() {
+                        self.selected.clear();
+                        self.recompute_overlay_states();
+                        self.bump_overlay_revision();
+                    }
+                    if let Ok(cam) =
+                        OrbitCamera::new([9.0, 6.0, 5.8], -0.68, 0.56, 33.5, self.camera.projection)
+                    {
+                        self.camera = cam;
+                    }
+                }
             }
-            if was_civil
-                && target != ViewportOverlaySlot::Civil
-                && target != ViewportOverlaySlot::Mep
+            if was_discipline_cam
+                && !matches!(
+                    target,
+                    ViewportOverlaySlot::Civil
+                        | ViewportOverlaySlot::Mep
+                        | ViewportOverlaySlot::Electrical
+                )
                 && let Ok(cam) =
                     OrbitCamera::new([9.0, 6.0, 5.4], -0.68, 0.36, 28.0, self.camera.projection)
             {
@@ -1098,9 +1127,10 @@ impl AppState {
                 self.bump_scene_revision();
             }
         } else if was_active {
-            let was_civil = self.show_civil_site;
+            let was_discipline_cam =
+                self.show_civil_site || self.show_mep_systems || self.show_electrical;
             self.clear_all_viewport_overlays();
-            if was_civil
+            if was_discipline_cam
                 && let Ok(cam) =
                     OrbitCamera::new([9.0, 6.0, 5.4], -0.68, 0.36, 28.0, self.camera.projection)
             {
@@ -1111,7 +1141,7 @@ impl AppState {
         }
     }
 
-    /// Toggles the `[Model | Analysis | Rebar | MEP | Civil]` FEA overlay mode in the center viewport.
+    /// Toggles the `[Model | Analysis | Rebar | MEP | Elec | Civil]` FEA overlay mode in the center viewport.
     pub fn set_analysis_overlay(&mut self, enabled: bool) {
         let msg = format!("Analysis overlay active ({})", self.active_load_case);
         self.apply_viewport_overlay(ViewportOverlaySlot::Analysis, enabled, msg);
@@ -1160,6 +1190,22 @@ impl AppState {
     pub fn toggle_show_civil_site(&mut self) {
         let next = !self.show_civil_site;
         self.set_show_civil_site(next);
+    }
+
+    /// Enables or disables live 3D electrical distribution switchgear, rising busbar, cable
+    /// trays, and LED luminaire rendering.
+    pub fn set_show_electrical(&mut self, enabled: bool) {
+        self.apply_viewport_overlay(
+            ViewportOverlaySlot::Electrical,
+            enabled,
+            "Electrical 3D active (TX-01 · MSB-01 · BB-01 · 8 LEDs · electr 0.2)".to_owned(),
+        );
+    }
+
+    /// Toggles live 3D electrical distribution overlay mode on or off.
+    pub fn toggle_show_electrical(&mut self) {
+        let next = !self.show_electrical;
+        self.set_show_electrical(next);
     }
 
     /// Switches the active Left Browser tab (`Model | Views | Library | Coord`).
@@ -2945,6 +2991,7 @@ mod tests {
         assert!(!state.show_rebar_cages);
         assert!(!state.show_mep_systems);
         assert!(!state.show_civil_site);
+        assert!(!state.show_electrical);
 
         state.set_analysis_overlay(true);
         assert!(
@@ -2952,6 +2999,7 @@ mod tests {
                 && !state.show_rebar_cages
                 && !state.show_mep_systems
                 && !state.show_civil_site
+                && !state.show_electrical
         );
 
         state.set_show_rebar_cages(true);
@@ -2960,6 +3008,7 @@ mod tests {
                 && state.show_rebar_cages
                 && !state.show_mep_systems
                 && !state.show_civil_site
+                && !state.show_electrical
         );
 
         state.toggle_show_mep_systems();
@@ -2968,6 +3017,16 @@ mod tests {
                 && !state.show_rebar_cages
                 && state.show_mep_systems
                 && !state.show_civil_site
+                && !state.show_electrical
+        );
+
+        state.toggle_show_electrical();
+        assert!(
+            !state.analysis_overlay
+                && !state.show_rebar_cages
+                && !state.show_mep_systems
+                && !state.show_civil_site
+                && state.show_electrical
         );
 
         state.toggle_show_civil_site();
@@ -2976,6 +3035,7 @@ mod tests {
                 && !state.show_rebar_cages
                 && !state.show_mep_systems
                 && state.show_civil_site
+                && !state.show_electrical
         );
 
         state.toggle_show_civil_site();
@@ -2984,6 +3044,7 @@ mod tests {
                 && !state.show_rebar_cages
                 && !state.show_mep_systems
                 && !state.show_civil_site
+                && !state.show_electrical
         );
         Ok(())
     }

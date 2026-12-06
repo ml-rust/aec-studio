@@ -70,6 +70,9 @@ pub struct StudioRootProps {
     /// Whether live 3D civil TIN terrain, road corridor, and OSD pond mode starts enabled.
     #[props(default)]
     pub initial_show_civil_site: bool,
+    /// Whether live 3D electrical switchgear, rising busbar, cable trays, and LED panel mode starts enabled.
+    #[props(default)]
+    pub initial_show_electrical: bool,
     /// Initial Left Browser tab (`Model | Views | Coord`).
     #[props(default = BrowserTab::Model)]
     pub initial_browser_tab: BrowserTab,
@@ -99,12 +102,15 @@ pub struct StudioRootProps {
 pub const fn active_3d_tab_title(
     show_mep_systems: bool,
     show_civil_site: bool,
+    show_electrical: bool,
     show_rebar_cages: bool,
 ) -> &'static str {
     if show_mep_systems {
         "3D MEP"
     } else if show_civil_site {
         "3D Civil"
+    } else if show_electrical {
+        "3D Electrical"
     } else if show_rebar_cages {
         "3D Rebar"
     } else {
@@ -135,6 +141,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     let initial_show_rebar_cages = props.initial_show_rebar_cages;
     let initial_show_mep_systems = props.initial_show_mep_systems;
     let initial_show_civil_site = props.initial_show_civil_site;
+    let initial_show_electrical = props.initial_show_electrical;
     let initial_browser_tab = props.initial_browser_tab;
     let initial_inspector_tab = props.initial_inspector_tab;
     let initial_bottom_drawer = props.initial_bottom_drawer;
@@ -201,6 +208,13 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 if initial_show_civil_site {
                     s.set_workspace_role(WorkspaceRole::Civil);
                     s.set_show_civil_site(true);
+                    if initial_selected_name.is_none() && !s.selected.is_empty() {
+                        s.select_node(None);
+                    }
+                }
+                if initial_show_electrical {
+                    s.set_workspace_role(WorkspaceRole::Mep);
+                    s.set_show_electrical(true);
                     if initial_selected_name.is_none() && !s.selected.is_empty() {
                         s.select_node(None);
                     }
@@ -311,6 +325,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             active_3d_tab_title(
                 current.show_mep_systems,
                 current.show_civil_site,
+                current.show_electrical,
                 current.show_rebar_cages,
             ),
         )
@@ -443,6 +458,7 @@ fn CenterTabBar() -> Element {
         show_rebar_cages,
         show_mep_systems,
         show_civil_site,
+        show_electrical,
         render_mode,
         is_ortho,
     ) = {
@@ -455,14 +471,24 @@ fn CenterTabBar() -> Element {
             app.show_rebar_cages,
             app.show_mep_systems,
             app.show_civil_site,
+            app.show_electrical,
             app.render_mode,
             matches!(app.camera.projection, ProjectionMode::Orthographic { .. }),
         )
     };
 
     let is_3d_active = active_view == StudioView::Model3D;
-    let any_overlay = analysis_overlay || show_rebar_cages || show_mep_systems || show_civil_site;
-    let tab_3d_title = active_3d_tab_title(show_mep_systems, show_civil_site, show_rebar_cages);
+    let any_overlay = analysis_overlay
+        || show_rebar_cages
+        || show_mep_systems
+        || show_civil_site
+        || show_electrical;
+    let tab_3d_title = active_3d_tab_title(
+        show_mep_systems,
+        show_civil_site,
+        show_electrical,
+        show_rebar_cages,
+    );
 
     let render_modes = [
         (RenderMode::PbrLite, "PBR"),
@@ -563,6 +589,7 @@ fn CenterTabBar() -> Element {
                             app.set_show_rebar_cages(false);
                             app.set_show_mep_systems(false);
                             app.set_show_civil_site(false);
+                            app.set_show_electrical(false);
                             sync_bridge(&bridge.read(), &app);
                         },
                         "Model"
@@ -597,6 +624,18 @@ fn CenterTabBar() -> Element {
                         "MEP"
                     }
                     button {
+                        class: seg_cls(show_electrical),
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            app.set_workspace_role(WorkspaceRole::Mep);
+                            app.set_authoring_tool(AuthoringTool::Select);
+                            app.set_show_electrical(true);
+                            app.set_bottom_drawer_tab(Some(BottomDrawerTab::ElectricalSld));
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "Elec"
+                    }
+                    button {
                         class: seg_cls(show_civil_site),
                         onclick: move |_| {
                             let mut app = state.write();
@@ -620,6 +659,7 @@ fn CenterTabBar() -> Element {
                                 app.set_show_rebar_cages(false);
                                 app.set_show_mep_systems(false);
                                 app.set_show_civil_site(false);
+                                app.set_show_electrical(false);
                                 app.set_render_mode(mode);
                                 sync_bridge(&bridge.read(), &app);
                             },
@@ -707,14 +747,21 @@ mod tests {
 
     #[test]
     fn active_3d_tab_title_tracks_discipline_modes() {
-        assert_eq!(active_3d_tab_title(false, false, false), "3D Structure");
-        assert_eq!(active_3d_tab_title(true, false, false), "3D MEP");
-        assert_eq!(active_3d_tab_title(false, true, false), "3D Civil");
-        assert_eq!(active_3d_tab_title(false, false, true), "3D Rebar");
+        assert_eq!(
+            active_3d_tab_title(false, false, false, false),
+            "3D Structure"
+        );
+        assert_eq!(active_3d_tab_title(true, false, false, false), "3D MEP");
+        assert_eq!(active_3d_tab_title(false, true, false, false), "3D Civil");
+        assert_eq!(
+            active_3d_tab_title(false, false, true, false),
+            "3D Electrical"
+        );
+        assert_eq!(active_3d_tab_title(false, false, false, true), "3D Rebar");
     }
 
     #[test]
-    fn mep_and_civil_modes_clear_structural_selection() -> Result<(), AppError> {
+    fn mep_civil_and_electrical_modes_clear_structural_selection() -> Result<(), AppError> {
         let mut state = AppState::with_rich_demo_scene()?;
         assert!(!state.selected.is_empty());
 
@@ -725,15 +772,21 @@ mod tests {
         assert!(!civil_state.selected.is_empty());
         civil_state.set_show_civil_site(true);
         assert!(civil_state.selected.is_empty());
+
+        let mut elec_state = AppState::with_rich_demo_scene()?;
+        assert!(!elec_state.selected.is_empty());
+        elec_state.set_show_electrical(true);
+        assert!(elec_state.selected.is_empty());
         Ok(())
     }
 
     #[test]
     fn discipline_modes_rebuild_vdom_cleanly() {
-        for (rebar, mep, civil, sel) in [
-            (true, false, false, Some("Beam B-201")),
-            (false, true, false, None),
-            (false, false, true, None),
+        for (rebar, mep, civil, elec, sel) in [
+            (true, false, false, false, Some("Beam B-201")),
+            (false, true, false, false, None),
+            (false, false, true, false, None),
+            (false, false, false, true, None),
         ] {
             let mut dom = VirtualDom::new_with_props(
                 StudioRoot,
@@ -747,6 +800,7 @@ mod tests {
                     initial_show_rebar_cages: rebar,
                     initial_show_mep_systems: mep,
                     initial_show_civil_site: civil,
+                    initial_show_electrical: elec,
                     initial_browser_tab: BrowserTab::Model,
                     initial_inspector_tab: InspectorTab::Properties,
                     initial_bottom_drawer: None,
@@ -782,6 +836,7 @@ mod tests {
                         initial_show_rebar_cages: false,
                         initial_show_mep_systems: false,
                         initial_show_civil_site: false,
+                        initial_show_electrical: false,
                         initial_browser_tab: BrowserTab::Model,
                         initial_inspector_tab: InspectorTab::Properties,
                         initial_bottom_drawer: None,
@@ -805,6 +860,7 @@ mod tests {
                     initial_show_rebar_cages: false,
                     initial_show_mep_systems: false,
                     initial_show_civil_site: false,
+                    initial_show_electrical: false,
                     initial_browser_tab: BrowserTab::Model,
                     initial_inspector_tab: InspectorTab::Properties,
                     initial_bottom_drawer: None,

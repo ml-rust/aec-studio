@@ -718,6 +718,42 @@
   gap: 1px;
 }
 
+.elec-section-subtitle {
+  margin: 2px 0 5px 0;
+}
+
+.elec-dc-banner {
+  padding: 7px 9px;
+  margin-bottom: 6px;
+}
+
+.elec-banner-value {
+  font-size: 12.5px;
+}
+
+.form-grid-elec {
+  grid-auto-rows: minmax(21px, auto);
+  gap: 3px 8px;
+  margin-bottom: 6px;
+}
+
+.elec-schedule-card {
+  padding: 5px;
+}
+
+.elec-schedule-card .rebar-marks-list {
+  gap: 3px;
+}
+
+.elec-schedule-card .rebar-mark-row {
+  padding: 3.5px 6px;
+  gap: 1px;
+}
+
+.elec-schedule-card .rebar-mark-sub {
+  font-size: 9px;
+}
+
 .num-input,
 .command-input {
   width: 100%;
@@ -752,6 +788,10 @@
   letter-spacing: 0.03em;
   text-transform: uppercase;
   white-space: nowrap;
+}
+
+.sld-badge {
+  text-transform: none;
 }
 
 .badge-muted,
@@ -2070,6 +2110,77 @@
   color: var(--text-secondary);
 }
 
+.drawer-sld-card {
+  height: 100%;
+  padding: 6px 10px;
+  gap: 5px;
+}
+
+.drawer-sld-wrap {
+  position: relative;
+  width: 860px;
+  height: 126px;
+  margin: 0 auto;
+  flex-shrink: 0;
+}
+
+.drawer-sld-svg {
+  width: 860px;
+  height: 126px;
+  display: block;
+}
+
+.sld-lbl {
+  position: absolute;
+  text-align: center;
+  line-height: 1.1;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.sld-lbl-bold {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.sld-lbl-accent {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: #f59e0b;
+}
+
+.sld-lbl-muted {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.sld-lbl-mono {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.sld-board-pill {
+  position: absolute;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--text-primary);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
 .drawer-list {
   display: flex;
   flex-direction: column;
@@ -2775,8 +2886,37 @@
   border: 1px solid var(--border-subtle);
 }
 
+.elec-dot-xfmr {
+  background-color: #475569;
+  border: 1px solid #f59e0b;
+}
+
+.elec-dot-msb {
+  background-color: #334155;
+  border: 1px solid #fbbf24;
+}
+
+.elec-dot-busbar {
+  background-color: #ea7824;
+}
+
+.elec-dot-db {
+  background-color: #3b4f6b;
+  border: 1px solid #f59e0b;
+}
+
+.elec-dot-tray {
+  background-color: #c97a20;
+}
+
+.elec-dot-led {
+  background-color: #fde68a;
+  border: 1px solid #d97706;
+}
+
 .mep-legend-hud,
-.civil-legend-hud {
+.civil-legend-hud,
+.elec-legend-hud {
   width: 210px;
 }
 
