@@ -8,7 +8,7 @@ use dioxus_native::prelude::*;
 
 use crate::rebar_detail::{
     BEAM_GOVERNING_M_ED_NEG_KNM, BEAM_GOVERNING_M_ED_POS_KNM, BEAM_GOVERNING_V_ED_KN,
-    beam_ec2_capacity_for_payload,
+    beam_ec2_capacities_for_payload,
 };
 use crate::state::{AppState, BottomDrawerTab, StudioView};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -57,12 +57,19 @@ pub fn BottomDrawer() -> Element {
         )
     };
 
-    let (m_rd_knm, v_rds_kn) = beam_ec2_capacity_for_payload(selected_beam_payload.as_ref());
-    let m_dc = if m_rd_knm > 0.0 {
-        BEAM_GOVERNING_M_ED_POS_KNM / m_rd_knm
+    let (m_rd_pos_knm, m_rd_neg_knm, v_rds_kn) =
+        beam_ec2_capacities_for_payload(selected_beam_payload.as_ref());
+    let m_pos_dc = if m_rd_pos_knm > 0.0 {
+        BEAM_GOVERNING_M_ED_POS_KNM / m_rd_pos_knm
     } else {
         0.0
     };
+    let m_neg_dc = if m_rd_neg_knm > 0.0 {
+        BEAM_GOVERNING_M_ED_NEG_KNM.abs() / m_rd_neg_knm
+    } else {
+        0.0
+    };
+    let m_dc = m_pos_dc.max(m_neg_dc);
     let v_dc = if v_rds_kn > 0.0 {
         BEAM_GOVERNING_V_ED_KN / v_rds_kn
     } else {
@@ -90,7 +97,18 @@ pub fn BottomDrawer() -> Element {
     let m_pos_label = format!("M_Ed,pos = +{BEAM_GOVERNING_M_ED_POS_KNM:.1} kN·m");
     let v_max_label = format!("V_Ed,max = +{BEAM_GOVERNING_V_ED_KN:.1} kN");
     let v_min_label = format!("V_Ed,min = -{BEAM_GOVERNING_V_ED_KN:.1} kN");
-    let v_rds_label = format!("V_Rd,s = {v_rds_kn:.1} kN");
+    let v_rds_label = format!("±V_Rd,s = ±{v_rds_kn:.1} kN");
+    let sfd_scale_max = (v_rds_kn.max(BEAM_GOVERNING_V_ED_KN) * 1.12).max(1.0);
+    let sfd_half_h = 37.0_f64;
+    let sfd_y_zero = 46.0_f64;
+    let sfd_y_cap_pos = sfd_y_zero - sfd_half_h * (v_rds_kn / sfd_scale_max);
+    let sfd_y_cap_neg = sfd_y_zero + sfd_half_h * (v_rds_kn / sfd_scale_max);
+    let sfd_y_ed_pos = sfd_y_zero - sfd_half_h * (BEAM_GOVERNING_V_ED_KN / sfd_scale_max);
+    let sfd_y_ed_neg = sfd_y_zero + sfd_half_h * (BEAM_GOVERNING_V_ED_KN / sfd_scale_max);
+    let sfd_poly_d =
+        format!("M 28 46 L 28 {sfd_y_ed_pos:.1} L 186 46 L 344 {sfd_y_ed_neg:.1} L 344 46 Z");
+    let sfd_cap_pos_lbl = format!("+V_Rd,s +{v_rds_kn:.1}");
+    let sfd_cap_neg_lbl = format!("-V_Rd,s -{v_rds_kn:.1}");
 
     let Some(tab) = active_tab else {
         return rsx! {};
@@ -221,17 +239,40 @@ pub fn BottomDrawer() -> Element {
                                         line { x1: "28", y1: "12", x2: "28", y2: "86", stroke: "#475569", stroke_width: "1" }
                                         line { x1: "186", y1: "42", x2: "186", y2: "86", stroke: "#475569", stroke_width: "0.8", stroke_dasharray: "2 2" }
                                         line { x1: "344", y1: "12", x2: "344", y2: "86", stroke: "#475569", stroke_width: "1" }
+                                        // Dashed ±V_Rd,s shear capacity envelope lines
+                                        line {
+                                            x1: "28",
+                                            y1: "{sfd_y_cap_pos:.1}",
+                                            x2: "344",
+                                            y2: "{sfd_y_cap_pos:.1}",
+                                            stroke: "#f59e0b",
+                                            stroke_width: "1.2",
+                                            stroke_dasharray: "5 3",
+                                            opacity: "0.85",
+                                        }
+                                        line {
+                                            x1: "28",
+                                            y1: "{sfd_y_cap_neg:.1}",
+                                            x2: "344",
+                                            y2: "{sfd_y_cap_neg:.1}",
+                                            stroke: "#f59e0b",
+                                            stroke_width: "1.2",
+                                            stroke_dasharray: "5 3",
+                                            opacity: "0.85",
+                                        }
                                         // Linear shear force diagram (+92.6 kN left, -92.6 kN right)
                                         path {
-                                            d: "M 28 46 L 28 14 L 186 46 L 344 78 L 344 46 Z",
+                                            d: "{sfd_poly_d}",
                                             fill: "rgba(16, 185, 129, 0.20)",
                                             stroke: "#10b981",
                                             stroke_width: "2",
                                         }
-                                        circle { cx: "28", cy: "14", r: "3.5", fill: "#10b981" }
-                                        circle { cx: "344", cy: "78", r: "3.5", fill: "#10b981" }
+                                        circle { cx: "28", cy: "{sfd_y_ed_pos:.1}", r: "3.5", fill: "#10b981" }
+                                        circle { cx: "344", cy: "{sfd_y_ed_neg:.1}", r: "3.5", fill: "#10b981" }
                                     }
                                     span { class: "drawer-axis-zero tabular-nums", "0" }
+                                    span { class: "drawer-sfd-cap-pos tabular-nums", "{sfd_cap_pos_lbl}" }
+                                    span { class: "drawer-sfd-cap-neg tabular-nums", "{sfd_cap_neg_lbl}" }
                                 }
                                 div { class: "drawer-station-ticks tabular-nums",
                                     span { "0 m" }

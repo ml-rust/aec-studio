@@ -18,6 +18,8 @@ enum ToolAction {
     OpenLibrary,
     ToggleSection,
     ToggleRebarCages,
+    SetMepSystems(bool),
+    SetCivilSite(bool),
     OpenAnalysis,
     OpenView(StudioView),
 }
@@ -406,13 +408,13 @@ const MEP_GROUPS: &[ToolGroup] = &[
                 label: "Duct",
                 icon: RibbonIcon::Duct,
                 has_flyout: true,
-                action: ToolAction::PlaceFamily("mep-chiller", "300rt"),
+                action: ToolAction::SetMepSystems(false),
             },
             ToolItem {
                 label: "Pipe",
                 icon: RibbonIcon::Pipe,
                 has_flyout: true,
-                action: ToolAction::PlaceFamily("mep-booster-pump", "duplex-15ls"),
+                action: ToolAction::SetMepSystems(false),
             },
             ToolItem {
                 label: "Conduit",
@@ -518,7 +520,7 @@ const MEP_GROUPS: &[ToolGroup] = &[
                 label: "Duct Size",
                 icon: RibbonIcon::DuctSize,
                 has_flyout: false,
-                action: ToolAction::OpenView(StudioView::CodeAudit),
+                action: ToolAction::SetMepSystems(true),
             },
         ],
     },
@@ -549,7 +551,7 @@ const CIVIL_GROUPS: &[ToolGroup] = &[
                 label: "Surface",
                 icon: RibbonIcon::Surface,
                 has_flyout: false,
-                action: ToolAction::PlaceFamily("site-broadleaf-tree", "medium-6m"),
+                action: ToolAction::SetCivilSite(false),
             },
             ToolItem {
                 label: "Pad",
@@ -631,19 +633,19 @@ const CIVIL_GROUPS: &[ToolGroup] = &[
                 label: "Cut/Fill",
                 icon: RibbonIcon::CutFill,
                 has_flyout: false,
-                action: ToolAction::OpenView(StudioView::CodeAudit),
+                action: ToolAction::SetCivilSite(true),
             },
             ToolItem {
                 label: "Storm",
                 icon: RibbonIcon::Storm,
                 has_flyout: false,
-                action: ToolAction::OpenView(StudioView::CodeAudit),
+                action: ToolAction::SetCivilSite(false),
             },
             ToolItem {
                 label: "Runoff",
                 icon: RibbonIcon::Runoff,
                 has_flyout: false,
-                action: ToolAction::OpenView(StudioView::CodeAudit),
+                action: ToolAction::SetCivilSite(false),
             },
         ],
     },
@@ -679,6 +681,8 @@ pub fn Toolstrip() -> Element {
         section_enabled,
         analysis_overlay,
         show_rebar_cages,
+        show_mep_systems,
+        show_civil_site,
         studio_view,
     ) = {
         let app = state.read();
@@ -689,6 +693,8 @@ pub fn Toolstrip() -> Element {
             app.section_enabled,
             app.analysis_overlay,
             app.show_rebar_cages,
+            app.show_mep_systems,
+            app.show_civil_site,
             app.studio_view,
         )
     };
@@ -730,6 +736,10 @@ pub fn Toolstrip() -> Element {
                                     }
                                     ToolAction::ToggleSection => section_enabled,
                                     ToolAction::ToggleRebarCages => show_rebar_cages,
+                                    ToolAction::SetMepSystems(toggle) => {
+                                        toggle && show_mep_systems
+                                    }
+                                    ToolAction::SetCivilSite(toggle) => toggle && show_civil_site,
                                     ToolAction::OpenAnalysis => {
                                         analysis_overlay
                                             && active_tool != AuthoringTool::Select
@@ -773,6 +783,24 @@ pub fn Toolstrip() -> Element {
                                                 ToolAction::ToggleRebarCages => {
                                                     app.set_studio_view(StudioView::Model3D);
                                                     app.toggle_show_rebar_cages();
+                                                }
+                                                ToolAction::SetMepSystems(toggle) => {
+                                                    app.set_studio_view(StudioView::Model3D);
+                                                    app.set_authoring_tool(AuthoringTool::Select);
+                                                    if toggle {
+                                                        app.toggle_show_mep_systems();
+                                                    } else {
+                                                        app.set_show_mep_systems(true);
+                                                    }
+                                                }
+                                                ToolAction::SetCivilSite(toggle) => {
+                                                    app.set_studio_view(StudioView::Model3D);
+                                                    app.set_authoring_tool(AuthoringTool::Select);
+                                                    if toggle {
+                                                        app.toggle_show_civil_site();
+                                                    } else {
+                                                        app.set_show_civil_site(true);
+                                                    }
                                                 }
                                                 ToolAction::OpenAnalysis => {
                                                     app.set_studio_view(StudioView::Model3D);

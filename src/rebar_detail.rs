@@ -255,6 +255,45 @@ pub fn build_member_rebar_schedule(
     }))
 }
 
+/// Computes exact Eurocode 2 singly-reinforced design flexural resistance `M_Rd` (`kN·m`,
+/// EN 1992-1-1 §3.1.7 rectangular stress block for Concrete C30/37 and B500B steel).
+#[must_use]
+fn ec2_singly_reinforced_moment_knm(
+    width_mm: f64,
+    depth_mm: f64,
+    cover_mm: f64,
+    bar_count: u32,
+    bar_dia_mm: u16,
+    link_dia_mm: u16,
+) -> f64 {
+    if !width_mm.is_finite()
+        || !depth_mm.is_finite()
+        || !cover_mm.is_finite()
+        || width_mm <= 0.0
+        || depth_mm <= 0.0
+        || bar_count == 0
+    {
+        return 0.0;
+    }
+
+    const F_CD_MPA: f64 = 0.85 * 30.0 / 1.5;
+    const F_YD_MPA: f64 = 500.0 / 1.15;
+
+    let d_bar_mm = f64::from(bar_dia_mm);
+    let d_link_mm = f64::from(link_dia_mm);
+    let eff_depth_mm = depth_mm - cover_mm - d_link_mm - 0.5 * d_bar_mm;
+    if eff_depth_mm <= 0.0 {
+        return 0.0;
+    }
+
+    let a_s_mm2 = f64::from(bar_count) * std::f64::consts::FRAC_PI_4 * d_bar_mm * d_bar_mm;
+    let stress_block_depth_mm = (a_s_mm2 * F_YD_MPA) / (F_CD_MPA * width_mm);
+    let s_eff_mm = stress_block_depth_mm.min(0.36 * eff_depth_mm);
+    let f_s_n = s_eff_mm * F_CD_MPA * width_mm;
+    let z_flex_mm = eff_depth_mm - 0.5 * s_eff_mm;
+    f_s_n * z_flex_mm * 1.0e-6
+}
+
 /// Computes exact Eurocode 2 design flexural resistance `M_Rd` (`kN·m`, EN 1992-1-1 §3.1.7
 /// rectangular stress block for Concrete C30/37 and B500B steel) and support end-zone shear
 /// link resistance `V_Rd,s` (`kN`, EN 1992-1-1 §6.2.3 with `cot(theta) = 1.0`, two-leg links).
@@ -273,35 +312,26 @@ pub fn ec2_beam_capacity_knm_kn(
     link_dia_mm: u16,
     link_spacing_end_mm: f64,
 ) -> (f64, f64) {
-    if !width_mm.is_finite()
-        || !depth_mm.is_finite()
-        || !cover_mm.is_finite()
-        || !link_spacing_end_mm.is_finite()
-        || width_mm <= 0.0
-        || depth_mm <= 0.0
-        || link_spacing_end_mm <= 0.0
-        || bottom_bar_count == 0
-    {
+    if !link_spacing_end_mm.is_finite() || link_spacing_end_mm <= 0.0 {
         return (0.0, 0.0);
     }
 
-    const F_CD_MPA: f64 = 0.85 * 30.0 / 1.5;
-    const F_YD_MPA: f64 = 500.0 / 1.15;
+    let m_rd_knm = ec2_singly_reinforced_moment_knm(
+        width_mm,
+        depth_mm,
+        cover_mm,
+        bottom_bar_count,
+        bottom_bar_dia_mm,
+        link_dia_mm,
+    );
+    if m_rd_knm <= 0.0 {
+        return (0.0, 0.0);
+    }
 
+    const F_YD_MPA: f64 = 500.0 / 1.15;
     let d_bot_mm = f64::from(bottom_bar_dia_mm);
     let d_link_mm = f64::from(link_dia_mm);
     let eff_depth_mm = depth_mm - cover_mm - d_link_mm - 0.5 * d_bot_mm;
-    if eff_depth_mm <= 0.0 {
-        return (0.0, 0.0);
-    }
-
-    let a_s_mm2 = f64::from(bottom_bar_count) * std::f64::consts::FRAC_PI_4 * d_bot_mm * d_bot_mm;
-    let stress_block_depth_mm = (a_s_mm2 * F_YD_MPA) / (F_CD_MPA * width_mm);
-    let s_eff_mm = stress_block_depth_mm.min(0.36 * eff_depth_mm);
-    let f_s_n = s_eff_mm * F_CD_MPA * width_mm;
-    let z_flex_mm = eff_depth_mm - 0.5 * s_eff_mm;
-    let m_rd_knm = f_s_n * z_flex_mm * 1.0e-6;
-
     let a_sw_mm2 = 2.0 * std::f64::consts::FRAC_PI_4 * d_link_mm * d_link_mm;
     let z_shear_mm = 0.9 * eff_depth_mm;
     let v_rds_kn = (a_sw_mm2 / link_spacing_end_mm) * z_shear_mm * F_YD_MPA * 1.0e-3;
@@ -309,12 +339,29 @@ pub fn ec2_beam_capacity_knm_kn(
     (m_rd_knm, v_rds_kn)
 }
 
-/// Computes Eurocode 2 `(M_Rd, V_Rd,s)` capacities (`kN·m`, `kN`) for the scheduled beam
-/// reinforcement (`3 B25` bottom bars, `B10 @ 200 mm` end-zone links, `c_nom = 40 mm`) using
-/// `payload`'s cross-section dimensions (`300 × 550 mm` fallback when `payload` is `None`).
+/// Computes exact Eurocode 2 hogging design flexural resistance `M_Rd,neg` (`kN·m`, EN 1992-1-1
+/// §3.1.7) from the top tension reinforcement (`top_bar_count` bars of `top_bar_dia_mm`).
 #[must_use]
-pub fn beam_ec2_capacity_for_payload(payload: Option<&NodePayload>) -> (f64, f64) {
-    let (width_mm, depth_mm) = match payload {
+pub fn ec2_beam_hogging_capacity_knm(
+    width_mm: f64,
+    depth_mm: f64,
+    cover_mm: f64,
+    top_bar_count: u32,
+    top_bar_dia_mm: u16,
+    link_dia_mm: u16,
+) -> f64 {
+    ec2_singly_reinforced_moment_knm(
+        width_mm,
+        depth_mm,
+        cover_mm,
+        top_bar_count,
+        top_bar_dia_mm,
+        link_dia_mm,
+    )
+}
+
+fn extract_beam_section_mm(payload: Option<&NodePayload>) -> (f64, f64) {
+    match payload {
         Some(NodePayload::BoxSolid { size, .. }) => {
             let w_mm = size[0].abs().min(size[1].abs()) * 1_000.0;
             let h_mm = size[2].abs() * 1_000.0;
@@ -325,16 +372,43 @@ pub fn beam_ec2_capacity_for_payload(payload: Option<&NodePayload>) -> (f64, f64
             }
         }
         _ => (300.0, 550.0),
-    };
-    ec2_beam_capacity_knm_kn(
+    }
+}
+
+/// Computes Eurocode 2 `(M_Rd,pos, M_Rd,neg, V_Rd,s)` capacities (`kN·m`, `kN·m`, `kN`) for the
+/// scheduled beam reinforcement (`3 B20` top, `3 B25` bottom, `B10 @ 200 mm` end-zone links,
+/// `c_nom = 40 mm`) using `payload`'s cross-section (`300 × 550 mm` fallback when `None`).
+#[must_use]
+pub fn beam_ec2_capacities_for_payload(payload: Option<&NodePayload>) -> (f64, f64, f64) {
+    let (width_mm, depth_mm) = extract_beam_section_mm(payload);
+    let cover_mm = f64::from(NOMINAL_COVER_MM);
+    let (m_rd_pos, v_rds) = ec2_beam_capacity_knm_kn(
         width_mm,
         depth_mm,
-        f64::from(NOMINAL_COVER_MM),
+        cover_mm,
         BEAM_BOTTOM_BAR_COUNT,
         BEAM_BOTTOM_BAR_DIA_MM,
         BEAM_LINK_DIA_MM,
         BEAM_LINK_END_SPACING_MM,
-    )
+    );
+    let m_rd_neg = ec2_beam_hogging_capacity_knm(
+        width_mm,
+        depth_mm,
+        cover_mm,
+        BEAM_TOP_BAR_COUNT,
+        BEAM_TOP_BAR_DIA_MM,
+        BEAM_LINK_DIA_MM,
+    );
+    (m_rd_pos, m_rd_neg, v_rds)
+}
+
+/// Computes Eurocode 2 `(M_Rd, V_Rd,s)` capacities (`kN·m`, `kN`) for the scheduled beam
+/// reinforcement (`3 B25` bottom bars, `B10 @ 200 mm` end-zone links, `c_nom = 40 mm`) using
+/// `payload`'s cross-section dimensions (`300 × 550 mm` fallback when `payload` is `None`).
+#[must_use]
+pub fn beam_ec2_capacity_for_payload(payload: Option<&NodePayload>) -> (f64, f64) {
+    let (m_rd_pos, _, v_rds) = beam_ec2_capacities_for_payload(payload);
+    (m_rd_pos, v_rds)
 }
 
 /// Transforms a member-local `[x, y, z]` coordinate from [`RebarCage3D`] into world meters.
@@ -458,9 +532,17 @@ mod tests {
             .values()
             .find(|n| n.name == "Beam B-201")
             .ok_or_else(|| AppError::InvalidInput("missing Beam B-201".to_owned()))?;
-        let (b201_m_rd, b201_v_rds) = beam_ec2_capacity_for_payload(Some(&b201.payload));
+        let (b201_m_rd, b201_m_rd_neg, b201_v_rds) =
+            beam_ec2_capacities_for_payload(Some(&b201.payload));
         assert!((b201_m_rd - m_rd_knm).abs() < 1.0e-9);
         assert!((b201_v_rds - v_rds_kn).abs() < 1.0e-9);
+        assert!(
+            (b201_m_rd_neg - 184.327).abs() < 0.05,
+            "expected hogging M_Rd,neg ≈ 184.3 kN·m, got {b201_m_rd_neg}"
+        );
+        let m_neg_dc = BEAM_GOVERNING_M_ED_NEG_KNM.abs() / b201_m_rd_neg;
+        assert_eq!(format!("{b201_m_rd_neg:.1}"), "184.3");
+        assert_eq!(format!("{m_neg_dc:.2}"), "0.35");
         Ok(())
     }
 

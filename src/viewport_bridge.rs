@@ -15,7 +15,9 @@ use peniko::{Blob, Color, Fill, ImageAlphaType, ImageBrush, ImageData, ImageForm
 use wgpu_context::DeviceHandle;
 
 use crate::authoring::AuthoringTool;
+use crate::civil_detail::{CivilSurfaceKind, meridian_civil_site};
 use crate::gpu_compositor::GpuCompositor;
+use crate::mep_detail::{MepElementKind, meridian_mep_system};
 use crate::rebar_detail::{
     MemberRebarSchedule, build_member_rebar_schedule, cage_point_to_world,
     should_render_cage_for_node,
@@ -67,6 +69,10 @@ pub struct ViewportSnapshot {
     pub analysis_overlay: bool,
     /// Whether live 3D rebar cages and X-ray concrete shells are active.
     pub show_rebar_cages: bool,
+    /// Whether live 3D MEP ductwork, chilled water piping, and fire risers are active.
+    pub show_mep_systems: bool,
+    /// Whether live 3D civil TIN terrain, road corridor, and OSD pond are active.
+    pub show_civil_site: bool,
     /// Active UI color theme driving viewport backdrop and grid palette.
     pub theme: ThemeMode,
     /// Active authoring tool (used for live 3D ghost solid preview).
@@ -104,6 +110,8 @@ impl ViewportSnapshot {
             section_enabled: state.section_enabled,
             analysis_overlay: state.analysis_overlay,
             show_rebar_cages: state.show_rebar_cages,
+            show_mep_systems: state.show_mep_systems,
+            show_civil_site: state.show_civil_site,
             theme: state.theme,
             active_tool: state.authoring.active_tool,
             pending_start: state.authoring.pending_start,
@@ -166,6 +174,8 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &AppState) {
             || guard.latest.overlay_revision != state.overlay_revision
             || guard.latest.theme != state.theme
             || guard.latest.show_rebar_cages != state.show_rebar_cages
+            || guard.latest.show_mep_systems != state.show_mep_systems
+            || guard.latest.show_civil_site != state.show_civil_site
             || guard.latest.analysis_overlay != state.analysis_overlay
             || guard.latest.active_tool != state.authoring.active_tool
             || guard.latest.pending_start != state.authoring.pending_start
@@ -205,6 +215,7 @@ enum RebarXrayRole {
     Opaque,
     FrameMember,
     SuspendedSlab,
+    CoreWall,
 }
 
 /// Tessellated CPU scene buffers cached across camera and overlay updates keyed on
@@ -1829,7 +1840,9 @@ fn rasterize_cpu_scene(
     let fill_dir = normalize3_f32([-0.58, 0.48, 0.42]);
 
     // Ground contact shadow beneath the building footprint (`0..18m x 0..12m`) before solids.
-    draw_ground_contact_shadow(&mut color_buf, w_usize, h_usize, &vp, snap.theme);
+    if !snap.show_civil_site {
+        draw_ground_contact_shadow(&mut color_buf, w_usize, h_usize, &vp, snap.theme);
+    }
 
     let ctx = RasterContext {
         width: w_usize,
@@ -1846,6 +1859,12 @@ fn rasterize_cpu_scene(
         instance_colors: &instance_colors,
         instance_fea_profiles: &scene.instance_fea_profiles,
     };
+
+    if snap.show_civil_site {
+        draw_civil_site_3d(&ctx, &mut color_buf, &mut depth_buf);
+    }
+
+    let xray_active = snap.show_rebar_cages || snap.show_mep_systems;
 
     for tri in scene.indices.as_chunks::<3>().0 {
         let (Ok(i0), Ok(i1), Ok(i2)) = (
@@ -1872,13 +1891,15 @@ fn rasterize_cpu_scene(
         if v0.state == OverlayState::Added as u32 && ctx.render_mode != RenderMode::DiffOverlay {
             continue;
         }
-        if snap.show_rebar_cages
-            && scene
-                .instance_xray_roles
-                .get(v0.inst_idx)
-                .copied()
-                .unwrap_or(RebarXrayRole::Opaque)
-                != RebarXrayRole::Opaque
+        if xray_active
+            && is_role_xray_for_mode(
+                scene
+                    .instance_xray_roles
+                    .get(v0.inst_idx)
+                    .copied()
+                    .unwrap_or(RebarXrayRole::Opaque),
+                snap,
+            )
         {
             continue;
         }
@@ -1934,34 +1955,40 @@ fn rasterize_cpu_scene(
         }
     }
 
-    let edge_depth_buf = if snap.show_rebar_cages {
+    let edge_depth_buf = if xray_active {
         let opaque_depth = depth_buf.clone();
-        let mut active_cages = scene.rebar_cages.clone();
-        for &sel_id in &snap.selected {
-            if !active_cages.iter().any(|c| c.node_id == sel_id)
-                && let Some(node) = snap.snapshot.nodes.get(&sel_id)
-                && let Ok(Some(extra)) = build_member_rebar_schedule(node)
-            {
-                active_cages.push(extra);
+        if snap.show_rebar_cages {
+            let mut active_cages = scene.rebar_cages.clone();
+            for &sel_id in &snap.selected {
+                if !active_cages.iter().any(|c| c.node_id == sel_id)
+                    && let Some(node) = snap.snapshot.nodes.get(&sel_id)
+                    && let Ok(Some(extra)) = build_member_rebar_schedule(node)
+                {
+                    active_cages.push(extra);
+                }
             }
+            draw_rebar_cages_3d(
+                &active_cages,
+                &mut color_buf,
+                &mut depth_buf,
+                w_usize,
+                h_usize,
+                &vp,
+                &section_planes,
+                snap.section_enabled,
+                snap.theme,
+            );
         }
-        draw_rebar_cages_3d(
-            &active_cages,
-            &mut color_buf,
-            &mut depth_buf,
-            w_usize,
-            h_usize,
-            &vp,
-            &section_planes,
-            snap.section_enabled,
-            snap.theme,
-        );
+        if snap.show_mep_systems {
+            draw_mep_systems_3d(&ctx, &mut color_buf, &mut depth_buf);
+        }
         rasterize_xray_concrete_shells(
             &ctx,
             scene,
             &instance_states,
             &opaque_depth,
             &mut color_buf,
+            snap.show_mep_systems,
         );
         Some(opaque_depth)
     } else {
@@ -1970,7 +1997,7 @@ fn rasterize_cpu_scene(
 
     // Crisp 1px silhouette & structural edge outlines (Revit/Tekla shaded-with-edges style) plus
     // bright selection outlines (especially critical in FEA Analysis contour and Rebar modes).
-    if matches!(snap.render_mode, RenderMode::PbrLite | RenderMode::Clay) || snap.show_rebar_cages {
+    if matches!(snap.render_mode, RenderMode::PbrLite | RenderMode::Clay) || xray_active {
         let base_edge_rgba = match snap.theme {
             ThemeMode::Light => [51_u8, 65, 85, 196], // crisp dark-slate #334155
             ThemeMode::Dark => [18_u8, 26, 38, 210],  // crisp structural crease #121a26
@@ -2010,7 +2037,7 @@ fn rasterize_cpu_scene(
             {
                 selected_edges.push((pa, pb));
             } else {
-                let edge_rgba = if snap.show_rebar_cages {
+                let edge_rgba = if xray_active {
                     match scene
                         .instance_xray_roles
                         .get(inst_idx)
@@ -2018,7 +2045,9 @@ fn rasterize_cpu_scene(
                         .unwrap_or(RebarXrayRole::Opaque)
                     {
                         RebarXrayRole::Opaque => base_edge_rgba,
-                        RebarXrayRole::FrameMember => xray_frame_edge_rgba,
+                        RebarXrayRole::FrameMember | RebarXrayRole::CoreWall => {
+                            xray_frame_edge_rgba
+                        }
                         RebarXrayRole::SuspendedSlab => xray_slab_edge_rgba,
                     }
                 } else {
@@ -2105,14 +2134,16 @@ fn rasterize_cpu_scene(
     // Translucent cyan/blue 3D ghost solid preview for interactive beam/wall/family authoring.
     draw_authoring_ghost_solid(snap, &mut color_buf, &depth_buf, w_usize, h_usize, &vp);
 
-    draw_floor_grid(
-        &mut color_buf,
-        &mut depth_buf,
-        w_usize,
-        h_usize,
-        &vp,
-        snap.theme,
-    );
+    if !snap.show_civil_site {
+        draw_floor_grid(
+            &mut color_buf,
+            &mut depth_buf,
+            w_usize,
+            h_usize,
+            &vp,
+            snap.theme,
+        );
+    }
 
     if snap.analysis_overlay {
         draw_fea_support_symbols(
@@ -3218,10 +3249,38 @@ fn draw_selected_outline_3d(
     }
 }
 
-/// Draws a crisp depth-tested 1px structural edge line in world space with a tiny depth bias
-/// so front-facing member boundaries stay sharp without z-fighting.
 #[allow(clippy::too_many_arguments)]
 fn draw_edge_line_3d(
+    color_buf: &mut [u8],
+    depth_buf: &[f32],
+    width: usize,
+    height: usize,
+    vp: &[[f32; 4]; 4],
+    a: [f32; 3],
+    b: [f32; 3],
+    rgba: [u8; 4],
+    section_planes: &[[f32; 4]; 6],
+    section_enabled: bool,
+) {
+    draw_edge_line_3d_styled(
+        color_buf,
+        depth_buf,
+        width,
+        height,
+        vp,
+        a,
+        b,
+        rgba,
+        section_planes,
+        section_enabled,
+        false,
+    );
+}
+
+/// Draws a crisp depth-tested 1px or 2px structural/contour line in world space with a tiny depth
+/// bias so front-facing boundaries stay sharp without z-fighting.
+#[allow(clippy::too_many_arguments)]
+fn draw_edge_line_3d_styled(
     color_buf: &mut [u8],
     depth_buf: &[f32],
     width: usize,
@@ -3232,6 +3291,7 @@ fn draw_edge_line_3d(
     rgba: [u8; 4],
     section_planes: &[[f32; 4]; 6],
     section_enabled: bool,
+    thick: bool,
 ) {
     if section_enabled {
         for plane in section_planes {
@@ -3339,7 +3399,47 @@ fn draw_edge_line_3d(
             color_buf[out_off + 2] =
                 (f32::from(rgba[2]) * alpha + f32::from(color_buf[out_off + 2]) * inv_alpha) as u8;
             color_buf[out_off + 3] = 255;
+            if thick {
+                let neighbor = if dx.abs() >= dy.abs() && py + 1 < height {
+                    Some((py + 1) * width + px)
+                } else if dy.abs() > dx.abs() && px + 1 < width {
+                    Some(py * width + px + 1)
+                } else {
+                    None
+                };
+                if let Some(n_idx) = neighbor
+                    && z <= depth_buf[n_idx] + depth_bias
+                {
+                    let n_off = n_idx * 4;
+                    color_buf[n_off] = (f32::from(rgba[0]) * alpha
+                        + f32::from(color_buf[n_off]) * inv_alpha)
+                        as u8;
+                    color_buf[n_off + 1] = (f32::from(rgba[1]) * alpha
+                        + f32::from(color_buf[n_off + 1]) * inv_alpha)
+                        as u8;
+                    color_buf[n_off + 2] = (f32::from(rgba[2]) * alpha
+                        + f32::from(color_buf[n_off + 2]) * inv_alpha)
+                        as u8;
+                    color_buf[n_off + 3] = 255;
+                }
+            }
         }
+    }
+}
+
+fn is_role_xray_for_mode(role: RebarXrayRole, snap: &ViewportSnapshot) -> bool {
+    if snap.show_rebar_cages {
+        matches!(
+            role,
+            RebarXrayRole::FrameMember | RebarXrayRole::SuspendedSlab
+        )
+    } else if snap.show_mep_systems {
+        matches!(
+            role,
+            RebarXrayRole::FrameMember | RebarXrayRole::SuspendedSlab | RebarXrayRole::CoreWall
+        )
+    } else {
+        false
     }
 }
 
@@ -3355,6 +3455,8 @@ fn classify_rebar_xray_role(snapshot: &PigSnapshot, node_id: NodeId) -> RebarXra
         RebarXrayRole::FrameMember
     } else if (lower.contains("slab") || lower.contains("roof")) && !lower.contains("level 01") {
         RebarXrayRole::SuspendedSlab
+    } else if lower.contains("wall") {
+        RebarXrayRole::CoreWall
     } else {
         RebarXrayRole::Opaque
     }
@@ -3603,6 +3705,7 @@ fn rasterize_xray_concrete_shells(
     instance_states: &[i32],
     opaque_depth: &[f32],
     color_buf: &mut [u8],
+    mep_mode: bool,
 ) {
     let mut frame_depth = opaque_depth.to_vec();
     let mut slab_depth = opaque_depth.to_vec();
@@ -3638,7 +3741,7 @@ fn rasterize_xray_concrete_shells(
             .get(v0.inst_idx)
             .copied()
             .unwrap_or(RebarXrayRole::Opaque);
-        if role == RebarXrayRole::Opaque {
+        if role == RebarXrayRole::Opaque || (role == RebarXrayRole::CoreWall && !mep_mode) {
             continue;
         }
         let (Some(v1), Some(v2)) = (
@@ -3694,6 +3797,13 @@ fn rasterize_xray_concrete_shells(
                     (ThemeMode::Light, false) => 0.17_f32,
                 };
                 (col, alpha, &mut frame_depth)
+            }
+            RebarXrayRole::CoreWall => {
+                let col = match ctx.theme {
+                    ThemeMode::Dark => [112.0_f32, 138.0, 174.0],
+                    ThemeMode::Light => [120.0_f32, 142.0, 168.0],
+                };
+                (col, 0.065_f32, &mut slab_depth)
             }
             RebarXrayRole::SuspendedSlab => {
                 let col = match ctx.theme {
@@ -3828,6 +3938,481 @@ fn rasterize_xray_concrete_shells(
                 }
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_world_tri_shaded<F>(
+    ctx: &RasterContext<'_>,
+    pts: [[f32; 3]; 3],
+    nrm_in: [f32; 3],
+    spec_strength: f32,
+    spec_power: f32,
+    color_fn: F,
+    color_buf: &mut [u8],
+    depth_buf: &mut [f32],
+) where
+    F: Fn([f32; 3]) -> [f32; 3],
+{
+    rasterize_world_tri_shaded_alpha(
+        ctx,
+        pts,
+        nrm_in,
+        spec_strength,
+        spec_power,
+        1.0,
+        color_fn,
+        color_buf,
+        depth_buf,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_world_tri_shaded_alpha<F>(
+    ctx: &RasterContext<'_>,
+    pts: [[f32; 3]; 3],
+    nrm_in: [f32; 3],
+    spec_strength: f32,
+    spec_power: f32,
+    alpha: f32,
+    color_fn: F,
+    color_buf: &mut [u8],
+    depth_buf: &mut [f32],
+) where
+    F: Fn([f32; 3]) -> [f32; 3],
+{
+    let n_unit = normalize3_f32(nrm_in);
+    let make_v = |p: [f32; 3]| ClipVertex {
+        clip: mul_mat4_vec4(&ctx.vp, [p[0], p[1], p[2], 1.0]),
+        world_pos: p,
+        world_nrm: n_unit,
+        state: 0,
+        inst_idx: 0,
+    };
+    let mut clipped = [
+        make_v(pts[0]),
+        make_v(pts[1]),
+        make_v(pts[2]),
+        make_v(pts[0]),
+    ];
+    let count = clip_triangle_near(&mut clipped);
+    if count < 3 {
+        return;
+    }
+
+    let wf = ctx.width as f32;
+    let hf = ctx.height as f32;
+    let tris = if count == 4 {
+        [
+            (clipped[0], clipped[1], clipped[2]),
+            (clipped[0], clipped[2], clipped[3]),
+        ]
+    } else {
+        [
+            (clipped[0], clipped[1], clipped[2]),
+            (clipped[0], clipped[1], clipped[2]),
+        ]
+    };
+    let tri_count = if count == 4 { 2 } else { 1 };
+
+    for &(v0, v1, v2) in &tris[..tri_count] {
+        if v0.clip[3] <= 1e-5 || v1.clip[3] <= 1e-5 || v2.clip[3] <= 1e-5 {
+            continue;
+        }
+        let iw0 = 1.0 / v0.clip[3];
+        let iw1 = 1.0 / v1.clip[3];
+        let iw2 = 1.0 / v2.clip[3];
+        let s0 = [
+            (v0.clip[0] * iw0 * 0.5 + 0.5) * wf,
+            (0.5 - v0.clip[1] * iw0 * 0.5) * hf,
+            v0.clip[2] * iw0,
+        ];
+        let s1 = [
+            (v1.clip[0] * iw1 * 0.5 + 0.5) * wf,
+            (0.5 - v1.clip[1] * iw1 * 0.5) * hf,
+            v1.clip[2] * iw1,
+        ];
+        let s2 = [
+            (v2.clip[0] * iw2 * 0.5 + 0.5) * wf,
+            (0.5 - v2.clip[1] * iw2 * 0.5) * hf,
+            v2.clip[2] * iw2,
+        ];
+        let area2 = edge_fn(s0, s1, s2[0], s2[1]);
+        if !area2.is_finite() || area2.abs() < 1e-3 {
+            continue;
+        }
+        let is_front = area2 > 0.0;
+        let inv_area2 = 1.0 / area2;
+
+        let min_x = s0[0].min(s1[0]).min(s2[0]).floor().max(0.0) as usize;
+        let max_x =
+            (s0[0].max(s1[0]).max(s2[0]).ceil().min(wf - 1.0).max(0.0) as usize).min(ctx.width - 1);
+        let min_y = s0[1].min(s1[1]).min(s2[1]).floor().max(0.0) as usize;
+        let max_y = (s0[1].max(s1[1]).max(s2[1]).ceil().min(hf - 1.0).max(0.0) as usize)
+            .min(ctx.height - 1);
+        if min_x > max_x || min_y > max_y {
+            continue;
+        }
+
+        let mut nrm = n_unit;
+        if !is_front {
+            nrm = [-nrm[0], -nrm[1], -nrm[2]];
+        }
+        let ndotl = dot3_f32(nrm, ctx.light_dir).max(0.0);
+        let fill_ndotl = dot3_f32(nrm, ctx.fill_dir).max(0.0);
+        let sky_factor = (0.5 + 0.5 * nrm[2]).clamp(0.0, 1.0);
+        let (sky_col, ground_col, key_weight, fill_weight) = match ctx.theme {
+            ThemeMode::Light => (
+                [0.44_f32, 0.47, 0.52],
+                [0.24_f32, 0.23, 0.21],
+                0.56_f32,
+                0.20_f32,
+            ),
+            ThemeMode::Dark => (
+                [0.38_f32, 0.42, 0.50],
+                [0.16_f32, 0.18, 0.22],
+                0.62_f32,
+                0.24_f32,
+            ),
+        };
+        let hemi_rgb = mix3(ground_col, sky_col, sky_factor);
+        let light_rgb = [
+            (hemi_rgb[0] + key_weight * ndotl * 1.03 + fill_weight * fill_ndotl * 0.84).min(1.16),
+            (hemi_rgb[1] + key_weight * ndotl * 1.00 + fill_weight * fill_ndotl * 0.92).min(1.16),
+            (hemi_rgb[2] + key_weight * ndotl * 0.95 + fill_weight * fill_ndotl * 1.04).min(1.16),
+        ];
+
+        for py in min_y..=max_y {
+            let fy = py as f32 + 0.5;
+            let row_off = py * ctx.width;
+            for px in min_x..=max_x {
+                let fx = px as f32 + 0.5;
+                let b0 = edge_fn(s1, s2, fx, fy) * inv_area2;
+                let b1 = edge_fn(s2, s0, fx, fy) * inv_area2;
+                let b2 = edge_fn(s0, s1, fx, fy) * inv_area2;
+                if b0 < -1e-5 || b1 < -1e-5 || b2 < -1e-5 {
+                    continue;
+                }
+                let w_interp = b0 * iw0 + b1 * iw1 + b2 * iw2;
+                if w_interp <= 1e-7 {
+                    continue;
+                }
+                let z = b0 * s0[2] + b1 * s1[2] + b2 * s2[2];
+                if !(0.0..=1.0).contains(&z) {
+                    continue;
+                }
+                let idx = row_off + px;
+                if z >= depth_buf[idx] {
+                    continue;
+                }
+
+                let pw0 = b0 * iw0 / w_interp;
+                let pw1 = b1 * iw1 / w_interp;
+                let pw2 = b2 * iw2 / w_interp;
+                let world_pos = [
+                    v0.world_pos[0] * pw0 + v1.world_pos[0] * pw1 + v2.world_pos[0] * pw2,
+                    v0.world_pos[1] * pw0 + v1.world_pos[1] * pw1 + v2.world_pos[1] * pw2,
+                    v0.world_pos[2] * pw0 + v1.world_pos[2] * pw1 + v2.world_pos[2] * pw2,
+                ];
+                if ctx.section_enabled
+                    && ctx.section_planes.iter().any(|p| {
+                        p[0] * world_pos[0] + p[1] * world_pos[1] + p[2] * world_pos[2] + p[3] < 0.0
+                    })
+                {
+                    continue;
+                }
+
+                let base_rgb = color_fn(world_pos);
+                let spec = if spec_strength > 0.0 {
+                    let view_dir = normalize3_f32([
+                        ctx.eye[0] - world_pos[0],
+                        ctx.eye[1] - world_pos[1],
+                        ctx.eye[2] - world_pos[2],
+                    ]);
+                    let half_vec = normalize3_f32([
+                        ctx.light_dir[0] + view_dir[0],
+                        ctx.light_dir[1] + view_dir[1],
+                        ctx.light_dir[2] + view_dir[2],
+                    ]);
+                    dot3_f32(nrm, half_vec).max(0.0).powf(spec_power) * spec_strength
+                } else {
+                    0.0
+                };
+
+                let out_off = idx * 4;
+                if alpha >= 0.999 {
+                    depth_buf[idx] = z;
+                    color_buf[out_off] = to_u8_channel(base_rgb[0] * light_rgb[0] + spec);
+                    color_buf[out_off + 1] = to_u8_channel(base_rgb[1] * light_rgb[1] + spec);
+                    color_buf[out_off + 2] = to_u8_channel(base_rgb[2] * light_rgb[2] + spec);
+                    color_buf[out_off + 3] = 255;
+                } else {
+                    let sr = (base_rgb[0] * light_rgb[0] + spec).clamp(0.0, 1.0);
+                    let sg = (base_rgb[1] * light_rgb[1] + spec).clamp(0.0, 1.0);
+                    let sb = (base_rgb[2] * light_rgb[2] + spec).clamp(0.0, 1.0);
+                    let inv = 1.0 - alpha;
+                    color_buf[out_off] =
+                        to_u8_channel(sr * alpha + f32::from(color_buf[out_off]) / 255.0 * inv);
+                    color_buf[out_off + 1] =
+                        to_u8_channel(sg * alpha + f32::from(color_buf[out_off + 1]) / 255.0 * inv);
+                    color_buf[out_off + 2] =
+                        to_u8_channel(sb * alpha + f32::from(color_buf[out_off + 2]) / 255.0 * inv);
+                    color_buf[out_off + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
+fn mep_element_color(kind: MepElementKind, theme: ThemeMode) -> [f32; 3] {
+    match (kind, theme) {
+        (MepElementKind::AhuUnit, ThemeMode::Dark) => [0.580, 0.650, 0.735],
+        (MepElementKind::AhuUnit, ThemeMode::Light) => [0.640, 0.700, 0.775],
+        (MepElementKind::AhuLouver, _) => [0.220, 0.270, 0.340],
+        (MepElementKind::SupplyShaft | MepElementKind::SupplyTrunk, ThemeMode::Dark) => {
+            [0.260, 0.775, 0.960]
+        }
+        (MepElementKind::SupplyShaft | MepElementKind::SupplyTrunk, ThemeMode::Light) => {
+            [0.115, 0.590, 0.855]
+        }
+        (MepElementKind::SupplyBranch, ThemeMode::Dark) => [0.400, 0.840, 0.980],
+        (MepElementKind::SupplyBranch, ThemeMode::Light) => [0.210, 0.675, 0.905],
+        (MepElementKind::SupplyDiffuser, ThemeMode::Dark) => [0.940, 0.985, 1.000],
+        (MepElementKind::SupplyDiffuser, ThemeMode::Light) => [0.960, 0.985, 1.000],
+        (MepElementKind::SupplyDiffuserLouver, ThemeMode::Dark) => [0.050, 0.860, 0.820],
+        (MepElementKind::SupplyDiffuserLouver, ThemeMode::Light) => [0.040, 0.660, 0.710],
+        (MepElementKind::ChwSupplyPipe, _) => [0.145, 0.390, 0.925],
+        (MepElementKind::ChwReturnPipe, _) => [0.050, 0.710, 0.675],
+        (MepElementKind::FireRiserPipe, _) => [0.880, 0.165, 0.185],
+    }
+}
+
+/// Renders color-coded 3D HVAC ductwork, rooftop AHU, ceiling diffusers, chilled water pipes,
+/// and fire risers with metallic Phong shading and crisp duct outlines.
+fn draw_mep_systems_3d(ctx: &RasterContext<'_>, color_buf: &mut [u8], depth_buf: &mut [f32]) {
+    let Ok(report) = meridian_mep_system() else {
+        return;
+    };
+
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut indices = Vec::new();
+    let mut vertex_instance = Vec::new();
+    let mut inst_kinds: Vec<MepElementKind> = Vec::new();
+
+    {
+        let mut buffers = MeshBuffers {
+            positions: &mut positions,
+            normals: &mut normals,
+            indices: &mut indices,
+            vertex_instance: &mut vertex_instance,
+        };
+        for seg in &report.boxes {
+            let inst_idx = inst_kinds.len() as i32;
+            inst_kinds.push(seg.kind);
+            buffers.push_box(
+                seg.origin.map(|v| v as f32),
+                seg.size.map(|v| v as f32),
+                inst_idx,
+            );
+        }
+    }
+
+    let mut identity_transforms = Vec::with_capacity(inst_kinds.len() * 16);
+    for _ in 0..inst_kinds.len() {
+        identity_transforms.extend_from_slice(&[
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]);
+    }
+    let duct_edges =
+        extract_feature_edges(&positions, &indices, &vertex_instance, &identity_transforms);
+
+    {
+        let mut buffers = MeshBuffers {
+            positions: &mut positions,
+            normals: &mut normals,
+            indices: &mut indices,
+            vertex_instance: &mut vertex_instance,
+        };
+        for pipe in &report.pipes {
+            let inst_idx = inst_kinds.len() as i32;
+            inst_kinds.push(pipe.kind);
+            let a = pipe.start.map(|v| v as f32);
+            let b = pipe.end.map(|v| v as f32);
+            let r = (pipe.outer_diameter_m * 0.5) as f32;
+            buffers.push_tapered_limb(a, b, r, r, 12, inst_idx);
+            buffers.push_geodesic_ellipsoid(a, [r, r, r], 1, inst_idx);
+            buffers.push_geodesic_ellipsoid(b, [r, r, r], 1, inst_idx);
+        }
+    }
+
+    for tri in indices.as_chunks::<3>().0 {
+        let (Ok(i0), Ok(i1), Ok(i2)) = (
+            usize::try_from(tri[0]),
+            usize::try_from(tri[1]),
+            usize::try_from(tri[2]),
+        ) else {
+            continue;
+        };
+        let inst_idx = usize::try_from(vertex_instance[i0]).unwrap_or(0);
+        let kind = inst_kinds
+            .get(inst_idx)
+            .copied()
+            .unwrap_or(MepElementKind::SupplyTrunk);
+        let base_col = mep_element_color(kind, ctx.theme);
+        let pts = [
+            [
+                positions[i0 * 3],
+                positions[i0 * 3 + 1],
+                positions[i0 * 3 + 2],
+            ],
+            [
+                positions[i1 * 3],
+                positions[i1 * 3 + 1],
+                positions[i1 * 3 + 2],
+            ],
+            [
+                positions[i2 * 3],
+                positions[i2 * 3 + 1],
+                positions[i2 * 3 + 2],
+            ],
+        ];
+        let nrm = [normals[i0 * 3], normals[i0 * 3 + 1], normals[i0 * 3 + 2]];
+        rasterize_world_tri_shaded(
+            ctx,
+            pts,
+            nrm,
+            0.24,
+            28.0,
+            |_| base_col,
+            color_buf,
+            depth_buf,
+        );
+    }
+
+    let edge_rgba = match ctx.theme {
+        ThemeMode::Dark => [12_u8, 30, 48, 200],
+        ThemeMode::Light => [15_u8, 38, 62, 185],
+    };
+    for (a, b, _) in duct_edges {
+        draw_edge_line_3d(
+            color_buf,
+            depth_buf,
+            ctx.width,
+            ctx.height,
+            &ctx.vp,
+            a,
+            b,
+            edge_rgba,
+            &ctx.section_planes,
+            ctx.section_enabled,
+        );
+    }
+}
+
+fn hypsometric_terrain_color(z_m: f32, theme: ThemeMode) -> [f32; 3] {
+    if z_m <= -0.14 {
+        let t = ((z_m + 1.60) / 1.46).clamp(0.0, 1.0);
+        mix3([0.230, 0.370, 0.275], [0.385, 0.515, 0.375], t)
+    } else if z_m <= 0.12 {
+        match theme {
+            ThemeMode::Dark => [0.530, 0.605, 0.445],
+            ThemeMode::Light => [0.565, 0.640, 0.480],
+        }
+    } else if z_m <= 1.60 {
+        let t = ((z_m - 0.12) / 1.48).clamp(0.0, 1.0);
+        mix3([0.390, 0.555, 0.335], [0.520, 0.635, 0.365], t)
+    } else {
+        let t = ((z_m - 1.60) / 1.60).clamp(0.0, 1.0);
+        mix3([0.520, 0.635, 0.365], [0.665, 0.695, 0.415], t)
+    }
+}
+
+/// Renders the hypsometric TIN terrain, `0.5 m` contours, curved asphalt road corridor, and
+/// recessed OSD stormwater detention pond with blue water surface.
+fn draw_civil_site_3d(ctx: &RasterContext<'_>, color_buf: &mut [u8], depth_buf: &mut [f32]) {
+    let Ok(site) = meridian_civil_site() else {
+        return;
+    };
+
+    for tri in &site.triangles {
+        if tri.kind == CivilSurfaceKind::OsdWater {
+            continue;
+        }
+        let (spec_strength, spec_power) = match tri.kind {
+            CivilSurfaceKind::RoadAsphalt => (0.08_f32, 16.0_f32),
+            _ => (0.04_f32, 12.0_f32),
+        };
+        let kind = tri.kind;
+        rasterize_world_tri_shaded(
+            ctx,
+            tri.pts,
+            tri.normal,
+            spec_strength,
+            spec_power,
+            |wp| match kind {
+                CivilSurfaceKind::Terrain => hypsometric_terrain_color(wp[2], ctx.theme),
+                CivilSurfaceKind::RoadAsphalt => match ctx.theme {
+                    ThemeMode::Dark => [0.165, 0.180, 0.205],
+                    ThemeMode::Light => [0.210, 0.225, 0.255],
+                },
+                CivilSurfaceKind::RoadCurb => [0.775, 0.795, 0.820],
+                CivilSurfaceKind::RoadMarkingYellow => [0.960, 0.775, 0.125],
+                CivilSurfaceKind::RoadMarkingWhite => [0.935, 0.955, 0.975],
+                CivilSurfaceKind::OsdHeadwall => [0.680, 0.715, 0.755],
+                CivilSurfaceKind::OsdWater => [0.115, 0.495, 0.840],
+            },
+            color_buf,
+            depth_buf,
+        );
+    }
+
+    // Crisp 0.5 m intermediate (light-tan 1px) & 1.0 m major (warm amber/cream 2px) contour lines.
+    let minor_contour_rgba = match ctx.theme {
+        ThemeMode::Dark => [234_u8, 216, 172, 178],
+        ThemeMode::Light => [240_u8, 224, 182, 175],
+    };
+    let major_contour_rgba = match ctx.theme {
+        ThemeMode::Dark => [252_u8, 224, 148, 238],
+        ThemeMode::Light => [250_u8, 218, 136, 238],
+    };
+    for seg in &site.contours {
+        let rgba = if seg.is_major {
+            major_contour_rgba
+        } else {
+            minor_contour_rgba
+        };
+        draw_edge_line_3d_styled(
+            color_buf,
+            depth_buf,
+            ctx.width,
+            ctx.height,
+            &ctx.vp,
+            seg.a,
+            seg.b,
+            rgba,
+            &ctx.section_planes,
+            ctx.section_enabled,
+            seg.is_major,
+        );
+    }
+
+    // Translucent stormwater detention water surface so submerged bank contours remain faintly legible.
+    for tri in &site.triangles {
+        if tri.kind != CivilSurfaceKind::OsdWater {
+            continue;
+        }
+        rasterize_world_tri_shaded_alpha(
+            ctx,
+            tri.pts,
+            tri.normal,
+            0.36,
+            36.0,
+            0.72,
+            |_| [0.115, 0.495, 0.840],
+            color_buf,
+            depth_buf,
+        );
     }
 }
 
@@ -5098,6 +5683,32 @@ mod tests {
         let fea_rgba = render_cpu_rgba8(&fea_snap, 320, 200)
             .ok_or_else(|| AppError::InvalidInput("fea cpu render returned None".to_owned()))?;
         assert_ne!(baseline_rgba, fea_rgba);
+
+        // 3. MEP Systems overlay is mutually exclusive and renders ducts/pipes with X-ray frame.
+        state.set_show_mep_systems(true);
+        assert!(state.show_mep_systems);
+        assert!(!state.analysis_overlay);
+        assert!(!state.show_rebar_cages);
+        assert!(!state.show_civil_site);
+        let mep_snap = ViewportSnapshot::from_state(&state);
+        assert!(mep_snap.show_mep_systems);
+        let mep_rgba = render_cpu_rgba8(&mep_snap, 320, 200)
+            .ok_or_else(|| AppError::InvalidInput("mep cpu render returned None".to_owned()))?;
+        assert_ne!(baseline_rgba, mep_rgba);
+        assert_ne!(fea_rgba, mep_rgba);
+
+        // 4. Civil Site overlay is mutually exclusive and renders TIN terrain, road, and OSD pond.
+        state.set_show_civil_site(true);
+        assert!(state.show_civil_site);
+        assert!(!state.show_mep_systems);
+        assert!(!state.analysis_overlay);
+        assert!(!state.show_rebar_cages);
+        let civil_snap = ViewportSnapshot::from_state(&state);
+        assert!(civil_snap.show_civil_site);
+        let civil_rgba = render_cpu_rgba8(&civil_snap, 320, 200)
+            .ok_or_else(|| AppError::InvalidInput("civil cpu render returned None".to_owned()))?;
+        assert_ne!(baseline_rgba, civil_rgba);
+        assert_ne!(mep_rgba, civil_rgba);
         Ok(())
     }
 }

@@ -58,6 +58,9 @@ pub enum AppError {
     /// MEP HVAC duct or fluid network sizing error (`mepr`).
     #[error("MEP fluid/duct error: {0}")]
     MeprFluid(#[from] mepr::fluid::FluidError),
+    /// Civil terrain, alignment, earthworks, or stormwater error (`aecr-civil`).
+    #[error("civil site error: {0}")]
+    Civil(#[from] aecr::civil::CivilError),
     /// Filesystem I/O error during save, open, import, or export.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

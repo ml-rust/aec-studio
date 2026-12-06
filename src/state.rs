@@ -274,6 +274,14 @@ pub enum BottomDrawerTab {
     CommandLog,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewportOverlaySlot {
+    Analysis,
+    Rebar,
+    Mep,
+    Civil,
+}
+
 /// Active tab displayed in the workbench bottom dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DockTab {
@@ -369,11 +377,15 @@ pub struct AppState {
     pub theme: ThemeMode,
     /// Active full-canvas AECR Studio view selected in the left navigation rail.
     pub studio_view: StudioView,
-    /// Whether the `[Model | Analysis | Rebar]` FEA overlay mode is active in the viewport.
+    /// Whether the `[Model | Analysis | Rebar | MEP | Civil]` FEA overlay mode is active in the viewport.
     pub analysis_overlay: bool,
     /// Whether live 3D [`aecr::rebar_cage::RebarCage3D`] reinforcement cages and X-ray concrete
     /// shells are displayed in the 3D viewport.
     pub show_rebar_cages: bool,
+    /// Whether live 3D MEP ductwork, chilled water piping, and fire risers are displayed.
+    pub show_mep_systems: bool,
+    /// Whether live 3D civil TIN terrain, road corridor, and stormwater OSD pond are displayed.
+    pub show_civil_site: bool,
     /// Active structural analysis load combination label (default `"ULS 01"`).
     pub active_load_case: String,
     /// Active tab in the `248px` Left Browser (`Model | Views | Coord`).
@@ -931,6 +943,8 @@ impl AppState {
             studio_view: StudioView::Model3D,
             analysis_overlay: false,
             show_rebar_cages: false,
+            show_mep_systems: false,
+            show_civil_site: false,
             active_load_case: "ULS 01".to_owned(),
             browser_tab: BrowserTab::Model,
             inspector_tab: InspectorTab::Properties,
@@ -1001,56 +1015,141 @@ impl AppState {
         self.command_palette_open = open;
     }
 
-    /// Toggles the `[Model | Analysis | Rebar]` FEA overlay mode in the center viewport.
-    pub fn set_analysis_overlay(&mut self, enabled: bool) {
-        let mut changed = false;
-        if enabled && self.show_rebar_cages {
-            self.show_rebar_cages = false;
-            changed = true;
-        }
-        if self.analysis_overlay != enabled {
-            self.analysis_overlay = enabled;
-            changed = true;
-        }
-        if changed {
-            self.status_message = if enabled {
-                format!("Analysis overlay active ({})", self.active_load_case)
-            } else if !self.show_rebar_cages {
-                "Model view active".to_owned()
-            } else {
-                self.status_message.clone()
-            };
+    /// Clears all mutually exclusive 3D viewport overlays and returns `true` if any changed.
+    fn clear_all_viewport_overlays(&mut self) -> bool {
+        let changed = self.analysis_overlay
+            || self.show_rebar_cages
+            || self.show_mep_systems
+            || self.show_civil_site;
+        self.analysis_overlay = false;
+        self.show_rebar_cages = false;
+        self.show_mep_systems = false;
+        self.show_civil_site = false;
+        changed
+    }
+
+    fn apply_viewport_overlay(
+        &mut self,
+        target: ViewportOverlaySlot,
+        enabled: bool,
+        active_msg: String,
+    ) {
+        let was_active = match target {
+            ViewportOverlaySlot::Analysis => self.analysis_overlay,
+            ViewportOverlaySlot::Rebar => self.show_rebar_cages,
+            ViewportOverlaySlot::Mep => self.show_mep_systems,
+            ViewportOverlaySlot::Civil => self.show_civil_site,
+        };
+        if enabled {
+            let was_civil = self.show_civil_site;
+            let mut changed = self.clear_all_viewport_overlays();
+            match target {
+                ViewportOverlaySlot::Analysis => {
+                    changed |= !was_active;
+                    self.analysis_overlay = true;
+                }
+                ViewportOverlaySlot::Rebar => {
+                    changed |= !was_active;
+                    self.show_rebar_cages = true;
+                }
+                ViewportOverlaySlot::Mep => {
+                    changed |= !was_active;
+                    self.show_mep_systems = true;
+                    if let Ok(cam) =
+                        OrbitCamera::new([9.0, 6.0, 6.0], -0.68, 0.58, 31.5, self.camera.projection)
+                    {
+                        self.camera = cam;
+                    }
+                }
+                ViewportOverlaySlot::Civil => {
+                    changed |= !was_active;
+                    self.show_civil_site = true;
+                    if let Ok(cam) = OrbitCamera::new(
+                        [10.2, 3.8, 2.2],
+                        -0.64,
+                        0.44,
+                        46.0,
+                        self.camera.projection,
+                    ) {
+                        self.camera = cam;
+                    }
+                }
+            }
+            if was_civil
+                && target != ViewportOverlaySlot::Civil
+                && target != ViewportOverlaySlot::Mep
+                && let Ok(cam) =
+                    OrbitCamera::new([9.0, 6.0, 5.4], -0.68, 0.36, 28.0, self.camera.projection)
+            {
+                self.camera = cam;
+            }
+            if changed {
+                self.status_message = active_msg;
+                self.bump_scene_revision();
+            }
+        } else if was_active {
+            let was_civil = self.show_civil_site;
+            self.clear_all_viewport_overlays();
+            if was_civil
+                && let Ok(cam) =
+                    OrbitCamera::new([9.0, 6.0, 5.4], -0.68, 0.36, 28.0, self.camera.projection)
+            {
+                self.camera = cam;
+            }
+            self.status_message = "Model view active".to_owned();
             self.bump_scene_revision();
         }
     }
 
+    /// Toggles the `[Model | Analysis | Rebar | MEP | Civil]` FEA overlay mode in the center viewport.
+    pub fn set_analysis_overlay(&mut self, enabled: bool) {
+        let msg = format!("Analysis overlay active ({})", self.active_load_case);
+        self.apply_viewport_overlay(ViewportOverlaySlot::Analysis, enabled, msg);
+    }
+
     /// Enables or disables live 3D [`aecr::rebar_cage::RebarCage3D`] reinforcement cage rendering.
     pub fn set_show_rebar_cages(&mut self, enabled: bool) {
-        let mut changed = false;
-        if enabled && self.analysis_overlay {
-            self.analysis_overlay = false;
-            changed = true;
-        }
-        if self.show_rebar_cages != enabled {
-            self.show_rebar_cages = enabled;
-            changed = true;
-        }
-        if changed {
-            self.status_message = if enabled {
-                "Rebar cage mode active (BS 8666:2020 · c_nom = 40 mm)".to_owned()
-            } else if !self.analysis_overlay {
-                "Model view active".to_owned()
-            } else {
-                self.status_message.clone()
-            };
-            self.bump_scene_revision();
-        }
+        self.apply_viewport_overlay(
+            ViewportOverlaySlot::Rebar,
+            enabled,
+            "Rebar cage mode active (BS 8666:2020 · c_nom = 40 mm)".to_owned(),
+        );
     }
 
     /// Toggles live 3D [`aecr::rebar_cage::RebarCage3D`] reinforcement cage mode on or off.
     pub fn toggle_show_rebar_cages(&mut self) {
         let next = !self.show_rebar_cages;
         self.set_show_rebar_cages(next);
+    }
+
+    /// Enables or disables live 3D MEP ductwork, chilled water piping, and fire riser rendering.
+    pub fn set_show_mep_systems(&mut self, enabled: bool) {
+        self.apply_viewport_overlay(
+            ViewportOverlaySlot::Mep,
+            enabled,
+            "MEP systems 3D active (AHU-01 · CHW-S/R · FIRE-R · mepr 0.2)".to_owned(),
+        );
+    }
+
+    /// Toggles live 3D MEP ductwork and piping overlay mode on or off.
+    pub fn toggle_show_mep_systems(&mut self) {
+        let next = !self.show_mep_systems;
+        self.set_show_mep_systems(next);
+    }
+
+    /// Enables or disables live 3D civil TIN terrain, road corridor, and OSD detention rendering.
+    pub fn set_show_civil_site(&mut self, enabled: bool) {
+        self.apply_viewport_overlay(
+            ViewportOverlaySlot::Civil,
+            enabled,
+            "Civil site 3D active (TIN 0.5m · Road Corridor · OSD Pond)".to_owned(),
+        );
+    }
+
+    /// Toggles live 3D civil site terrain and stormwater OSD overlay mode on or off.
+    pub fn toggle_show_civil_site(&mut self) {
+        let next = !self.show_civil_site;
+        self.set_show_civil_site(next);
     }
 
     /// Switches the active Left Browser tab (`Model | Views | Library | Coord`).
@@ -2826,6 +2925,56 @@ mod tests {
         assert!(state.geometry_revision > geo3);
         assert!(state.overlay_revision > ovl3);
         assert!(state.scene_revision > scn3);
+        Ok(())
+    }
+
+    #[test]
+    fn viewport_overlay_modes_are_mutually_exclusive() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        assert!(!state.analysis_overlay);
+        assert!(!state.show_rebar_cages);
+        assert!(!state.show_mep_systems);
+        assert!(!state.show_civil_site);
+
+        state.set_analysis_overlay(true);
+        assert!(
+            state.analysis_overlay
+                && !state.show_rebar_cages
+                && !state.show_mep_systems
+                && !state.show_civil_site
+        );
+
+        state.set_show_rebar_cages(true);
+        assert!(
+            !state.analysis_overlay
+                && state.show_rebar_cages
+                && !state.show_mep_systems
+                && !state.show_civil_site
+        );
+
+        state.toggle_show_mep_systems();
+        assert!(
+            !state.analysis_overlay
+                && !state.show_rebar_cages
+                && state.show_mep_systems
+                && !state.show_civil_site
+        );
+
+        state.toggle_show_civil_site();
+        assert!(
+            !state.analysis_overlay
+                && !state.show_rebar_cages
+                && !state.show_mep_systems
+                && state.show_civil_site
+        );
+
+        state.toggle_show_civil_site();
+        assert!(
+            !state.analysis_overlay
+                && !state.show_rebar_cages
+                && !state.show_mep_systems
+                && !state.show_civil_site
+        );
         Ok(())
     }
 }

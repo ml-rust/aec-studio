@@ -677,7 +677,7 @@
 }
 
 .form-grid-ec2 {
-  grid-template-columns: 84px 1fr;
+  grid-template-columns: 92px 1fr;
   gap: 5px 8px;
 }
 
@@ -688,6 +688,34 @@
 
 .form-grid-ec2 .field-value-mono {
   font-size: 10.5px;
+}
+
+.mep-section-subtitle {
+  margin: 2px 0 6px 0;
+}
+
+.mep-dc-banner {
+  padding: 8px 10px;
+  margin-bottom: 7px;
+}
+
+.form-grid-mep {
+  grid-auto-rows: minmax(25px, auto);
+  gap: 4px 8px;
+  margin-bottom: 7px;
+}
+
+.mep-schedule-card {
+  padding: 6px;
+}
+
+.mep-schedule-card .rebar-marks-list {
+  gap: 4px;
+}
+
+.mep-schedule-card .rebar-mark-row {
+  padding: 4px 6px;
+  gap: 1px;
 }
 
 .num-input,
@@ -1544,12 +1572,12 @@
 /* 32px Center Viewport Tab Bar */
 .vp-tab {
   height: 26px;
-  padding: 0 10px;
+  padding: 0 8px;
   border: 1px solid transparent;
   border-radius: 5px;
   background: transparent;
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -1579,7 +1607,7 @@
 }
 
 .vp-seg-btn {
-  padding: 2px 7px;
+  padding: 2px 5.5px;
   border: none;
   border-radius: 4px;
   background: transparent;
@@ -1587,6 +1615,7 @@
   font-size: 10.5px;
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .vp-seg-btn:hover {
@@ -1933,6 +1962,30 @@
   pointer-events: none;
 }
 
+.drawer-sfd-cap-pos {
+  position: absolute;
+  right: 18px;
+  top: 2px;
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--warning);
+  pointer-events: none;
+}
+
+.drawer-sfd-cap-neg {
+  position: absolute;
+  left: 34px;
+  bottom: 3px;
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--warning);
+  pointer-events: none;
+}
+
 .drawer-station-ticks {
   display: flex;
   flex-direction: row;
@@ -1994,6 +2047,7 @@
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 10px 12px;
   margin-bottom: 10px;
   border-radius: var(--radius-md);
@@ -2005,6 +2059,7 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 
 .dc-ratio-value {
@@ -2012,6 +2067,7 @@
   font-size: 16px;
   font-weight: 700;
   color: var(--success);
+  white-space: nowrap;
 }
 
 /* Status Bar Toggles & Coords */
@@ -2601,6 +2657,48 @@
 
 .rebar-dot-link {
   background-color: #18c6e8;
+}
+
+.mep-dot-duct {
+  background-color: #38bdf8;
+}
+
+.mep-dot-chw-s {
+  background-color: #2563eb;
+}
+
+.mep-dot-chw-r {
+  background-color: #0d9488;
+}
+
+.mep-dot-fire {
+  background-color: #dc2626;
+}
+
+.mep-dot-diffuser {
+  background-color: #e0f2fe;
+  border: 1px solid #38bdf8;
+}
+
+.civil-dot-road {
+  background-color: #334155;
+  border: 1.5px solid #facc15;
+}
+
+.civil-dot-water {
+  background-color: #1d7ed6;
+}
+
+.civil-legend-bar {
+  height: 8px;
+  border-radius: 4px;
+  background: linear-gradient(90deg, #3b5e46 0%, #8b9a72 34%, #648e55 68%, #aab268 100%);
+  border: 1px solid var(--border-subtle);
+}
+
+.mep-legend-hud,
+.civil-legend-hud {
+  width: 210px;
 }
 
 .rebar-legend-hud {

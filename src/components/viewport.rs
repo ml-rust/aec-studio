@@ -50,6 +50,8 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         last_snap,
         analysis_overlay,
         show_rebar_cages,
+        show_mep_systems,
+        show_civil_site,
         section_enabled,
         camera,
         viewport_size,
@@ -62,6 +64,8 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
             app.authoring.last_snap,
             app.analysis_overlay,
             app.show_rebar_cages,
+            app.show_mep_systems,
+            app.show_civil_site,
             app.section_enabled,
             app.camera,
             app.viewport_size,
@@ -454,6 +458,54 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                     div { class: "rebar-legend-row",
                         span { class: "rebar-dot rebar-dot-link" }
                         span { class: "rebar-legend-text", "B10 Shape 51 · 40 mm" }
+                    }
+                }
+            } else if show_mep_systems {
+                div { class: "rebar-legend-hud mep-legend-hud",
+                    div { class: "fea-legend-title",
+                        span { "MEP Systems 3D" }
+                        span { class: "tabular-nums", "mepr 0.2" }
+                    }
+                    div { class: "rebar-legend-row",
+                        span { class: "rebar-dot mep-dot-duct" }
+                        span { class: "rebar-legend-text", "Supply Duct (500×300)" }
+                    }
+                    div { class: "rebar-legend-row",
+                        span { class: "rebar-dot mep-dot-chw-s" }
+                        span { class: "rebar-legend-text", "CHW Supply (CHW-S)" }
+                    }
+                    div { class: "rebar-legend-row",
+                        span { class: "rebar-dot mep-dot-chw-r" }
+                        span { class: "rebar-legend-text", "CHW Return (CHW-R)" }
+                    }
+                    div { class: "rebar-legend-row",
+                        span { class: "rebar-dot mep-dot-fire" }
+                        span { class: "rebar-legend-text", "Fire Riser (FIRE-R)" }
+                    }
+                    div { class: "rebar-legend-row",
+                        span { class: "rebar-dot mep-dot-diffuser" }
+                        span { class: "rebar-legend-text", "Supply Diffuser (600×600)" }
+                    }
+                }
+            } else if show_civil_site {
+                div { class: "rebar-legend-hud civil-legend-hud",
+                    div { class: "fea-legend-title",
+                        span { "Civil Site 3D" }
+                        span { class: "tabular-nums", "TIN 0.5m" }
+                    }
+                    div { class: "civil-legend-bar" }
+                    div { class: "fea-legend-ticks tabular-nums",
+                        span { "-1.6 m" }
+                        span { "+0.0 m" }
+                        span { "+3.2 m" }
+                    }
+                    div { class: "rebar-legend-row",
+                        span { class: "rebar-dot civil-dot-road" }
+                        span { class: "rebar-legend-text", "Road Corridor (6.5 m)" }
+                    }
+                    div { class: "rebar-legend-row",
+                        span { class: "rebar-dot civil-dot-water" }
+                        span { class: "rebar-legend-text", "OSD Stormwater Pond" }
                     }
                 }
             }

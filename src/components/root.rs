@@ -58,12 +58,18 @@ pub struct StudioRootProps {
     /// Whether to seed an active `pending_start` anchor for live authoring ghost preview.
     #[props(default)]
     pub seed_authoring_ghost: bool,
-    /// Whether the `[Model | Analysis | Rebar]` FEA overlay mode starts enabled.
+    /// Whether the `[Model | Analysis | Rebar | MEP | Civil]` FEA overlay mode starts enabled.
     #[props(default)]
     pub initial_analysis_overlay: bool,
     /// Whether live 3D rebar cage and X-ray concrete mode starts enabled.
     #[props(default)]
     pub initial_show_rebar_cages: bool,
+    /// Whether live 3D MEP ductwork, chilled water piping, and fire riser mode starts enabled.
+    #[props(default)]
+    pub initial_show_mep_systems: bool,
+    /// Whether live 3D civil TIN terrain, road corridor, and OSD pond mode starts enabled.
+    #[props(default)]
+    pub initial_show_civil_site: bool,
     /// Initial Left Browser tab (`Model | Views | Coord`).
     #[props(default = BrowserTab::Model)]
     pub initial_browser_tab: BrowserTab,
@@ -109,6 +115,8 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     let seed_authoring_ghost = props.seed_authoring_ghost;
     let initial_analysis_overlay = props.initial_analysis_overlay;
     let initial_show_rebar_cages = props.initial_show_rebar_cages;
+    let initial_show_mep_systems = props.initial_show_mep_systems;
+    let initial_show_civil_site = props.initial_show_civil_site;
     let initial_browser_tab = props.initial_browser_tab;
     let initial_inspector_tab = props.initial_inspector_tab;
     let initial_bottom_drawer = props.initial_bottom_drawer;
@@ -164,6 +172,14 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 }
                 if initial_show_rebar_cages {
                     s.set_show_rebar_cages(true);
+                }
+                if initial_show_mep_systems {
+                    s.set_workspace_role(WorkspaceRole::Mep);
+                    s.set_show_mep_systems(true);
+                }
+                if initial_show_civil_site {
+                    s.set_workspace_role(WorkspaceRole::Civil);
+                    s.set_show_civil_site(true);
                 }
                 if initial_section_cut {
                     s.toggle_section_box();
@@ -396,6 +412,8 @@ fn CenterTabBar() -> Element {
         section_enabled,
         analysis_overlay,
         show_rebar_cages,
+        show_mep_systems,
+        show_civil_site,
         render_mode,
         is_ortho,
     ) = {
@@ -406,12 +424,15 @@ fn CenterTabBar() -> Element {
             app.section_enabled,
             app.analysis_overlay,
             app.show_rebar_cages,
+            app.show_mep_systems,
+            app.show_civil_site,
             app.render_mode,
             matches!(app.camera.projection, ProjectionMode::Orthographic { .. }),
         )
     };
 
     let is_3d_active = active_view == StudioView::Model3D;
+    let any_overlay = analysis_overlay || show_rebar_cages || show_mep_systems || show_civil_site;
 
     let render_modes = [
         (RenderMode::PbrLite, "PBR"),
@@ -505,11 +526,13 @@ fn CenterTabBar() -> Element {
                 div { class: "vp-tabs-right",
                 div { class: "vp-seg-group",
                     button {
-                        class: seg_cls(!analysis_overlay && !show_rebar_cages),
+                        class: seg_cls(!any_overlay),
                         onclick: move |_| {
                             let mut app = state.write();
                             app.set_analysis_overlay(false);
                             app.set_show_rebar_cages(false);
+                            app.set_show_mep_systems(false);
+                            app.set_show_civil_site(false);
                             sync_bridge(&bridge.read(), &app);
                         },
                         "Model"
@@ -532,17 +555,41 @@ fn CenterTabBar() -> Element {
                         },
                         "Rebar"
                     }
+                    button {
+                        class: seg_cls(show_mep_systems),
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            app.set_workspace_role(WorkspaceRole::Mep);
+                            app.set_authoring_tool(AuthoringTool::Select);
+                            app.set_show_mep_systems(true);
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "MEP"
+                    }
+                    button {
+                        class: seg_cls(show_civil_site),
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            app.set_workspace_role(WorkspaceRole::Civil);
+                            app.set_authoring_tool(AuthoringTool::Select);
+                            app.set_show_civil_site(true);
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "Civil"
+                    }
                 }
 
                 div { class: "vp-seg-group",
                     for (mode, label) in render_modes {
                         button {
                             key: "rm-{label}",
-                            class: seg_cls(!analysis_overlay && !show_rebar_cages && render_mode == mode),
+                            class: seg_cls(!any_overlay && render_mode == mode),
                             onclick: move |_| {
                                 let mut app = state.write();
                                 app.set_analysis_overlay(false);
                                 app.set_show_rebar_cages(false);
+                                app.set_show_mep_systems(false);
+                                app.set_show_civil_site(false);
                                 app.set_render_mode(mode);
                                 sync_bridge(&bridge.read(), &app);
                             },
@@ -647,6 +694,8 @@ mod tests {
                         seed_authoring_ghost: false,
                         initial_analysis_overlay: false,
                         initial_show_rebar_cages: false,
+                        initial_show_mep_systems: false,
+                        initial_show_civil_site: false,
                         initial_browser_tab: BrowserTab::Model,
                         initial_inspector_tab: InspectorTab::Properties,
                         initial_bottom_drawer: None,
@@ -668,6 +717,8 @@ mod tests {
                     seed_authoring_ghost: false,
                     initial_analysis_overlay: false,
                     initial_show_rebar_cages: false,
+                    initial_show_mep_systems: false,
+                    initial_show_civil_site: false,
                     initial_browser_tab: BrowserTab::Model,
                     initial_inspector_tab: InspectorTab::Properties,
                     initial_bottom_drawer: None,

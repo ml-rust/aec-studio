@@ -89,6 +89,9 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -111,6 +114,21 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+      - name: Extract release notes from CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          awk -v ver="$VERSION" '
+            $0 ~ "^## \\[" ver "\\]" { in_sec = 1; next }
+            in_sec && ($0 ~ "^## \\[" || $0 ~ "^\\[.*\\]: http") { exit }
+            in_sec { print }
+          ' CHANGELOG.md | sed -e '1{/^$/d;}' -e '${/^$/d;}' > release_notes.md
+          test -s release_notes.md
+          cat release_notes.md
+
       - name: Create or update GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -120,9 +138,10 @@ jobs:
         run: |
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release_notes.md
           else
             gh release create "$TAG" dist/* \
               --repo "$GITHUB_REPOSITORY" \
               --title "AEC Studio $TAG" \
-              --generate-notes
+              --notes-file release_notes.md
           fi

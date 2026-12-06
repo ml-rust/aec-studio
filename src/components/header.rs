@@ -4,6 +4,7 @@
 use aecr_sync::CdeState;
 use dioxus_native::prelude::*;
 
+use crate::authoring::AuthoringTool;
 use crate::command_bar::execute_command_line;
 use crate::components::icons::{
     IconCube, IconMoon, IconPlay, IconRedo, IconSearch, IconSun, IconUndo,
@@ -80,6 +81,25 @@ pub fn Header() -> Element {
                             onclick: move |_| {
                                 let mut app = state.write();
                                 app.set_workspace_role(role);
+                                match role {
+                                    WorkspaceRole::Mep => {
+                                        app.set_authoring_tool(AuthoringTool::Select);
+                                        app.set_show_mep_systems(true);
+                                    }
+                                    WorkspaceRole::Civil => {
+                                        app.set_authoring_tool(AuthoringTool::Select);
+                                        app.set_show_civil_site(true);
+                                    }
+                                    WorkspaceRole::Architecture | WorkspaceRole::Structure => {
+                                        if app.show_mep_systems {
+                                            app.set_show_mep_systems(false);
+                                        }
+                                        if app.show_civil_site {
+                                            app.set_show_civil_site(false);
+                                        }
+                                    }
+                                    _ => {}
+                                }
                                 sync_bridge(&bridge.read(), &app);
                             },
                             "{label}"

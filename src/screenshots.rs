@@ -1,7 +1,7 @@
 //! Pure-Rust headless screenshot capture for `AEC Studio` via `DioxusDocument`,
 //! `blitz-paint`, `anyrender_vello_cpu`, and `png`.
 //!
-//! Captures the two-part 14-shot zero-overlap suite across Dark and Light themes (`28 PNGs`).
+//! Captures the two-part 16-shot zero-overlap suite across Dark and Light themes (`32 PNGs`).
 
 use std::path::{Path, PathBuf};
 
@@ -42,10 +42,14 @@ pub struct ScreenshotSpec {
     pub tool: AuthoringTool,
     /// Whether to seed an active `pending_start` anchor for live authoring ghost preview.
     pub seed_authoring_ghost: bool,
-    /// Whether the `[Model | Analysis | Rebar]` FEA overlay is enabled.
+    /// Whether the `[Model | Analysis | Rebar | MEP | Civil]` FEA overlay is enabled.
     pub analysis_overlay: bool,
     /// Whether live 3D BS 8666 rebar cages and X-ray concrete shells are active.
     pub show_rebar_cages: bool,
+    /// Whether live 3D MEP ductwork, chilled water piping, and fire risers are active.
+    pub show_mep_systems: bool,
+    /// Whether live 3D civil TIN terrain, road corridor, and OSD pond are active.
+    pub show_civil_site: bool,
     /// Initial Left Browser tab (`Model | Views | Library | Coord`).
     pub browser_tab: BrowserTab,
     /// Initial Right Inspector tab (`Properties | Results | Meta`).
@@ -83,6 +87,8 @@ impl ScreenshotSpec {
             seed_authoring_ghost: false,
             analysis_overlay: false,
             show_rebar_cages: false,
+            show_mep_systems: false,
+            show_civil_site: false,
             browser_tab: BrowserTab::Model,
             inspector_tab: InspectorTab::Properties,
             bottom_drawer: None,
@@ -94,11 +100,11 @@ impl ScreenshotSpec {
     }
 }
 
-/// Returns the two-part 14-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
-/// themes at `1440 x 900` (`28 PNGs` total).
+/// Returns the two-part 16-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
+/// themes at `1440 x 900` (`32 PNGs` total).
 #[must_use]
 pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
-    let mut shots = Vec::with_capacity(28);
+    let mut shots = Vec::with_capacity(32);
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
         // Part 1 (Hero — 6 shots)
         let mut beam = ScreenshotSpec::new(
@@ -256,6 +262,30 @@ pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
         rebar_cage.inspector_tab = InspectorTab::Properties;
         rebar_cage.selected_name = Some("Beam B-201");
         shots.push(rebar_cage);
+
+        let mut mep_systems = ScreenshotSpec::new(
+            "studio-mep-systems",
+            StudioView::Model3D,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        mep_systems.show_mep_systems = true;
+        mep_systems.browser_tab = BrowserTab::Model;
+        mep_systems.inspector_tab = InspectorTab::Properties;
+        shots.push(mep_systems);
+
+        let mut civil_site = ScreenshotSpec::new(
+            "studio-civil-site",
+            StudioView::Model3D,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        civil_site.show_civil_site = true;
+        civil_site.browser_tab = BrowserTab::Model;
+        civil_site.inspector_tab = InspectorTab::Properties;
+        shots.push(civil_site);
     }
     shots
 }
@@ -290,6 +320,8 @@ pub fn render_shot_rgba8(spec: &ScreenshotSpec) -> Result<Vec<u8>, AppError> {
             seed_authoring_ghost: spec.seed_authoring_ghost,
             initial_analysis_overlay: spec.analysis_overlay,
             initial_show_rebar_cages: spec.show_rebar_cages,
+            initial_show_mep_systems: spec.show_mep_systems,
+            initial_show_civil_site: spec.show_civil_site,
             initial_browser_tab: spec.browser_tab,
             initial_inspector_tab: spec.inspector_tab,
             initial_bottom_drawer: spec.bottom_drawer,
@@ -404,20 +436,20 @@ mod tests {
     use crate::state::{StudioView, ThemeMode};
 
     #[test]
-    fn default_studio_shots_covers_fourteen_views_in_both_themes() {
+    fn default_studio_shots_covers_sixteen_views_in_both_themes() {
         let shots = default_studio_shots();
-        assert_eq!(shots.len(), 28);
+        assert_eq!(shots.len(), 32);
         let dark_count = shots.iter().filter(|s| s.theme == ThemeMode::Dark).count();
         let light_count = shots.iter().filter(|s| s.theme == ThemeMode::Light).count();
-        assert_eq!(dark_count, 14);
-        assert_eq!(light_count, 14);
+        assert_eq!(dark_count, 16);
+        assert_eq!(light_count, 16);
 
         let dark_slugs: HashSet<&str> = shots
             .iter()
             .filter(|s| s.theme == ThemeMode::Dark)
             .map(|s| s.slug)
             .collect();
-        assert_eq!(dark_slugs.len(), 14);
+        assert_eq!(dark_slugs.len(), 16);
         assert!(dark_slugs.contains("studio-authoring-beam"));
         assert!(dark_slugs.contains("studio-fea-results"));
         assert!(dark_slugs.contains("studio-2d-sheet"));
@@ -432,6 +464,8 @@ mod tests {
         assert!(dark_slugs.contains("studio-command-palette"));
         assert!(dark_slugs.contains("studio-family-library"));
         assert!(dark_slugs.contains("studio-rebar-cage"));
+        assert!(dark_slugs.contains("studio-mep-systems"));
+        assert!(dark_slugs.contains("studio-civil-site"));
 
         let rebar_shots = shots
             .iter()
@@ -442,6 +476,18 @@ mod tests {
             })
             .count();
         assert_eq!(rebar_shots, 2);
+
+        let mep_shots = shots
+            .iter()
+            .filter(|s| s.slug == "studio-mep-systems" && s.show_mep_systems)
+            .count();
+        assert_eq!(mep_shots, 2);
+
+        let civil_shots = shots
+            .iter()
+            .filter(|s| s.slug == "studio-civil-site" && s.show_civil_site)
+            .count();
+        assert_eq!(civil_shots, 2);
 
         let palette_shots = shots
             .iter()

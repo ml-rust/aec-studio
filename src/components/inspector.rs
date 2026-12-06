@@ -9,10 +9,12 @@ use aecr_pig::{FamilyParamValue, NodeId, NodePayload, SnapKind};
 use dioxus_native::prelude::*;
 
 use crate::authoring::AuthoringTool;
+use crate::civil_detail::{PAD_ELEVATION_M, ROAD_WIDTH_M, meridian_civil_site};
 use crate::components::icons::IconTrash;
+use crate::mep_detail::{MepElementKind, meridian_mep_system};
 use crate::rebar_detail::{
     BEAM_GOVERNING_M_ED_NEG_KNM, BEAM_GOVERNING_M_ED_POS_KNM, BEAM_GOVERNING_V_ED_KN,
-    beam_ec2_capacity_for_payload, build_member_rebar_schedule,
+    beam_ec2_capacities_for_payload, build_member_rebar_schedule,
 };
 use crate::state::{AppState, InspectorTab};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -34,6 +36,8 @@ pub fn Inspector() -> Element {
         preview_cursor,
         last_snap,
         show_rebar_cages,
+        show_mep_systems,
+        show_civil_site,
     ) = {
         let app = state.read();
         let node = app
@@ -49,6 +53,8 @@ pub fn Inspector() -> Element {
             app.authoring.preview_cursor,
             app.authoring.last_snap,
             app.show_rebar_cages,
+            app.show_mep_systems,
+            app.show_civil_site,
         )
     };
 
@@ -475,12 +481,31 @@ pub fn Inspector() -> Element {
         }
     };
 
-    let (elem_title, elem_sub) = match &selected_node {
-        Some(node) => (node.name.clone(), infer_element_subtitle(&node.name)),
-        None => (
-            "No Selection".to_owned(),
-            "Pick an element in 3D or Browser".to_owned(),
-        ),
+    let (elem_title, elem_sub, header_badge) = if show_mep_systems {
+        (
+            "Meridian MEP Systems".to_owned(),
+            "AHU-01 · L02/L03 Plenums · CHW + Fire".to_owned(),
+            Some("mepr 0.2".to_owned()),
+        )
+    } else if show_civil_site {
+        (
+            "Meridian Civil Site".to_owned(),
+            "TIN 0.5m · Road Corridor · OSD Pond".to_owned(),
+            Some("aecr-civil".to_owned()),
+        )
+    } else {
+        match &selected_node {
+            Some(node) => (
+                node.name.clone(),
+                infer_element_subtitle(&node.name),
+                Some(format!("#{}", node.id.get())),
+            ),
+            None => (
+                "No Selection".to_owned(),
+                "Pick an element in 3D or Browser".to_owned(),
+                None,
+            ),
+        }
     };
 
     rsx! {
@@ -488,8 +513,8 @@ pub fn Inspector() -> Element {
             div { class: "inspector-elem-header",
                 div { class: "inspector-elem-title-row",
                     span { class: "inspector-elem-name truncate", "{elem_title}" }
-                    if let Some(ref node) = selected_node {
-                        span { class: "pill-badge badge-accent tabular-nums", "#{node.id.get()}" }
+                    if let Some(badge) = header_badge {
+                        span { class: "pill-badge badge-accent tabular-nums", "{badge}" }
                     }
                 }
                 span { class: "inspector-elem-sub", "{elem_sub}" }
@@ -514,6 +539,11 @@ pub fn Inspector() -> Element {
             }
 
             div { class: "inspector-scroll",
+                if show_mep_systems && active_tab != InspectorTab::Meta {
+                    {render_mep_telemetry_panel()}
+                } else if show_civil_site && active_tab != InspectorTab::Meta {
+                    {render_civil_telemetry_panel()}
+                } else {
                 match active_tab {
                     InspectorTab::Properties => {
                         if let Some(node) = selected_node.clone() {
@@ -606,17 +636,24 @@ pub fn Inspector() -> Element {
                         let is_beam = selected_node
                             .as_ref()
                             .is_some_and(|n| n.name.to_ascii_lowercase().contains("beam"));
-                        let (m_rd_knm, v_rds_kn) = beam_ec2_capacity_for_payload(
+                        let (m_rd_pos_knm, m_rd_neg_knm, v_rds_kn) = beam_ec2_capacities_for_payload(
                             selected_node
                                 .as_ref()
                                 .filter(|n| n.name.to_ascii_lowercase().contains("beam"))
                                 .map(|n| &n.payload),
                         );
-                        let m_dc = if m_rd_knm > 0.0 {
-                            BEAM_GOVERNING_M_ED_POS_KNM / m_rd_knm
+                        let m_pos_dc = if m_rd_pos_knm > 0.0 {
+                            BEAM_GOVERNING_M_ED_POS_KNM / m_rd_pos_knm
                         } else {
                             0.0
                         };
+                        let m_neg_abs = BEAM_GOVERNING_M_ED_NEG_KNM.abs();
+                        let m_neg_dc = if m_rd_neg_knm > 0.0 {
+                            m_neg_abs / m_rd_neg_knm
+                        } else {
+                            0.0
+                        };
+                        let m_dc = m_pos_dc.max(m_neg_dc);
                         let v_dc = if v_rds_kn > 0.0 {
                             BEAM_GOVERNING_V_ED_KN / v_rds_kn
                         } else {
@@ -628,10 +665,11 @@ pub fn Inspector() -> Element {
                         } else {
                             ("pill-badge badge-danger", "FAIL")
                         };
-                        let m_summary = format!(
-                            "{BEAM_GOVERNING_M_ED_POS_KNM:.1} / {m_rd_knm:.1} kN·m ({m_dc:.2})"
+                        let m_pos_summary = format!(
+                            "{BEAM_GOVERNING_M_ED_POS_KNM:.1} / {m_rd_pos_knm:.1} kN·m ({m_pos_dc:.2})"
                         );
-                        let m_neg_summary = format!("{BEAM_GOVERNING_M_ED_NEG_KNM:.1} kN·m");
+                        let m_neg_summary =
+                            format!("{m_neg_abs:.1} / {m_rd_neg_knm:.1} kN·m ({m_neg_dc:.2})");
                         let v_summary =
                             format!("{BEAM_GOVERNING_V_ED_KN:.1} / {v_rds_kn:.1} kN ({v_dc:.2})");
                         rsx! {
@@ -649,9 +687,9 @@ pub fn Inspector() -> Element {
                                     span { class: "field-value-mono", "{load_case}" }
                                     span { class: "field-label", "Governing Bay" }
                                     span { class: "field-value-mono tabular-nums", "2A–3A (6,000 mm)" }
-                                    span { class: "field-label", "M_Ed / M_Rd" }
-                                    span { class: "field-value-mono tabular-nums", "{m_summary}" }
-                                    span { class: "field-label", "M_Ed,neg" }
+                                    span { class: "field-label", "M_Ed+ / M_Rd+" }
+                                    span { class: "field-value-mono tabular-nums", "{m_pos_summary}" }
+                                    span { class: "field-label", "M_Ed- / M_Rd-" }
                                     span { class: "field-value-mono tabular-nums", "{m_neg_summary}" }
                                     span { class: "field-label", "V_Ed / V_Rd,s" }
                                     span { class: "field-value-mono tabular-nums", "{v_summary}" }
@@ -715,6 +753,7 @@ pub fn Inspector() -> Element {
                         }
                     }
                 }
+                }
             }
 
             if active_tab == InspectorTab::Meta {
@@ -743,6 +782,204 @@ pub fn Inspector() -> Element {
                         IconTrash {}
                         span { "Delete" }
                     }
+                }
+            }
+        }
+    }
+}
+
+fn render_mep_telemetry_panel() -> Element {
+    let Ok(mep) = meridian_mep_system() else {
+        return rsx! {
+            div { class: "empty-hint", "MEP system telemetry unavailable." }
+        };
+    };
+    let (badge_cls, badge_lbl) = if mep.code_compliant {
+        ("pill-badge badge-success", "PASS")
+    } else {
+        ("pill-badge badge-danger", "FAIL")
+    };
+    let code_status = if mep.code_compliant {
+        "ASHRAE 90.1 · PASS"
+    } else {
+        "ASHRAE 90.1 · FAIL"
+    };
+    let code_subtitle = if mep.code_compliant {
+        "MS 1525 Compliant"
+    } else {
+        "MS 1525 Non-Compliant"
+    };
+    let airflow_val = format!(
+        "{:.2} m³/s ({:.0} L/s)",
+        mep.ahu_airflow_m3_s, mep.ahu_airflow_ls
+    );
+    let shaft_val = format!(
+        "{} × {} mm",
+        mep.main_shaft_size_mm[0], mep.main_shaft_size_mm[1]
+    );
+    let trunk_val = format!(
+        "{} × {} mm",
+        mep.main_trunk_size_mm[0], mep.main_trunk_size_mm[1]
+    );
+    let branch_val = format!("{} × {} mm", mep.branch_size_mm[0], mep.branch_size_mm[1]);
+    let vel_val = format!("{:.2} m/s <= 6.0 m/s", mep.peak_velocity_m_s);
+    let dp_val = format!("{:.0} Pa", mep.index_run_pressure_drop_pa);
+    let fan_val = format!("{:.2} kW", mep.fan_power_kw);
+    let chw_val = format!(
+        "{:.2} L/s · {:.1} kPa",
+        mep.chw_flow_ls, mep.chw_loop_dp_kpa
+    );
+
+    rsx! {
+        div { class: "section-subtitle mep-section-subtitle", "MEP System Telemetry" }
+        div { class: "dc-ratio-banner mep-dc-banner",
+            div { class: "dc-ratio-main",
+                span { class: "field-label", "{code_subtitle}" }
+                span { class: "dc-ratio-value tabular-nums", "{code_status}" }
+            }
+            span { class: "{badge_cls}", "{badge_lbl}" }
+        }
+        div { class: "form-grid form-grid-ec2 form-grid-mep",
+            span { class: "field-label", "AHU-01 Airflow" }
+            span { class: "field-value-mono tabular-nums", "{airflow_val}" }
+            span { class: "field-label", "Supply Shaft" }
+            span { class: "field-value-mono tabular-nums", "{shaft_val}" }
+            span { class: "field-label", "Main Trunk" }
+            span { class: "field-value-mono tabular-nums", "{trunk_val}" }
+            span { class: "field-label", "Zone Branch" }
+            span { class: "field-value-mono tabular-nums", "{branch_val}" }
+            span { class: "field-label", "Peak Velocity" }
+            span { class: "field-value-mono tabular-nums", "{vel_val}" }
+            span { class: "field-label", "Index Run ΔP" }
+            span { class: "field-value-mono tabular-nums", "{dp_val}" }
+            span { class: "field-label", "Fan Power" }
+            span { class: "field-value-mono tabular-nums", "{fan_val}" }
+            span { class: "field-label", "CHW Loop ΔP" }
+            span { class: "field-value-mono tabular-nums", "{chw_val}" }
+            span { class: "field-label", "Diffusers" }
+            span { class: "field-value-mono tabular-nums", "{mep.diffuser_count} × 600×600 mm" }
+        }
+        div { class: "section-subtitle mep-section-subtitle", "Duct & Piping Schedule" }
+        div { class: "rebar-schedule-card mep-schedule-card",
+            div { class: "rebar-marks-list",
+                for row in &mep.run_rows {
+                    {
+                        let dot_cls = match row.tag {
+                            "CHW-S/R" => "rebar-dot mep-dot-chw-s",
+                            "FIRE-R" => "rebar-dot mep-dot-fire",
+                            _ => "rebar-dot mep-dot-duct",
+                        };
+                        let sub = format!(
+                            "{} · {:.2} m/s · {}",
+                            row.flow_label, row.velocity_m_s, row.dp_label
+                        );
+                        let _ = MepElementKind::SupplyTrunk;
+                        rsx! {
+                            div { key: "mep-row-{row.tag}", class: "rebar-mark-row",
+                                div { class: "rebar-mark-top",
+                                    div { class: "rebar-mark-id",
+                                        span { class: "{dot_cls}" }
+                                        span { class: "pill-badge badge-muted tabular-nums", "{row.tag}" }
+                                        span { class: "field-value-mono", "{row.size_label}" }
+                                    }
+                                }
+                                div { class: "rebar-mark-sub tabular-nums", "{sub}" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn render_civil_telemetry_panel() -> Element {
+    let Ok(site) = meridian_civil_site() else {
+        return rsx! {
+            div { class: "empty-hint", "Civil site telemetry unavailable." }
+        };
+    };
+    let (badge_cls, badge_lbl) = if site.osd_eval.compliant {
+        ("pill-badge badge-success", "PASS")
+    } else {
+        ("pill-badge badge-danger", "FAIL")
+    };
+    let code_status = if site.osd_eval.compliant {
+        "MSMA / HDS-5 PASS"
+    } else {
+        "MSMA / HDS-5 FAIL"
+    };
+    let tri_count = site.proposed_tin.triangles.len();
+    let pad_elev = format!("{PAD_ELEVATION_M:+.2} m");
+    let cut_vol = format!("{:.1} m³", site.earthworks.cut_m3);
+    let fill_vol = format!("{:.1} m³", site.earthworks.fill_m3);
+    let net_vol = format!(
+        "{:+.1} m³ ({})",
+        site.earthworks.net_m3,
+        if site.earthworks.net_m3 >= 0.0 {
+            "Cut"
+        } else {
+            "Fill"
+        }
+    );
+    let osd_vol = format!(
+        "{:.1} m³ (Peak {:.1} m³)",
+        site.osd_capacity_m3, site.osd_eval.peak_storage_m3
+    );
+    let q100_runoff = format!("{:.1} L/s", site.q_100_peak_runoff_ls);
+    let q100_detained = format!("{:.1} L/s", site.q_100_detained_ls);
+    let road_spec = format!("{ROAD_WIDTH_M:.1} m × {:.1} m", site.road_length_m);
+    let elev_range = format!("{:+.2} m .. {:+.2} m", site.min_elev_m, site.max_elev_m);
+
+    rsx! {
+        div { class: "section-subtitle", "Civil Site & Drainage Telemetry" }
+        div { class: "dc-ratio-banner",
+            div { class: "dc-ratio-main",
+                span { class: "field-label", "MSMA / HDS-5 Attenuation" }
+                span { class: "dc-ratio-value tabular-nums", "{code_status}" }
+            }
+            span { class: "{badge_cls}", "{badge_lbl}" }
+        }
+        div { class: "form-grid form-grid-ec2",
+            span { class: "field-label", "TIN Triangles" }
+            span { class: "field-value-mono tabular-nums", "{tri_count} faces" }
+            span { class: "field-label", "Pad Elevation" }
+            span { class: "field-value-mono tabular-nums", "{pad_elev}" }
+            span { class: "field-label", "Cut Volume" }
+            span { class: "field-value-mono tabular-nums", "{cut_vol}" }
+            span { class: "field-label", "Fill Volume" }
+            span { class: "field-value-mono tabular-nums", "{fill_vol}" }
+            span { class: "field-label", "Net Earthworks" }
+            span { class: "field-value-mono tabular-nums", "{net_vol}" }
+            span { class: "field-label", "OSD Volume" }
+            span { class: "field-value-mono tabular-nums", "{osd_vol}" }
+            span { class: "field-label", "Q_100 Runoff" }
+            span { class: "field-value-mono tabular-nums", "{q100_runoff}" }
+            span { class: "field-label", "Q_100 Detained" }
+            span { class: "field-value-mono tabular-nums", "{q100_detained}" }
+        }
+        div { class: "section-subtitle", "Corridor & Basin Design" }
+        div { class: "rebar-schedule-card",
+            div { class: "rebar-marks-list",
+                div { class: "rebar-mark-row",
+                    div { class: "rebar-mark-top",
+                        div { class: "rebar-mark-id",
+                            span { class: "rebar-dot civil-dot-road" }
+                            span { class: "pill-badge badge-muted", "ROAD" }
+                            span { class: "field-value-mono tabular-nums", "{road_spec}" }
+                        }
+                    }
+                    div { class: "rebar-mark-sub", "Asphalt 2% crown · concrete curbs · South frontage" }
+                }
+                div { class: "rebar-mark-row",
+                    div { class: "rebar-mark-top",
+                        div { class: "rebar-mark-id",
+                            span { class: "rebar-dot civil-dot-water" }
+                            span { class: "pill-badge badge-muted", "OSD" }
+                            span { class: "field-value-mono tabular-nums", "Depth {site.osd_eval.max_pond_depth_m:.2} m / 1.55 m" }
+                        }
+                    }
+                    div { class: "rebar-mark-sub tabular-nums", "Ø100 mm orifice · 1.5 m weir · TIN {elev_range}" }
                 }
             }
         }
