@@ -143,7 +143,7 @@ pub fn parse_chat_tool_calls(response_json: &Value) -> Result<AiCompletionOutcom
                     if trimmed.is_empty() {
                         json!({})
                     } else {
-                        serde_json::from_str::<Value>(trimmed).map_err(|err| {
+                        sonic_rs::from_str::<Value>(trimmed).map_err(|err| {
                             AppError::AiClient(format!(
                                 "tool_calls[{idx}] invalid arguments JSON for '{name}': {err}"
                             ))
@@ -163,7 +163,12 @@ pub fn parse_chat_tool_calls(response_json: &Value) -> Result<AiCompletionOutcom
                 "tool": name,
                 "args": args_value,
             });
-            let parsed = parse_tool_call_json(&envelope.to_string())?;
+            let envelope_json = sonic_rs::to_string(&envelope).map_err(|err| {
+                AppError::AiClient(format!(
+                    "tool_calls[{idx}] failed to serialize tool envelope for '{name}': {err}"
+                ))
+            })?;
+            let parsed = parse_tool_call_json(&envelope_json)?;
             tool_calls.push(parsed);
         }
     }
@@ -192,12 +197,17 @@ pub async fn send_ai_prompt(
     }
 
     let payload = build_chat_request(trimmed_prompt, config);
+    let payload_body = sonic_rs::to_string(&payload)
+        .map_err(|err| AppError::AiClient(format!("failed to serialize chat request: {err}")))?;
     let client = reqwest::Client::builder()
         .build()
         .map_err(|err| AppError::AiClient(format!("failed to construct HTTP client: {err}")))?;
 
     let url = config.chat_completions_url();
-    let mut request = client.post(&url).json(&payload);
+    let mut request = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(payload_body);
     if let Some(key) = config
         .api_key
         .as_deref()
@@ -224,9 +234,10 @@ pub async fn send_ai_prompt(
         )));
     }
 
-    let response_json: Value = response
-        .json()
-        .await
+    let raw_body = response.text().await.map_err(|err| {
+        AppError::AiClient(format!("failed to read response body from {url}: {err}"))
+    })?;
+    let response_json: Value = sonic_rs::from_str(&raw_body)
         .map_err(|err| AppError::AiClient(format!("invalid JSON response from {url}: {err}")))?;
 
     parse_chat_tool_calls(&response_json)

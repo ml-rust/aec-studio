@@ -320,7 +320,7 @@ fn dispatch_tools_call(
 
     match outcome {
         Ok(value) => {
-            let text = serde_json::to_string(&value).map_err(|err| {
+            let text = sonic_rs::to_string(&value).map_err(|err| {
                 (
                     JSONRPC_INTERNAL_ERROR,
                     format!("Internal error serializing tool output: {err}"),
@@ -437,12 +437,12 @@ fn tool_studio_stage_proposal(state: &mut AppState, arguments: &Value) -> Result
     let raw_json = if let Some(inner) = arguments.get("proposal") {
         match inner {
             Value::String(s) => s.clone(),
-            other => serde_json::to_string(other).map_err(|err| {
+            other => sonic_rs::to_string(other).map_err(|err| {
                 AppError::InvalidInput(format!("invalid proposal JSON payload: {err}"))
             })?,
         }
     } else if arguments.get("tool").is_some() {
-        serde_json::to_string(arguments).map_err(|err| {
+        sonic_rs::to_string(arguments).map_err(|err| {
             AppError::InvalidInput(format!("invalid AiToolCall JSON payload: {err}"))
         })?
     } else {
@@ -483,13 +483,17 @@ fn tool_canonical_ai(
     tool_name: &str,
     arguments: &Value,
 ) -> Result<Value, AppError> {
-    let raw_json = json!({
+    let envelope = json!({
         "tool": tool_name,
         "args": arguments,
-    })
-    .to_string();
+    });
+    let raw_json = sonic_rs::to_string(&envelope).map_err(|err| {
+        AppError::InvalidInput(format!(
+            "failed to serialize tool call '{tool_name}': {err}"
+        ))
+    })?;
     let output = run_ai_tool_json(state, &raw_json)?;
-    match serde_json::from_str::<Value>(&output) {
+    match sonic_rs::from_str::<Value>(&output) {
         Ok(parsed) => Ok(parsed),
         Err(_) => Ok(json!({
             "tool": tool_name,
@@ -627,7 +631,7 @@ mod tests {
             .and_then(|item| item.get("text"))
             .and_then(Value::as_str)
             .ok_or_else(|| AppError::InvalidInput(format!("missing text content in {rpc_resp}")))?;
-        serde_json::from_str(text)
+        sonic_rs::from_str(text)
             .map_err(|err| AppError::InvalidInput(format!("invalid tool JSON payload: {err}")))
     }
 
