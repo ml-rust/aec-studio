@@ -1,40 +1,68 @@
 <div align="center">
 
-# aec-studio
+# AEC Studio
 
-<h3>Pure-Rust AEC/BIM desktop studio built on aecr, cadr, and dioxus-native.</h3>
+<h3>Native pure-Rust AEC and BIM desktop studio. Zero Electron. Zero C++ kernels.</h3>
+
+<p>
+Interactive 3D/2D BIM authoring, zero-readback GPU compositing, live physics and code checks, 5D BOQ and BS 8666 rebar schedules, BCF 3.0 clash coordination, ISO 19650 CDE sync, and live MCP AI staging, built on <a href="https://github.com/ml-rust/aecr">aecr</a>, <a href="https://github.com/ml-rust/cadr">cadr</a>, <a href="https://github.com/ml-rust/ifcr">ifcr</a>, and <a href="https://github.com/ml-rust/numr">numr</a>.
+</p>
 
 <p>
   <a href="#screenshots"><strong>Screenshots</strong></a>
   ·
+  <a href="#capabilities"><strong>Capabilities</strong></a>
+  ·
   <a href="#architecture"><strong>Architecture</strong></a>
   ·
   <a href="#build"><strong>Build</strong></a>
+  ·
+  <a href="https://github.com/ml-rust/aecr"><strong>Engine (aecr)</strong></a>
+</p>
+
+<p>
+  <a href="https://discord.gg/jBhFk9kHPg">
+    <img src="https://img.shields.io/discord/1453357769720594543?label=Discord&logo=discord&logoColor=white&color=5865F2" alt="Join the Discord">
+  </a>
 </p>
 
 <p>
   <a href="https://github.com/ml-rust/aec-studio/actions/workflows/ci.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/ml-rust/aec-studio/ci.yml?branch=main&label=ci" alt="CI status">
   </a>
+  <a href="https://github.com/ml-rust/aec-studio/actions/workflows/screenshots.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/ml-rust/aec-studio/screenshots.yml?branch=main&label=screenshots" alt="Screenshots status">
+  </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/github/license/ml-rust/aec-studio" alt="License">
+  </a>
+  <a href="https://github.com/ml-rust/aec-studio/stargazers">
+    <img src="https://img.shields.io/github/stars/ml-rust/aec-studio?style=social" alt="GitHub stars">
   </a>
 </p>
 
 </div>
 
-`aec-studio` is the native desktop workbench for the [aecr](https://github.com/ml-rust/aecr) AEC/BIM platform. It renders interactive 3D/2D viewports, 5D Bill of Quantities, code compliance audits, AI spatial diffs, clash coordination, and ISO 19650 CDE workflows using `dioxus-native` and `wgpu` with no browser engine or Python runtime.
+`aec-studio` is the native desktop workbench for the [aecr](https://github.com/ml-rust/aecr) AEC/BIM platform, built with `dioxus-native` and `wgpu` with no browser engine, no C++ CAD kernel, and no Python runtime.
+
+## Capabilities
+
+- **Zero-readback GPU viewport**: Renders directly into a persistent `wgpu` texture shared with the `dioxus-native` compositor (`Paint::Resource`) with independent geometry, overlay, and camera revisions.
+- **Click-to-draw and CAD modify**: Interactive `Select`, `Wall`, `Column`, `Beam`, `Measure`, and `Move` tools with precision 2D/3D object snaps, `PinRegistry`, parametric starter families, and Rhino-style command bar (`Cmd+K` palette).
+- **2D documentation and batch publishing**: Live ISO A3 plan sheets, symbolic slicing, PDF/A-2b calculation dossiers, IEC 60617 single-line diagrams, DXF R2000, and multi-sheet `TransmittalMatrix` publishing.
+- **5D cost and rebar**: Virtualized BOQ table, OOXML `.xlsx` workbooks, and BS 8666:2020 Bar Bending Schedules.
+- **Coordination and AI**: Multi-discipline IFC4.3 links, stateful 3D clash detection with BCF 3.0 `.bcfzip` export, ISO 19650 CDE push/pull with borrow locks, ACID `DRAFT_WAL` crash recovery, and a 13-tool live open-session MCP server with Spatial Diff staging.
 
 ## Architecture
 
-`aec-studio` sits at the application layer of the 4-layer `ml-rust` engineering stack:
+`aec-studio` sits at the Applications layer of the 4-layer `ml-rust` engineering stack alongside `Calibr`:
 
-| Layer | Crates | Role |
+| Layer | Role | Repos / Crates |
 | --- | --- | --- |
-| Application | `aec-studio` | Native `dioxus-native` desktop workbench, command palette, live Studio MCP server |
-| Domain Engine | `aecr` (`aecr-pig`, `aecr-arch`, `aecr-cost`, `aecr-draw`, `aecr-sync`, `aecr-ai`, `aecr-view`) | Parametric graph, BOQ, 2D sheets, ISO 19650 sync, AI tools, `wgpu` viewport |
-| Engineering Kernels | `cadr`, `ifcr`, `femr`, `electr`, `mepr`, `hydr` | 3D CAD, IFC4/IFC4.3, FEA, power systems, HVAC/piping, hydraulics |
-| Numerical Core | `numr`, `solvr` | GPU/CPU tensors, linear algebra, optimization, ODE/PDE solvers |
+| **Applications** | End-user desktop studios | `AEC Studio` (`aec-studio`), `Calibr` (MCAD + FEA) |
+| **Domain engines** | Industry formats and physics | [aecr](https://github.com/ml-rust/aecr), [ifcr](https://github.com/ml-rust/ifcr), [femr](https://github.com/ml-rust/femr), [hydr](https://github.com/ml-rust/hydr), [electr](https://github.com/ml-rust/electr), [mepr](https://github.com/ml-rust/mepr) |
+| **Geometry kernel** | Exact B-Rep, NURBS, constraints, HLR, STEP | [cadr](https://github.com/ml-rust/cadr) |
+| **Math & compute** | Tensors, GPU backends, solvers | [solvr](https://github.com/ml-rust/solvr), [numr](https://github.com/ml-rust/numr) |
 
 ## Screenshots
 
@@ -53,6 +81,10 @@ Captured on every push to `main` from the `dioxus-native` app (`dark` and `light
 | 5D Cost BOQ | Sync & ISO 19650 CDE |
 | --- | --- |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/dark/studio-5d-boq.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/light/studio-5d-boq.png"><img alt="AEC Studio 5D Cost BOQ" src="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/dark/studio-5d-boq.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/dark/studio-sync-cde.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/light/studio-sync-cde.png"><img alt="AEC Studio Sync and CDE" src="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/dark/studio-sync-cde.png"></picture> |
+
+| Clash & Links (BCF 3.0) | Code Audit & Physics |
+| --- | --- |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/dark/studio-clash-coord.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/light/studio-clash-coord.png"><img alt="AEC Studio Clash Coordination" src="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/dark/studio-clash-coord.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/dark/studio-code-audit.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/light/studio-code-audit.png"><img alt="AEC Studio Code Audit" src="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/dark/studio-code-audit.png"></picture> |
 
 ## Build
 
