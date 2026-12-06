@@ -15,8 +15,9 @@ use crate::authoring::AuthoringTool;
 use crate::error::AppError;
 use crate::io::{
     SheetExportFormat, export_bbs_csv, export_bcf3_file, export_boq_csv, export_boq_xlsx,
-    export_dossier_pdf, export_ifc_file, export_saf_file, export_sheet_file, export_sld_svg_file,
-    import_ifc_file, open_project_store, publish_plan_sheet_set, save_project_store,
+    export_dossier_pdf, export_ifc_file, export_saf_file, export_selected_rebar_ifc43,
+    export_sheet_file, export_sld_svg_file, import_ifc_file, open_project_store,
+    publish_plan_sheet_set, save_project_store,
 };
 use crate::live_mcp::live_studio_mcp_tools;
 use crate::state::{AppState, WorkspaceRole};
@@ -34,7 +35,7 @@ pin | unpin | measure <x0,y0,z0> <x1,y1,z1> | snap <x,y,z> | \
 families | place <family_id> <type_id> <x,y,z> | publish-set <dir> | \
 borrow | release | promote <shared|published> [waiver] | sync-url <url> | \
 ai-tools | mcp-tools | ai-failing | ai-boq | ai-endpoint <url> [model] | ai <json> | \
-save <path> | open <path> | export-ifc <path> | import-ifc <path> | \
+save <path> | open <path> | export-ifc <path> | export-ifc-rebar <path> | import-ifc <path> | \
 export-svg <path> | export-pdf <path> | export-dxf <path> | export-boq <path> | \
 export-xlsx <path> | export-dossier <path> | export-bbs <path> | export-saf <path> | \
 export-sld <path> | clash-run | export-bcf <path>";
@@ -191,6 +192,8 @@ pub enum ParsedCommand {
     Open(PathBuf),
     /// Export the active PIG graph to an IFC4.3 STEP file.
     ExportIfc(PathBuf),
+    /// Export the active member's BS 8666:2020 3D rebar cage to an IFC4.3 STEP file.
+    ExportIfcRebar(PathBuf),
     /// Import an IFC4 / IFC4.3 STEP file into the active Command Bus.
     ImportIfc(PathBuf),
     /// Export a 2D plan sheet as SVG.
@@ -481,6 +484,10 @@ pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
         "export-ifc" => {
             let [path] = expect_args(verb, args)?;
             Ok(ParsedCommand::ExportIfc(PathBuf::from(path)))
+        }
+        "export-ifc-rebar" => {
+            let [path] = expect_args(verb, args)?;
+            Ok(ParsedCommand::ExportIfcRebar(PathBuf::from(path)))
         }
         "import-ifc" => {
             let [path] = expect_args(verb, args)?;
@@ -868,6 +875,13 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
             let bytes = export_ifc_file(state, &path)?;
             format!("Exported IFC ({bytes} bytes) to {}", path.display())
         }
+        ParsedCommand::ExportIfcRebar(path) => {
+            let bytes = export_selected_rebar_ifc43(state, &path)?;
+            format!(
+                "Exported IFC4.3 rebar cage ({bytes} bytes) to {}",
+                path.display()
+            )
+        }
         ParsedCommand::ImportIfc(path) => {
             let report = import_ifc_file(state, &path)?;
             let total = report.storeys
@@ -1214,6 +1228,7 @@ mod tests {
         // Save, open, export-ifc, export-svg, export-pdf, export-dxf, export-boq via command bar.
         let store_path = temp_path("cmd_proj", "aecr");
         let ifc_path = temp_path("cmd_out", "ifc");
+        let ifc_rebar_path = temp_path("cmd_rebar_out", "ifc");
         let svg_path = temp_path("cmd_out", "svg");
         let pdf_path = temp_path("cmd_out", "pdf");
         let dxf_path = temp_path("cmd_out", "dxf");
@@ -1230,6 +1245,13 @@ mod tests {
             &mut state,
             &format!("export-ifc \"{}\"", ifc_path.display()),
         )?;
+        let rebar_msg = execute_command_line(
+            &mut state,
+            &format!("export-ifc-rebar \"{}\"", ifc_rebar_path.display()),
+        )?;
+        assert!(rebar_msg.contains("IFC4.3 rebar cage"));
+        let rebar_ifc = std::fs::read_to_string(&ifc_rebar_path)?;
+        assert!(rebar_ifc.contains("IFCREINFORCINGBAR("));
         let _ = execute_command_line(
             &mut state,
             &format!("export-svg \"{}\"", svg_path.display()),
@@ -1292,6 +1314,7 @@ mod tests {
         for p in [
             store_path,
             ifc_path,
+            ifc_rebar_path,
             svg_path,
             pdf_path,
             dxf_path,

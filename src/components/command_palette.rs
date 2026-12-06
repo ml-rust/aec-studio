@@ -9,7 +9,7 @@ use crate::components::icons::{
 };
 use crate::io::{
     export_bbs_csv, export_bcf3_file, export_boq_xlsx, export_dossier_pdf, export_saf_file,
-    export_sld_svg_file, export_to_temp_status,
+    export_selected_rebar_ifc43, export_sld_svg_file, export_to_temp_status,
 };
 use crate::state::{AppState, StudioView, ThemeMode};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -65,6 +65,7 @@ enum PaletteAction {
     RunTier2Physics,
     ExportBoqXlsx,
     ExportBbsCsv,
+    ExportIfcRebar,
     ExportDossierPdf,
     ExportSafJson,
     ExportSldSvg,
@@ -201,6 +202,14 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         shortcut: None,
         icon: PaletteIcon::Table,
         action: PaletteAction::ExportBbsCsv,
+    },
+    PaletteEntry {
+        id: "eng-export-ifc-rebar",
+        category: PaletteCategory::EngineeringAndExports,
+        label: "Export Member Rebar Cage (IFC4.3)",
+        shortcut: None,
+        icon: PaletteIcon::Layers,
+        action: PaletteAction::ExportIfcRebar,
     },
     PaletteEntry {
         id: "eng-export-dossier-pdf",
@@ -469,6 +478,16 @@ fn execute_palette_action(app: &mut AppState, action: PaletteAction) {
         PaletteAction::ExportBbsCsv => {
             export_to_temp_status(app, "aecr_bbs", "csv", "BBS CSV", "BBS", export_bbs_csv);
         }
+        PaletteAction::ExportIfcRebar => {
+            export_to_temp_status(
+                app,
+                "aecr_rebar",
+                "ifc",
+                "IFC4.3 Rebar Cage",
+                "IFC4.3 Rebar",
+                export_selected_rebar_ifc43,
+            );
+        }
         PaletteAction::ExportDossierPdf => {
             export_to_temp_status(
                 app,
@@ -532,8 +551,8 @@ mod tests {
     }
 
     #[test]
-    fn palette_entries_cover_all_nineteen_commands() {
-        assert_eq!(PALETTE_ENTRIES.len(), 19);
+    fn palette_entries_cover_all_twenty_commands() {
+        assert_eq!(PALETTE_ENTRIES.len(), 20);
     }
 
     #[test]
@@ -557,6 +576,13 @@ mod tests {
 
         execute_palette_action(&mut state, PaletteAction::ExportBbsCsv);
         assert!(state.status_message.starts_with("Exported BBS CSV"));
+
+        execute_palette_action(&mut state, PaletteAction::ExportIfcRebar);
+        assert!(
+            state
+                .status_message
+                .starts_with("Exported IFC4.3 Rebar Cage")
+        );
 
         execute_palette_action(&mut state, PaletteAction::ExportDossierPdf);
         assert!(

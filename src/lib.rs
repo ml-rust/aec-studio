@@ -20,6 +20,7 @@ pub mod screenshots;
 pub mod shortcuts;
 pub mod state;
 pub mod sync_http;
+pub mod thermal_detail;
 pub mod viewport_bridge;
 pub mod virtual_table;
 
@@ -40,8 +41,9 @@ pub use error::AppError;
 pub use gpu_compositor::{FrameUniforms, GpuCompositor};
 pub use io::{
     PavilionDuctSummary, SheetExportFormat, autosave_project_draft, compile_plan_sheet_bytes,
-    export_boq_csv, export_ifc_file, export_sheet_file, export_sld_svg_file, import_ifc_file,
-    open_project_store, pavilion_duct_summary, recover_project_store, save_project_store,
+    export_boq_csv, export_ifc_file, export_member_rebar_ifc43, export_selected_rebar_ifc43,
+    export_sheet_file, export_sld_svg_file, import_ifc_file, open_project_store,
+    pavilion_duct_summary, recover_project_store, save_project_store,
 };
 pub use live_mcp::{handle_live_mcp_rpc, live_mcp_router, live_studio_mcp_tools};
 pub use shortcuts::{KeyChord, ShortcutAction, match_shortcut};

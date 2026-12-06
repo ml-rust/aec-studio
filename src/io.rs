@@ -8,7 +8,8 @@ use std::path::Path;
 use aecr::analytical::{export_pig_to_epanet_inp, export_saf_json};
 use aecr::coordination::export_clashes_to_bcf3_zip;
 use aecr::ifc::{
-    IfcExportConfig, IfcImportConfig, IfcImportReport, export_pig_to_ifc, import_ifc_into_bus,
+    IfcExportConfig, IfcImportConfig, IfcImportReport, export_pig_to_ifc, export_rebar_cage_ifc43,
+    import_ifc_into_bus,
 };
 use aecr_cost::rebar::{
     BarBendingSchedule, bbs_to_csv, compile_bbs, generate_beam_cage, generate_column_cage,
@@ -127,6 +128,44 @@ pub fn recover_project_store(path: &Path) -> Result<(AppState, StartupRecoveryRe
 pub fn open_project_store(path: &Path) -> Result<AppState, AppError> {
     let (state, _report) = recover_project_store(path)?;
     Ok(state)
+}
+
+/// Exports the BS 8666:2020 3D reinforcing bar cage of `node` as standalone IFC4.3 ADD2 STEP
+/// Part 21 (`IFCREINFORCINGBAR`, `IFCSWEPTDISKSOLID`, `Qto_ReinforcingElementBaseQuantities`) to
+/// `path`, returning the number of bytes written.
+pub fn export_member_rebar_ifc43(node: &aecr_pig::PigNode, path: &Path) -> Result<usize, AppError> {
+    let sched = crate::rebar_detail::build_member_rebar_schedule(node)?.ok_or_else(|| {
+        AppError::InvalidInput(format!(
+            "element '{}' does not have a BS 8666 reinforcing bar cage",
+            node.name
+        ))
+    })?;
+    let step = export_rebar_cage_ifc43(&sched.cage, &node.name)?;
+    std::fs::write(path, step.as_bytes())?;
+    Ok(step.len())
+}
+
+/// Exports the active selected structural member's BS 8666:2020 3D rebar cage (falling back to
+/// `"Beam B-201"` if the current selection has no rebar cage) as IFC4.3 ADD2 STEP Part 21 to `path`.
+pub fn export_selected_rebar_ifc43(state: &AppState, path: &Path) -> Result<usize, AppError> {
+    let graph = state.bus.graph();
+    if let Some(sel_id) = state.primary_selected()
+        && let Some(node) = graph.get(sel_id)
+        && crate::rebar_detail::build_member_rebar_schedule(node)?.is_some()
+    {
+        return export_member_rebar_ifc43(node, path);
+    }
+    if let Some(b201) = graph.nodes().values().find(|n| n.name == "Beam B-201") {
+        return export_member_rebar_ifc43(b201, path);
+    }
+    for node in graph.nodes().values() {
+        if crate::rebar_detail::build_member_rebar_schedule(node)?.is_some() {
+            return export_member_rebar_ifc43(node, path);
+        }
+    }
+    Err(AppError::InvalidInput(
+        "no reinforced concrete beam or column available for IFC4.3 rebar export".to_owned(),
+    ))
 }
 
 /// Exports the active [`AppState`] graph snapshot as IFC4.3 ADD2 STEP Part 21 to `path`,
@@ -903,8 +942,9 @@ mod tests {
     use super::{
         SheetExportFormat, autosave_project_draft, compile_pavilion_bbs, export_bbs_csv,
         export_bcf3_file, export_boq_csv, export_boq_xlsx, export_dossier_pdf, export_epanet_file,
-        export_ifc_file, export_saf_file, export_sheet_file, export_sld_svg_file, import_ifc_file,
-        open_project_store, pavilion_duct_summary, recover_project_store, save_project_store,
+        export_ifc_file, export_member_rebar_ifc43, export_saf_file, export_selected_rebar_ifc43,
+        export_sheet_file, export_sld_svg_file, import_ifc_file, open_project_store,
+        pavilion_duct_summary, recover_project_store, save_project_store,
     };
     use crate::error::AppError;
     use crate::state::AppState;
@@ -1137,6 +1177,41 @@ mod tests {
         assert!(clean_report.in_flight_draft.is_none());
 
         let _ = std::fs::remove_file(&store_path);
+        Ok(())
+    }
+
+    #[test]
+    fn export_member_rebar_ifc43_writes_89_swept_bars_for_beam_b201() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let b201 = state
+            .bus
+            .graph()
+            .nodes()
+            .values()
+            .find(|n| n.name == "Beam B-201")
+            .cloned()
+            .ok_or_else(|| AppError::InvalidInput("missing Beam B-201".to_owned()))?;
+        let ifc_path = temp_file("beam_b201_rebar", "ifc");
+        let _ = std::fs::remove_file(&ifc_path);
+
+        let bytes = export_member_rebar_ifc43(&b201, &ifc_path)?;
+        assert!(bytes > 0);
+        let step = std::fs::read_to_string(&ifc_path)?;
+        let _ = std::fs::remove_file(&ifc_path);
+
+        assert!(step.contains("IFC4X3_ADD2"));
+        assert!(step.contains("IFCREINFORCINGBAR("));
+        assert!(step.contains("IFCSWEPTDISKSOLID("));
+        assert!(step.contains("Qto_ReinforcingElementBaseQuantities"));
+        assert_eq!(step.matches("IFCREINFORCINGBAR(").count(), 89);
+
+        state.select_node(Some(b201.id));
+        let sel_path = temp_file("selected_b201_rebar", "ifc");
+        let sel_bytes = export_selected_rebar_ifc43(&state, &sel_path)?;
+        let sel_step = std::fs::read_to_string(&sel_path)?;
+        let _ = std::fs::remove_file(&sel_path);
+        assert_eq!(sel_bytes, bytes);
+        assert_eq!(sel_step.matches("IFCREINFORCINGBAR(").count(), 89);
         Ok(())
     }
 }

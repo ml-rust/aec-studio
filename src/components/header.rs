@@ -100,6 +100,9 @@ pub fn Header() -> Element {
                                         if app.show_electrical {
                                             app.set_show_electrical(false);
                                         }
+                                        if app.show_thermal_envelope {
+                                            app.set_show_thermal_envelope(false);
+                                        }
                                     }
                                     _ => {}
                                 }

@@ -1,7 +1,7 @@
 //! Pure-Rust headless screenshot capture for `AEC Studio` via `DioxusDocument`,
 //! `blitz-paint`, `anyrender_vello_cpu`, and `png`.
 //!
-//! Captures the two-part 17-shot zero-overlap suite across Dark and Light themes (`34 PNGs`).
+//! Captures the two-part 18-shot zero-overlap suite across Dark and Light themes (`36 PNGs`).
 
 use std::path::{Path, PathBuf};
 
@@ -52,6 +52,8 @@ pub struct ScreenshotSpec {
     pub show_civil_site: bool,
     /// Whether live 3D electrical switchgear, rising busbar, cable trays, and LED panels are active.
     pub show_electrical: bool,
+    /// Whether live 3D thermal envelope OTTV/RTTV facade heat-gain shading is active.
+    pub show_thermal_envelope: bool,
     /// Initial Left Browser tab (`Model | Views | Library | Coord`).
     pub browser_tab: BrowserTab,
     /// Initial Right Inspector tab (`Properties | Results | Meta`).
@@ -92,6 +94,7 @@ impl ScreenshotSpec {
             show_mep_systems: false,
             show_civil_site: false,
             show_electrical: false,
+            show_thermal_envelope: false,
             browser_tab: BrowserTab::Model,
             inspector_tab: InspectorTab::Properties,
             bottom_drawer: None,
@@ -103,11 +106,11 @@ impl ScreenshotSpec {
     }
 }
 
-/// Returns the two-part 17-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
-/// themes at `1440 x 900` (`34 PNGs` total).
+/// Returns the two-part 18-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
+/// themes at `1440 x 900` (`36 PNGs` total).
 #[must_use]
 pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
-    let mut shots = Vec::with_capacity(34);
+    let mut shots = Vec::with_capacity(36);
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
         // Part 1 (Hero — 6 shots)
         let mut beam = ScreenshotSpec::new(
@@ -305,6 +308,19 @@ pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
         electrical_sld.bottom_drawer = Some(BottomDrawerTab::ElectricalSld);
         electrical_sld.selected_name = None;
         shots.push(electrical_sld);
+
+        let mut thermal_env = ScreenshotSpec::new(
+            "studio-thermal-envelope",
+            StudioView::Model3D,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        thermal_env.show_thermal_envelope = true;
+        thermal_env.browser_tab = BrowserTab::Model;
+        thermal_env.inspector_tab = InspectorTab::Properties;
+        thermal_env.selected_name = None;
+        shots.push(thermal_env);
     }
     shots
 }
@@ -342,6 +358,7 @@ pub fn render_shot_rgba8(spec: &ScreenshotSpec) -> Result<Vec<u8>, AppError> {
             initial_show_mep_systems: spec.show_mep_systems,
             initial_show_civil_site: spec.show_civil_site,
             initial_show_electrical: spec.show_electrical,
+            initial_show_thermal_envelope: spec.show_thermal_envelope,
             initial_browser_tab: spec.browser_tab,
             initial_inspector_tab: spec.inspector_tab,
             initial_bottom_drawer: spec.bottom_drawer,
@@ -456,20 +473,20 @@ mod tests {
     use crate::state::{BottomDrawerTab, StudioView, ThemeMode};
 
     #[test]
-    fn default_studio_shots_covers_seventeen_views_in_both_themes() {
+    fn default_studio_shots_covers_eighteen_views_in_both_themes() {
         let shots = default_studio_shots();
-        assert_eq!(shots.len(), 34);
+        assert_eq!(shots.len(), 36);
         let dark_count = shots.iter().filter(|s| s.theme == ThemeMode::Dark).count();
         let light_count = shots.iter().filter(|s| s.theme == ThemeMode::Light).count();
-        assert_eq!(dark_count, 17);
-        assert_eq!(light_count, 17);
+        assert_eq!(dark_count, 18);
+        assert_eq!(light_count, 18);
 
         let dark_slugs: HashSet<&str> = shots
             .iter()
             .filter(|s| s.theme == ThemeMode::Dark)
             .map(|s| s.slug)
             .collect();
-        assert_eq!(dark_slugs.len(), 17);
+        assert_eq!(dark_slugs.len(), 18);
         assert!(dark_slugs.contains("studio-authoring-beam"));
         assert!(dark_slugs.contains("studio-fea-results"));
         assert!(dark_slugs.contains("studio-2d-sheet"));
@@ -487,6 +504,7 @@ mod tests {
         assert!(dark_slugs.contains("studio-mep-systems"));
         assert!(dark_slugs.contains("studio-civil-site"));
         assert!(dark_slugs.contains("studio-electrical-sld"));
+        assert!(dark_slugs.contains("studio-thermal-envelope"));
 
         let rebar_shots = shots
             .iter()
@@ -524,6 +542,16 @@ mod tests {
             })
             .count();
         assert_eq!(electrical_shots, 2);
+
+        let thermal_shots = shots
+            .iter()
+            .filter(|s| {
+                s.slug == "studio-thermal-envelope"
+                    && s.show_thermal_envelope
+                    && s.selected_name.is_none()
+            })
+            .count();
+        assert_eq!(thermal_shots, 2);
 
         let palette_shots = shots
             .iter()

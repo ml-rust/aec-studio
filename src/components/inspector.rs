@@ -6,18 +6,21 @@
 //!   `Properties | Results | Meta` tabs.
 
 use aecr_pig::{FamilyParamValue, NodeId, NodePayload, SnapKind};
+use aecr_view::SectionBox;
 use dioxus_native::prelude::*;
 
 use crate::authoring::AuthoringTool;
 use crate::civil_detail::{PAD_ELEVATION_M, ROAD_WIDTH_M, meridian_civil_site};
 use crate::components::icons::IconTrash;
 use crate::electrical_detail::{ElectricalElementKind, meridian_electrical_system};
+use crate::io::{export_member_rebar_ifc43, export_to_temp_status};
 use crate::mep_detail::{MepElementKind, meridian_mep_system};
 use crate::rebar_detail::{
     BEAM_GOVERNING_M_ED_NEG_KNM, BEAM_GOVERNING_M_ED_POS_KNM, BEAM_GOVERNING_V_ED_KN,
     beam_ec2_capacities_for_payload, build_member_rebar_schedule,
 };
 use crate::state::{AppState, InspectorTab};
+use crate::thermal_detail::{ThermalOrientation, meridian_thermal_envelope};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// Canonical `288px` right-docked Property & Tool Placement Inspector.
@@ -40,6 +43,9 @@ pub fn Inspector() -> Element {
         show_mep_systems,
         show_civil_site,
         show_electrical,
+        show_thermal_envelope,
+        section_enabled,
+        section_box,
     ) = {
         let app = state.read();
         let node = app
@@ -58,6 +64,9 @@ pub fn Inspector() -> Element {
             app.show_mep_systems,
             app.show_civil_site,
             app.show_electrical,
+            app.show_thermal_envelope,
+            app.section_enabled,
+            app.section_box,
         )
     };
 
@@ -502,6 +511,12 @@ pub fn Inspector() -> Element {
             "11 kV / 415 V · 1000 kVA · 3-Storey".to_owned(),
             Some("ELECTR 0.2".to_owned()),
         )
+    } else if show_thermal_envelope {
+        (
+            "Meridian Thermal".to_owned(),
+            "OTTV · RTTV · ASHRAE RTS · 3-Storey".to_owned(),
+            Some("MEPR 0.2".to_owned()),
+        )
     } else {
         match &selected_node {
             Some(node) => (
@@ -554,9 +569,16 @@ pub fn Inspector() -> Element {
                     {render_civil_telemetry_panel()}
                 } else if show_electrical && active_tab != InspectorTab::Meta {
                     {render_electrical_telemetry_panel()}
+                } else if show_thermal_envelope && active_tab != InspectorTab::Meta {
+                    {render_thermal_telemetry_panel()}
                 } else {
                 match active_tab {
                     InspectorTab::Properties => {
+                        let show_section_card = section_enabled
+                            && !show_mep_systems
+                            && !show_civil_site
+                            && !show_electrical
+                            && !show_thermal_envelope;
                         if let Some(node) = selected_node.clone() {
                             let specs =
                                 structural_specs_for(&node.name, &node.payload, show_rebar_cages);
@@ -565,6 +587,7 @@ pub fn Inspector() -> Element {
                             } else {
                                 None
                             };
+                            let export_node = node.clone();
                             rsx! {
                                 div { class: "section-subtitle", "Structural Specification" }
                                 div { class: "form-grid",
@@ -582,52 +605,80 @@ pub fn Inspector() -> Element {
                                     span { class: "field-value-mono", "{specs.rebar}" }
                                 }
                                 if let Some(sched) = rebar_schedule {
-                                    div { class: "section-subtitle", "BS 8666:2020 Bar Schedule" }
-                                    div { class: "rebar-schedule-card",
-                                        div { class: "rebar-spec-bar",
-                                            span { class: "pill-badge badge-accent", "{sched.grade_label}" }
-                                            span { class: "pill-badge badge-muted rebar-cover-pill tabular-nums", "c_nom = {sched.cover_mm} mm" }
-                                            span { class: "field-value-mono", "{sched.member_ref}" }
-                                        }
-                                        div { class: "rebar-kpi-grid",
-                                            div { class: "rebar-kpi-cell",
-                                                span { class: "rebar-kpi-lbl", "Total Mass" }
-                                                span { class: "rebar-kpi-val tabular-nums", "{sched.total_mass_kg:.1} kg" }
+                                    {
+                                        let export_ref = sched.member_ref.clone();
+                                        rsx! {
+                                            div { class: "section-subtitle section-subtitle-action",
+                                                span { "BS 8666:2020 Bar Schedule" }
+                                                button {
+                                                    class: "btn-compact-export",
+                                                    r#type: "button",
+                                                    title: "Export BS 8666:2020 3D rebar cage as IFC4.3",
+                                                    onclick: move |_| {
+                                                        let mut app = state.write();
+                                                        let stem = format!(
+                                                            "aecr_rebar_{}",
+                                                            export_ref.to_ascii_lowercase().replace('-', "")
+                                                        );
+                                                        export_to_temp_status(
+                                                            &mut app,
+                                                            &stem,
+                                                            "ifc",
+                                                            "IFC4.3 Rebar",
+                                                            "IFC4.3 Rebar",
+                                                            |_st, path| export_member_rebar_ifc43(&export_node, path),
+                                                        );
+                                                    },
+                                                    "Export IFC4.3"
+                                                }
                                             }
-                                            div { class: "rebar-kpi-cell",
-                                                span { class: "rebar-kpi-lbl", "Bar Count" }
-                                                span { class: "rebar-kpi-val tabular-nums", "{sched.bar_count}" }
-                                            }
-                                            div { class: "rebar-kpi-cell",
-                                                span { class: "rebar-kpi-lbl", "Rebar Ratio" }
-                                                span { class: "rebar-kpi-val tabular-nums", "{sched.rebar_ratio_kg_per_m3:.1} kg/m³" }
-                                            }
-                                        }
-                                        div { class: "rebar-marks-list",
-                                            for (idx, mark) in sched.marks.into_iter().enumerate() {
-                                                {
-                                                    let dot_cls = if mark.shape_code == "51" {
-                                                        "rebar-dot rebar-dot-link"
-                                                    } else {
-                                                        "rebar-dot rebar-dot-main"
-                                                    };
-                                                    let cut_len = format_u32_mm(mark.cutting_length_mm);
-                                                    let shape_detail = if let Some(sp) = mark.spacing_note {
-                                                        format!("Shape {} · {} · L={}", mark.shape_code, sp, cut_len)
-                                                    } else {
-                                                        format!("Shape {} · L={}", mark.shape_code, cut_len)
-                                                    };
-                                                    rsx! {
-                                                        div { key: "mark-{idx}-{mark.bar_mark}-{mark.cutting_length_mm}", class: "rebar-mark-row",
-                                                            div { class: "rebar-mark-top",
-                                                                div { class: "rebar-mark-id",
-                                                                    span { class: "{dot_cls}" }
-                                                                    span { class: "pill-badge badge-muted tabular-nums", "{mark.bar_mark}" }
-                                                                    span { class: "field-value-mono", "{mark.role} · {mark.count} {mark.type_size}" }
+                                            div { class: "rebar-schedule-card",
+                                                div { class: "rebar-spec-bar",
+                                                    span { class: "pill-badge badge-accent", "{sched.grade_label}" }
+                                                    span { class: "pill-badge badge-muted rebar-cover-pill tabular-nums", "c_nom = {sched.cover_mm} mm" }
+                                                    span { class: "field-value-mono", "{sched.member_ref}" }
+                                                }
+                                                div { class: "rebar-kpi-grid",
+                                                    div { class: "rebar-kpi-cell",
+                                                        span { class: "rebar-kpi-lbl", "Total Mass" }
+                                                        span { class: "rebar-kpi-val tabular-nums", "{sched.total_mass_kg:.1} kg" }
+                                                    }
+                                                    div { class: "rebar-kpi-cell",
+                                                        span { class: "rebar-kpi-lbl", "Bar Count" }
+                                                        span { class: "rebar-kpi-val tabular-nums", "{sched.bar_count}" }
+                                                    }
+                                                    div { class: "rebar-kpi-cell",
+                                                        span { class: "rebar-kpi-lbl", "Rebar Ratio" }
+                                                        span { class: "rebar-kpi-val tabular-nums", "{sched.rebar_ratio_kg_per_m3:.1} kg/m³" }
+                                                    }
+                                                }
+                                                div { class: "rebar-marks-list",
+                                                    for (idx, mark) in sched.marks.into_iter().enumerate() {
+                                                        {
+                                                            let dot_cls = if mark.shape_code == "51" {
+                                                                "rebar-dot rebar-dot-link"
+                                                            } else {
+                                                                "rebar-dot rebar-dot-main"
+                                                            };
+                                                            let cut_len = format_u32_mm(mark.cutting_length_mm);
+                                                            let shape_detail = if let Some(sp) = mark.spacing_note {
+                                                                format!("Shape {} · {} · L={}", mark.shape_code, sp, cut_len)
+                                                            } else {
+                                                                format!("Shape {} · L={}", mark.shape_code, cut_len)
+                                                            };
+                                                            rsx! {
+                                                                div { key: "mark-{idx}-{mark.bar_mark}-{mark.cutting_length_mm}", class: "rebar-mark-row",
+                                                                    div { class: "rebar-mark-top",
+                                                                        div { class: "rebar-mark-id",
+                                                                            span { class: "{dot_cls}" }
+                                                                            span { class: "pill-badge badge-muted tabular-nums", "{mark.bar_mark}" }
+                                                                            span { class: "field-value-mono", "{mark.role} · {mark.count} {mark.type_size}" }
+                                                                        }
+                                                                        span { class: "field-value-mono tabular-nums", "{mark.total_mass_kg:.1} kg" }
+                                                                    }
+                                                                    div { class: "rebar-mark-sub tabular-nums", "{shape_detail}" }
                                                                 }
-                                                                span { class: "field-value-mono tabular-nums", "{mark.total_mass_kg:.1} kg" }
                                                             }
-                                                            div { class: "rebar-mark-sub tabular-nums", "{shape_detail}" }
                                                         }
                                                     }
                                                 }
@@ -636,8 +687,13 @@ pub fn Inspector() -> Element {
                                     }
                                 } else {
                                     PayloadEditor { node_id: node.id, payload: node.payload }
+                                    if show_section_card {
+                                        {render_section_cutaway_card(section_box, state, bridge)}
+                                    }
                                 }
                             }
+                        } else if show_section_card {
+                            render_section_cutaway_card(section_box, state, bridge)
                         } else {
                             rsx! {
                                 div { class: "empty-hint", "Select an element in the Model Browser or 3D Viewport." }
@@ -1092,6 +1148,176 @@ fn render_electrical_telemetry_panel() -> Element {
                                     }
                                 }
                                 div { class: "rebar-mark-sub tabular-nums", "{row.metrics_label}" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn render_section_cutaway_card(
+    section_box: SectionBox,
+    mut state: Signal<AppState>,
+    bridge: CopyValue<SharedViewportBridge>,
+) -> Element {
+    let step_axes = [
+        ("X Max", 0_usize, 0.50_f64),
+        ("Y Max", 1_usize, 0.50_f64),
+        ("Z Max", 2_usize, 0.30_f64),
+    ];
+
+    rsx! {
+        div { class: "section-subtitle", "Section Box Cutaway" }
+        div { class: "rebar-schedule-card section-cut-card",
+            div { class: "form-grid section-cut-grid",
+                for (lbl, axis, step_m) in step_axes {
+                    span { key: "sc-lbl-{axis}", class: "field-label", "{lbl}" }
+                    div { class: "dim-stepper",
+                        button {
+                            class: "dim-step-btn",
+                            r#type: "button",
+                            title: "Decrease {lbl}",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                if let Err(err) = app.adjust_section_face_max(axis, -step_m) {
+                                    app.status_message = format!("Section error: {err}");
+                                }
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "-"
+                        }
+                        span { class: "dim-step-val tabular-nums", "{section_box.max[axis]:.2} m" }
+                        button {
+                            class: "dim-step-btn",
+                            r#type: "button",
+                            title: "Increase {lbl}",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                if let Err(err) = app.adjust_section_face_max(axis, step_m) {
+                                    app.status_message = format!("Section error: {err}");
+                                }
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "+"
+                        }
+                    }
+                }
+            }
+            button {
+                class: "btn section-reset-btn",
+                r#type: "button",
+                onclick: move |_| {
+                    let mut app = state.write();
+                    if let Err(err) = app.reset_section_box() {
+                        app.status_message = format!("Section reset error: {err}");
+                    }
+                    sync_bridge(&bridge.read(), &app);
+                },
+                "Reset Cutaway"
+            }
+        }
+    }
+}
+
+fn render_thermal_telemetry_panel() -> Element {
+    let Ok(therm) = meridian_thermal_envelope() else {
+        return rsx! {
+            div { class: "empty-hint", "Thermal envelope telemetry unavailable." }
+        };
+    };
+
+    let (badge_cls, badge_lbl, banner_title) = if therm.code_compliant {
+        ("pill-badge badge-success", "PASS", "MS 1525 / ASHRAE 90.1")
+    } else {
+        ("pill-badge badge-danger", "FAIL", "MS 1525 / ASHRAE 90.1")
+    };
+
+    let ottv_lbl = format!(
+        "{:.1} W/m² ≤ {:.0}",
+        therm.overall_ottv_w_m2, therm.max_ottv_w_m2
+    );
+    let rttv_lbl = format!(
+        "{:.1} W/m² ≤ {:.0}",
+        therm.overall_rttv_w_m2, therm.max_rttv_w_m2
+    );
+    let cooling_lbl = format!(
+        "{:.1} kW (Hr {:02}:00)",
+        therm.peak_cooling_kw, therm.peak_cooling_hour
+    );
+    let shgc_lbl = format!(
+        "{:.2} (Low-E · WWR {:.0}%)",
+        therm.glazing_shgc,
+        therm.overall_wwr * 100.0
+    );
+    let uval_lbl = format!(
+        "{:.2} / {:.2} W/m²K",
+        therm.wall_u_value, therm.roof_u_value
+    );
+
+    rsx! {
+        div { class: "section-subtitle elec-section-subtitle", "Envelope Thermal Compliance" }
+        div { class: "dc-ratio-banner elec-dc-banner",
+            div { class: "dc-ratio-main",
+                span { class: "field-label", "OTTV / RTTV · RTS 24h" }
+                span { class: "dc-ratio-value thermal-banner-value tabular-nums", "{banner_title}" }
+            }
+            span { class: "{badge_cls}", "{badge_lbl}" }
+        }
+        div { class: "form-grid form-grid-ec2 form-grid-elec",
+            span { class: "field-label", "Overall OTTV" }
+            span { class: "field-value-mono tabular-nums", "{ottv_lbl}" }
+            span { class: "field-label", "Roof RTTV" }
+            span { class: "field-value-mono tabular-nums", "{rttv_lbl}" }
+            span { class: "field-label", "Peak Cooling" }
+            span { class: "field-value-mono tabular-nums", "{cooling_lbl}" }
+            span { class: "field-label", "Glazing SHGC" }
+            span { class: "field-value-mono tabular-nums", "{shgc_lbl}" }
+            span { class: "field-label", "Wall / Roof U" }
+            span { class: "field-value-mono tabular-nums", "{uval_lbl}" }
+        }
+        div { class: "section-subtitle elec-section-subtitle", "Orientation Breakdown" }
+        div { class: "rebar-schedule-card elec-schedule-card",
+            div { class: "rebar-marks-list",
+                for surf in &therm.surfaces {
+                    {
+                        let dot_cls = match surf.orientation {
+                            ThermalOrientation::North => "rebar-dot thermal-dot-north",
+                            ThermalOrientation::South => "rebar-dot thermal-dot-south",
+                            ThermalOrientation::East => "rebar-dot thermal-dot-east",
+                            ThermalOrientation::West => "rebar-dot thermal-dot-west",
+                            ThermalOrientation::Roof => "rebar-dot thermal-dot-roof",
+                        };
+                        let ratio_lbl = if surf.orientation == ThermalOrientation::Roof {
+                            "SRR"
+                        } else {
+                            "WWR"
+                        };
+                        let row_name = if surf.is_peak {
+                            "West (Peak)"
+                        } else {
+                            surf.label
+                        };
+                        let val_lbl = format!("{:.1} W/m²", surf.heat_gain_w_m2);
+                        let sub_lbl = format!(
+                            "{ratio_lbl} {:.0}% · U {:.2} · Cond {:.1} · Sol {:.1}",
+                            surf.opening_ratio * 100.0,
+                            surf.opaque_u_value,
+                            surf.conduction_w_m2,
+                            surf.solar_w_m2,
+                        );
+                        rsx! {
+                            div { key: "therm-row-{surf.id}", class: "rebar-mark-row",
+                                div { class: "rebar-mark-top",
+                                    div { class: "rebar-mark-id",
+                                        span { class: "{dot_cls}" }
+                                        span { class: "pill-badge badge-muted tabular-nums", "{surf.short_tag}" }
+                                        span { class: "field-value-mono thermal-surf-label", "{row_name}" }
+                                    }
+                                    span { class: "field-value-mono thermal-gain-val tabular-nums", "{val_lbl}" }
+                                }
+                                div { class: "rebar-mark-sub tabular-nums", "{sub_lbl}" }
                             }
                         }
                     }

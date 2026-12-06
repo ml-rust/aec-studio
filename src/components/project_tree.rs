@@ -11,6 +11,7 @@ use crate::civil_detail::{PAD_ELEVATION_M, ROAD_WIDTH_M, meridian_civil_site};
 use crate::electrical_detail::meridian_electrical_system;
 use crate::mep_detail::meridian_mep_system;
 use crate::state::AppState;
+use crate::thermal_detail::{ThermalOrientation, meridian_thermal_envelope};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// Discipline mode governing which hierarchy renders in the Left Browser `Model` tab.
@@ -24,6 +25,8 @@ pub enum DisciplineTreeMode {
     Civil,
     /// Electrical power supply, sub-boards, cable trays, and LED lighting browser.
     Electrical,
+    /// Thermal envelope OTTV/RTTV facade and roof orientation browser.
+    Thermal,
 }
 
 /// Resolves the active [`DisciplineTreeMode`] from the viewport overlay flags.
@@ -32,6 +35,7 @@ pub const fn resolve_discipline_tree_mode(
     show_mep_systems: bool,
     show_civil_site: bool,
     show_electrical: bool,
+    show_thermal_envelope: bool,
 ) -> DisciplineTreeMode {
     if show_mep_systems {
         DisciplineTreeMode::Mep
@@ -39,6 +43,8 @@ pub const fn resolve_discipline_tree_mode(
         DisciplineTreeMode::Civil
     } else if show_electrical {
         DisciplineTreeMode::Electrical
+    } else if show_thermal_envelope {
+        DisciplineTreeMode::Thermal
     } else {
         DisciplineTreeMode::Structure
     }
@@ -72,6 +78,9 @@ pub const DEFAULT_CIVIL_ITEM_ID: &str = "tin";
 
 /// Default active item identifier in the Electrical Browser (`MSB-01 1600 A`).
 pub const DEFAULT_ELECTRICAL_ITEM_ID: &str = "msb-01";
+
+/// Default active item identifier in the Thermal Envelope Browser (`West Facade (Peak)`).
+pub const DEFAULT_THERMAL_ITEM_ID: &str = "west";
 
 /// Builds the live MEP Systems Browser groups backed by [`meridian_mep_system`].
 #[must_use]
@@ -264,6 +273,63 @@ pub fn electrical_browser_groups() -> Vec<DisciplineBrowserGroup> {
     ]
 }
 
+/// Builds the live Thermal Envelope Browser groups backed by [`meridian_thermal_envelope`].
+#[must_use]
+pub fn thermal_browser_groups() -> Vec<DisciplineBrowserGroup> {
+    let items = match meridian_thermal_envelope() {
+        Ok(therm) => therm
+            .surfaces
+            .iter()
+            .map(|surf| {
+                let dot_class = match surf.orientation {
+                    ThermalOrientation::North => "rebar-dot thermal-dot-north",
+                    ThermalOrientation::South => "rebar-dot thermal-dot-south",
+                    ThermalOrientation::East => "rebar-dot thermal-dot-east",
+                    ThermalOrientation::West => "rebar-dot thermal-dot-west",
+                    ThermalOrientation::Roof => "rebar-dot thermal-dot-roof",
+                };
+                DisciplineBrowserItem {
+                    id: surf.id,
+                    label: surf.label.to_owned(),
+                    dot_class,
+                }
+            })
+            .collect(),
+        Err(_) => vec![
+            DisciplineBrowserItem {
+                id: "north",
+                label: "North Facade".to_owned(),
+                dot_class: "rebar-dot thermal-dot-north",
+            },
+            DisciplineBrowserItem {
+                id: "south",
+                label: "South Facade".to_owned(),
+                dot_class: "rebar-dot thermal-dot-south",
+            },
+            DisciplineBrowserItem {
+                id: "east",
+                label: "East Facade".to_owned(),
+                dot_class: "rebar-dot thermal-dot-east",
+            },
+            DisciplineBrowserItem {
+                id: DEFAULT_THERMAL_ITEM_ID,
+                label: "West Facade (Peak)".to_owned(),
+                dot_class: "rebar-dot thermal-dot-west",
+            },
+            DisciplineBrowserItem {
+                id: "roof",
+                label: "Roof Assembly".to_owned(),
+                dot_class: "rebar-dot thermal-dot-roof",
+            },
+        ],
+    };
+
+    vec![DisciplineBrowserGroup {
+        title: "Thermal Envelope",
+        items,
+    }]
+}
+
 /// Hierarchical browser inside the Left Browser `Model` tab (`Structure`, `MEP`, `Civil`, or `Electrical`).
 #[component]
 pub fn ProjectTree() -> Element {
@@ -273,6 +339,7 @@ pub fn ProjectTree() -> Element {
     let selected_mep_id = use_signal(|| DEFAULT_MEP_ITEM_ID);
     let selected_civil_id = use_signal(|| DEFAULT_CIVIL_ITEM_ID);
     let selected_elec_id = use_signal(|| DEFAULT_ELECTRICAL_ITEM_ID);
+    let selected_thermal_id = use_signal(|| DEFAULT_THERMAL_ITEM_ID);
 
     let (tree_mode, levels_grouped, datums, selected, overlay_map) = {
         let app = state.read();
@@ -280,6 +347,7 @@ pub fn ProjectTree() -> Element {
             app.show_mep_systems,
             app.show_civil_site,
             app.show_electrical,
+            app.show_thermal_envelope,
         );
         if mode != DisciplineTreeMode::Structure {
             (
@@ -336,6 +404,14 @@ pub fn ProjectTree() -> Element {
                 "elec",
                 electrical_browser_groups(),
                 selected_elec_id,
+                state,
+            );
+        }
+        DisciplineTreeMode::Thermal => {
+            return render_discipline_browser(
+                "therm",
+                thermal_browser_groups(),
+                selected_thermal_id,
                 state,
             );
         }
@@ -654,29 +730,48 @@ fn non_ok_badge(state: OverlayState) -> Option<(&'static str, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_CIVIL_ITEM_ID, DEFAULT_ELECTRICAL_ITEM_ID, DEFAULT_MEP_ITEM_ID, DisciplineTreeMode,
-        civil_browser_groups, electrical_browser_groups, mep_browser_groups,
-        resolve_discipline_tree_mode,
+        DEFAULT_CIVIL_ITEM_ID, DEFAULT_ELECTRICAL_ITEM_ID, DEFAULT_MEP_ITEM_ID,
+        DEFAULT_THERMAL_ITEM_ID, DisciplineTreeMode, civil_browser_groups,
+        electrical_browser_groups, mep_browser_groups, resolve_discipline_tree_mode,
+        thermal_browser_groups,
     };
 
     #[test]
-    fn discipline_tree_mode_tracks_mep_civil_electrical_and_structure() {
+    fn discipline_tree_mode_tracks_mep_civil_electrical_thermal_and_structure() {
         assert_eq!(
-            resolve_discipline_tree_mode(false, false, false),
+            resolve_discipline_tree_mode(false, false, false, false),
             DisciplineTreeMode::Structure
         );
         assert_eq!(
-            resolve_discipline_tree_mode(true, false, false),
+            resolve_discipline_tree_mode(true, false, false, false),
             DisciplineTreeMode::Mep
         );
         assert_eq!(
-            resolve_discipline_tree_mode(false, true, false),
+            resolve_discipline_tree_mode(false, true, false, false),
             DisciplineTreeMode::Civil
         );
         assert_eq!(
-            resolve_discipline_tree_mode(false, false, true),
+            resolve_discipline_tree_mode(false, false, true, false),
             DisciplineTreeMode::Electrical
         );
+        assert_eq!(
+            resolve_discipline_tree_mode(false, false, false, true),
+            DisciplineTreeMode::Thermal
+        );
+    }
+
+    #[test]
+    fn thermal_browser_groups_include_five_orientations_with_west_peak_default() {
+        let groups = thermal_browser_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].title, "Thermal Envelope");
+        assert_eq!(groups[0].items.len(), 5);
+        assert_eq!(groups[0].items[0].label, "North Facade");
+        assert_eq!(groups[0].items[1].label, "South Facade");
+        assert_eq!(groups[0].items[2].label, "East Facade");
+        assert_eq!(groups[0].items[3].id, DEFAULT_THERMAL_ITEM_ID);
+        assert_eq!(groups[0].items[3].label, "West Facade (Peak)");
+        assert_eq!(groups[0].items[4].label, "Roof Assembly");
     }
 
     #[test]

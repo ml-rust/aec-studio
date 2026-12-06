@@ -21,6 +21,7 @@ enum ToolAction {
     SetMepSystems(bool),
     SetCivilSite(bool),
     SetElectrical { toggle: bool, open_sld: bool },
+    SetThermalEnvelope(bool),
     OpenAnalysis,
     OpenView(StudioView),
 }
@@ -535,6 +536,12 @@ const MEP_GROUPS: &[ToolGroup] = &[
                 has_flyout: false,
                 action: ToolAction::SetMepSystems(true),
             },
+            ToolItem {
+                label: "Thermal",
+                icon: RibbonIcon::Loads,
+                has_flyout: false,
+                action: ToolAction::SetThermalEnvelope(true),
+            },
         ],
     },
     ToolGroup {
@@ -697,6 +704,7 @@ pub fn Toolstrip() -> Element {
         show_mep_systems,
         show_civil_site,
         show_electrical,
+        show_thermal_envelope,
         studio_view,
     ) = {
         let app = state.read();
@@ -710,6 +718,7 @@ pub fn Toolstrip() -> Element {
             app.show_mep_systems,
             app.show_civil_site,
             app.show_electrical,
+            app.show_thermal_envelope,
             app.studio_view,
         )
     };
@@ -757,6 +766,9 @@ pub fn Toolstrip() -> Element {
                                     ToolAction::SetCivilSite(toggle) => toggle && show_civil_site,
                                     ToolAction::SetElectrical { toggle, .. } => {
                                         toggle && show_electrical
+                                    }
+                                    ToolAction::SetThermalEnvelope(toggle) => {
+                                        toggle && show_thermal_envelope
                                     }
                                     ToolAction::OpenAnalysis => {
                                         analysis_overlay
@@ -834,6 +846,15 @@ pub fn Toolstrip() -> Element {
                                                             == Some(BottomDrawerTab::ElectricalSld)
                                                     {
                                                         app.set_bottom_drawer_tab(None);
+                                                    }
+                                                }
+                                                ToolAction::SetThermalEnvelope(toggle) => {
+                                                    app.set_studio_view(StudioView::Model3D);
+                                                    app.set_authoring_tool(AuthoringTool::Select);
+                                                    if toggle {
+                                                        app.toggle_show_thermal_envelope();
+                                                    } else {
+                                                        app.set_show_thermal_envelope(true);
                                                     }
                                                 }
                                                 ToolAction::OpenAnalysis => {

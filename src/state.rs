@@ -283,6 +283,7 @@ enum ViewportOverlaySlot {
     Mep,
     Civil,
     Electrical,
+    Thermal,
 }
 
 /// Active tab displayed in the workbench bottom dock.
@@ -392,6 +393,8 @@ pub struct AppState {
     /// Whether live 3D electrical distribution switchgear, rising busbar, cable trays, and LED
     /// luminaires are displayed.
     pub show_electrical: bool,
+    /// Whether live 3D thermal envelope OTTV/RTTV facade heat-gain shading is displayed.
+    pub show_thermal_envelope: bool,
     /// Active structural analysis load combination label (default `"ULS 01"`).
     pub active_load_case: String,
     /// Active tab in the `248px` Left Browser (`Model | Views | Coord`).
@@ -952,6 +955,7 @@ impl AppState {
             show_mep_systems: false,
             show_civil_site: false,
             show_electrical: false,
+            show_thermal_envelope: false,
             active_load_case: "ULS 01".to_owned(),
             browser_tab: BrowserTab::Model,
             inspector_tab: InspectorTab::Properties,
@@ -1028,12 +1032,14 @@ impl AppState {
             || self.show_rebar_cages
             || self.show_mep_systems
             || self.show_civil_site
-            || self.show_electrical;
+            || self.show_electrical
+            || self.show_thermal_envelope;
         self.analysis_overlay = false;
         self.show_rebar_cages = false;
         self.show_mep_systems = false;
         self.show_civil_site = false;
         self.show_electrical = false;
+        self.show_thermal_envelope = false;
         changed
     }
 
@@ -1049,10 +1055,13 @@ impl AppState {
             ViewportOverlaySlot::Mep => self.show_mep_systems,
             ViewportOverlaySlot::Civil => self.show_civil_site,
             ViewportOverlaySlot::Electrical => self.show_electrical,
+            ViewportOverlaySlot::Thermal => self.show_thermal_envelope,
         };
         if enabled {
-            let was_discipline_cam =
-                self.show_civil_site || self.show_mep_systems || self.show_electrical;
+            let was_discipline_cam = self.show_civil_site
+                || self.show_mep_systems
+                || self.show_electrical
+                || self.show_thermal_envelope;
             let mut changed = self.clear_all_viewport_overlays();
             match target {
                 ViewportOverlaySlot::Analysis => {
@@ -1109,6 +1118,20 @@ impl AppState {
                         self.camera = cam;
                     }
                 }
+                ViewportOverlaySlot::Thermal => {
+                    changed |= !was_active;
+                    self.show_thermal_envelope = true;
+                    if !self.selected.is_empty() {
+                        self.selected.clear();
+                        self.recompute_overlay_states();
+                        self.bump_overlay_revision();
+                    }
+                    if let Ok(cam) =
+                        OrbitCamera::new([9.0, 6.0, 5.5], -0.68, 0.40, 29.5, self.camera.projection)
+                    {
+                        self.camera = cam;
+                    }
+                }
             }
             if was_discipline_cam
                 && !matches!(
@@ -1116,6 +1139,7 @@ impl AppState {
                     ViewportOverlaySlot::Civil
                         | ViewportOverlaySlot::Mep
                         | ViewportOverlaySlot::Electrical
+                        | ViewportOverlaySlot::Thermal
                 )
                 && let Ok(cam) =
                     OrbitCamera::new([9.0, 6.0, 5.4], -0.68, 0.36, 28.0, self.camera.projection)
@@ -1127,8 +1151,10 @@ impl AppState {
                 self.bump_scene_revision();
             }
         } else if was_active {
-            let was_discipline_cam =
-                self.show_civil_site || self.show_mep_systems || self.show_electrical;
+            let was_discipline_cam = self.show_civil_site
+                || self.show_mep_systems
+                || self.show_electrical
+                || self.show_thermal_envelope;
             self.clear_all_viewport_overlays();
             if was_discipline_cam
                 && let Ok(cam) =
@@ -1206,6 +1232,21 @@ impl AppState {
     pub fn toggle_show_electrical(&mut self) {
         let next = !self.show_electrical;
         self.set_show_electrical(next);
+    }
+
+    /// Enables or disables live 3D thermal envelope OTTV/RTTV facade heat-gain shading.
+    pub fn set_show_thermal_envelope(&mut self, enabled: bool) {
+        self.apply_viewport_overlay(
+            ViewportOverlaySlot::Thermal,
+            enabled,
+            "Thermal envelope 3D active (OTTV · RTTV · mepr 0.2)".to_owned(),
+        );
+    }
+
+    /// Toggles live 3D thermal envelope OTTV/RTTV overlay mode on or off.
+    pub fn toggle_show_thermal_envelope(&mut self) {
+        let next = !self.show_thermal_envelope;
+        self.set_show_thermal_envelope(next);
     }
 
     /// Switches the active Left Browser tab (`Model | Views | Library | Coord`).
@@ -2274,6 +2315,50 @@ impl AppState {
         Ok(())
     }
 
+    /// Nudges the `+X`, `+Y`, or `+Z` max face (`axis` in `0..3`) of the section box by `delta_m`,
+    /// clamping smoothly within `[min + 0.50 m, world_max + 0.50 m]`.
+    pub fn adjust_section_face_max(&mut self, axis: usize, delta_m: f64) -> Result<f64, AppError> {
+        if axis >= 3 {
+            return Err(AppError::InvalidInput(format!(
+                "section axis {axis} out of range 0..3"
+            )));
+        }
+        if !delta_m.is_finite() {
+            return Err(AppError::InvalidInput(format!(
+                "section offset delta must be finite, got {delta_m}"
+            )));
+        }
+        let face = 2 * axis + 1;
+        let min_limit = self.section_box.min[axis] + 0.50;
+        let max_limit = if self.world_bounds.is_empty() {
+            100.0
+        } else {
+            self.world_bounds.max[axis] + 0.50
+        }
+        .max(min_limit);
+        let next = (self.section_box.max[axis] + delta_m).clamp(min_limit, max_limit);
+        self.section_box.set_face_active(face, true)?;
+        self.section_box.set_face_offset(face, next)?;
+        let axis_lbl = match axis {
+            0 => "X",
+            1 => "Y",
+            _ => "Z",
+        };
+        self.status_message = format!("Section {axis_lbl} Max: {next:.2} m");
+        self.bump_scene_revision();
+        Ok(next)
+    }
+
+    /// Resets the section box bounds back to the full scene `world_bounds`.
+    pub fn reset_section_box(&mut self) -> Result<(), AppError> {
+        if !self.world_bounds.is_empty() {
+            self.section_box = SectionBox::from_aabb(self.world_bounds)?;
+        }
+        self.status_message = "Section box cutaway reset".to_owned();
+        self.bump_scene_revision();
+        Ok(())
+    }
+
     /// Marks staged AI diff group `id` as accepted.
     pub fn accept_diff_group(&mut self, id: u64) -> Result<(), AppError> {
         self.diff_session.accept_group(id)?;
@@ -2992,6 +3077,7 @@ mod tests {
         assert!(!state.show_mep_systems);
         assert!(!state.show_civil_site);
         assert!(!state.show_electrical);
+        assert!(!state.show_thermal_envelope);
 
         state.set_analysis_overlay(true);
         assert!(
@@ -3000,6 +3086,7 @@ mod tests {
                 && !state.show_mep_systems
                 && !state.show_civil_site
                 && !state.show_electrical
+                && !state.show_thermal_envelope
         );
 
         state.set_show_rebar_cages(true);
@@ -3009,6 +3096,7 @@ mod tests {
                 && !state.show_mep_systems
                 && !state.show_civil_site
                 && !state.show_electrical
+                && !state.show_thermal_envelope
         );
 
         state.toggle_show_mep_systems();
@@ -3018,6 +3106,7 @@ mod tests {
                 && state.show_mep_systems
                 && !state.show_civil_site
                 && !state.show_electrical
+                && !state.show_thermal_envelope
         );
 
         state.toggle_show_electrical();
@@ -3027,6 +3116,17 @@ mod tests {
                 && !state.show_mep_systems
                 && !state.show_civil_site
                 && state.show_electrical
+                && !state.show_thermal_envelope
+        );
+
+        state.toggle_show_thermal_envelope();
+        assert!(
+            !state.analysis_overlay
+                && !state.show_rebar_cages
+                && !state.show_mep_systems
+                && !state.show_civil_site
+                && !state.show_electrical
+                && state.show_thermal_envelope
         );
 
         state.toggle_show_civil_site();
@@ -3036,6 +3136,7 @@ mod tests {
                 && !state.show_mep_systems
                 && state.show_civil_site
                 && !state.show_electrical
+                && !state.show_thermal_envelope
         );
 
         state.toggle_show_civil_site();
@@ -3045,6 +3146,7 @@ mod tests {
                 && !state.show_mep_systems
                 && !state.show_civil_site
                 && !state.show_electrical
+                && !state.show_thermal_envelope
         );
         Ok(())
     }

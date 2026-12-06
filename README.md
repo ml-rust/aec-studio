@@ -51,7 +51,7 @@ Interactive 3D/2D BIM authoring, zero-readback GPU compositing, live physics and
 - **54-family Library & multi-discipline authoring**: Searchable 4-tab Left Browser (`Model`/`Views`/`Library`/`Coord`) covering 54 parametric families across Architecture, Structure, MEP, and Civil with live click-to-place, `Ref Level` (`L01`/`L02`/`L03`/`Roof`) and rotation controls, rich 3D mesh tessellation (gable roofs with overhangs, staircases with balusters, precast benches, broadleaf/palm trees, ramps, railings, pad footings), and interactive CAD tools (`Select`, `Wall`, `Column`, `Beam`, `Measure`, `Move`, `Cmd+K` palette).
 - **2D documentation and batch publishing**: Live ISO A3 plan sheets, symbolic slicing, PDF/A-2b calculation dossiers, IEC 60617 single-line diagrams, DXF R2000, and multi-sheet `TransmittalMatrix` publishing.
 - **3D Rebar Cages & Eurocode 2 checks**: X-ray concrete mode rendering real 3D longitudinal bars (`B20`/`B25`) and `Shape 51` closed seismic stirrups (`B10`) from `aecr::rebar_cage::RebarCage3D`, reconciled 1:1 with BS 8666:2020 Bar Bending Schedules and coupled directly to Eurocode 2 sagging (`M_Rd+`), hogging (`M_Rd-`), stirrup shear (`V_Rd,s`), and SLS checks.
-- **3D MEP, Electrical & Civil Engineering**: Live `mepr`-sized HVAC supply ductwork, chilled water loops, fire risers, and diffusers (`ASHRAE 90.1 / MS 1525`); `electr` Newton-Raphson load flow, IEC 60909 short-circuit faults, 3D switchgear/busbar/trays/LEDs, and embedded IEC 60617 Single-Line Diagrams; plus `aecr-civil` triangulated TIN terrain with `0.5 m` contours, curved road corridors, earthworks cut/fill, and stormwater OSD ponds (`MSMA / HDS-5`).
+- **3D MEP, Electrical, Thermal & Civil Engineering**: Live `mepr`-sized HVAC supply ductwork, chilled water loops, fire risers, and diffusers (`ASHRAE 90.1 / MS 1525`); `mepr::thermal` 3D facade OTTV/RTTV heat-gain contours and RTS cooling load; `electr` Newton-Raphson load flow, IEC 60909 faults, 3D switchgear/busbar/trays/LEDs, and embedded IEC 60617 Single-Line Diagrams; plus `aecr-civil` triangulated TIN terrain with `0.5 m` contours, curved road corridors, earthworks cut/fill, and stormwater OSD ponds (`MSMA / HDS-5`).
 - **5D cost and rebar**: Virtualized BOQ table, OOXML `.xlsx` workbooks, and BS 8666:2020 Bar Bending Schedules.
 - **Coordination and AI**: Multi-discipline IFC4.3 links, stateful 3D clash detection with BCF 3.0 `.bcfzip` export, ISO 19650 CDE push/pull with borrow locks, ACID `DRAFT_WAL` crash recovery, and a 13-tool live open-session MCP server with Spatial Diff staging.
 
@@ -68,13 +68,17 @@ Interactive 3D/2D BIM authoring, zero-readback GPU compositing, live physics and
 
 ## Screenshots
 
-Captured on every push to `main` from the `dioxus-native` app (`17` zero-overlap views × `dark` and `light` themes = `34` PNGs on the [`screenshots`](https://github.com/ml-rust/aec-studio/tree/screenshots) branch).
+Captured on every push to `main` from the `dioxus-native` app (`18` zero-overlap views × `dark` and `light` themes = `36` PNGs on the [`screenshots`](https://github.com/ml-rust/aec-studio/tree/screenshots) branch).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/dark/studio-family-library.png">
   <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/light/studio-family-library.png">
   <img alt="AEC Studio 54-Family Parametric Library and 3D Authoring" src="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/dark/studio-family-library.png">
 </picture>
+
+| 3D Thermal Envelope (OTTV / RTTV) | 3D Section Cutaway & Poché Caps |
+| --- | --- |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/dark/studio-thermal-envelope.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/light/studio-thermal-envelope.png"><img alt="AEC Studio 3D Thermal Envelope OTTV and RTTV" src="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/dark/studio-thermal-envelope.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/dark/studio-section-cut.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/light/studio-section-cut.png"><img alt="AEC Studio 3D Section Cutaway and Gizmo" src="https://raw.githubusercontent.com/ml-rust/aec-studio/screenshots/dark/studio-section-cut.png"></picture> |
 
 | 3D Electrical Distribution & IEC 60617 SLD | 3D MEP Ductwork & Chilled Water Systems |
 | --- | --- |

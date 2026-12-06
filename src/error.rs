@@ -64,6 +64,9 @@ pub enum AppError {
     /// MEP HVAC duct or fluid network sizing error (`mepr`).
     #[error("MEP fluid/duct error: {0}")]
     MeprFluid(#[from] mepr::fluid::FluidError),
+    /// MEP thermal envelope OTTV/RTTV or ASHRAE RTS calculation error (`mepr`).
+    #[error("MEP thermal error: {0}")]
+    Mepr(#[from] mepr::core::MeprError),
     /// Civil terrain, alignment, earthworks, or stormwater error (`aecr-civil`).
     #[error("civil site error: {0}")]
     Civil(#[from] aecr::civil::CivilError),

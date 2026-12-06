@@ -15,7 +15,11 @@ use dioxus_native::prelude::*;
 
 use crate::authoring::AuthoringTool;
 use crate::state::{AppState, ThemeMode};
-use crate::viewport_bridge::{AecrViewportWidget, SharedViewportBridge, bridge_size, sync_bridge};
+use crate::thermal_detail::meridian_thermal_envelope;
+use crate::viewport_bridge::{
+    AecrViewportWidget, SharedViewportBridge, bridge_size, hit_test_section_handle,
+    project_section_handles, sync_bridge,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum DragKind {
@@ -23,6 +27,7 @@ enum DragKind {
     None,
     Orbit,
     Pan,
+    SectionHandle(usize),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -55,7 +60,10 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         show_mep_systems,
         show_civil_site,
         show_electrical,
+        show_thermal_envelope,
         section_enabled,
+        section_box,
+        world_bounds,
         camera,
         theme,
         viewport_size,
@@ -71,7 +79,10 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
             app.show_mep_systems,
             app.show_civil_site,
             app.show_electrical,
+            app.show_thermal_envelope,
             app.section_enabled,
+            app.section_box,
+            app.world_bounds,
             app.camera,
             app.theme,
             app.viewport_size,
@@ -132,6 +143,31 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         DatumCallouts::default()
     };
 
+    let section_handles = if !compact && section_enabled {
+        project_section_handles(&camera, &section_box, vp_wf, vp_hf)
+    } else {
+        Vec::new()
+    };
+
+    let section_chip_label = if section_enabled {
+        let mut parts = Vec::new();
+        let axes = [('X', 0_usize), ('Y', 1_usize), ('Z', 2_usize)];
+        for (ch, axis) in axes {
+            let trimmed =
+                !world_bounds.is_empty() && section_box.max[axis] < world_bounds.max[axis] - 0.05;
+            if trimmed {
+                parts.push(format!("{ch} {:.2}m", section_box.max[axis]));
+            }
+        }
+        if parts.is_empty() {
+            "SECTION BOX ACTIVE".to_owned()
+        } else {
+            format!("SECTION CUT · {}", parts.join(" · "))
+        }
+    } else {
+        String::new()
+    };
+
     let mut set_preset_view = move |azimuth: f64, elevation: f64, label: &'static str| {
         let mut app = state.write();
         if let Ok(cam) = OrbitCamera::new(
@@ -156,15 +192,44 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                     let coords = evt.element_coordinates();
                     let btn = evt.trigger_button();
                     let shift = evt.modifiers().shift();
-                    let kind = match btn {
-                        Some(MouseButton::Auxiliary | MouseButton::Secondary) => DragKind::Pan,
-                        Some(MouseButton::Primary) if shift => DragKind::Pan,
-                        Some(MouseButton::Primary) => DragKind::Orbit,
-                        _ => DragKind::None,
-                    };
                     if let Some((w, h)) = bridge_size(&bridge.read()) {
                         state.write().set_viewport_size(w, h);
                     }
+                    let (cur_section_on, cur_section_box, cur_cam, cur_vp) = {
+                        let app = state.read();
+                        (
+                            app.section_enabled,
+                            app.section_box,
+                            app.camera,
+                            app.viewport_size,
+                        )
+                    };
+                    let handle_hit = if !compact
+                        && cur_section_on
+                        && btn == Some(MouseButton::Primary)
+                        && !shift
+                    {
+                        hit_test_section_handle(
+                            &cur_cam,
+                            &cur_section_box,
+                            f64::from(cur_vp.0.max(1)),
+                            f64::from(cur_vp.1.max(1)),
+                            coords.x,
+                            coords.y,
+                            18.0,
+                        )
+                    } else {
+                        None
+                    };
+                    let kind = match (handle_hit, btn) {
+                        (Some(handle), _) => DragKind::SectionHandle(handle.axis),
+                        (None, Some(MouseButton::Auxiliary | MouseButton::Secondary)) => {
+                            DragKind::Pan
+                        }
+                        (None, Some(MouseButton::Primary)) if shift => DragKind::Pan,
+                        (None, Some(MouseButton::Primary)) => DragKind::Orbit,
+                        _ => DragKind::None,
+                    };
                     drag.set(PointerDragState {
                         kind,
                         last_x: coords.x,
@@ -199,10 +264,26 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                     let res = match current_drag.kind {
                         DragKind::Orbit => app.orbit_by(dx, dy),
                         DragKind::Pan => app.pan_by(dx, dy),
+                        DragKind::SectionHandle(axis) => {
+                            let (w, h) = bridge_size(&bridge.read()).unwrap_or(app.viewport_size);
+                            let handles = project_section_handles(
+                                &app.camera,
+                                &app.section_box,
+                                f64::from(w.max(1)),
+                                f64::from(h.max(1)),
+                            );
+                            if let Some(hnd) = handles.into_iter().find(|h| h.axis == axis) {
+                                let delta_m = (dx * hnd.axis_ux + dy * hnd.axis_uy)
+                                    / hnd.px_per_meter.max(4.0);
+                                app.adjust_section_face_max(axis, delta_m).map(|_| ())
+                            } else {
+                                Ok(())
+                            }
+                        }
                         DragKind::None => Ok(()),
                     };
                     if let Err(err) = res {
-                        app.status_message = format!("Camera error: {err}");
+                        app.status_message = format!("Viewport error: {err}");
                     }
                     sync_bridge(&bridge.read(), &app);
                 },
@@ -366,6 +447,34 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                                 div { class: "ghost-snap-pill", style: "{snap_style}", "{ghost_snap_label}" }
                                 div { class: "ghost-dim-pill tabular-nums", style: "{dim_style}",
                                     "{ghost_span_label} · {ghost_label}"
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Interactive +X / +Y / +Z section-box drag handle axis tags
+                if !section_handles.is_empty() {
+                    div { class: "viewport-section-handles",
+                        for hnd in &section_handles {
+                            {
+                                let lx = (hnd.screen_x + 11.0).clamp(8.0, (vp_wf - 34.0).max(8.0));
+                                let ly = (hnd.screen_y - 16.0).clamp(8.0, (vp_hf - 28.0).max(8.0));
+                                let hits_viewcube = lx > vp_wf - 122.0 && ly < 192.0;
+                                let style = format!(
+                                    "left: {:.2}%; top: {:.2}%;",
+                                    (lx / vp_wf) * 100.0,
+                                    (ly / vp_hf) * 100.0
+                                );
+                                rsx! {
+                                    if !hits_viewcube {
+                                        span {
+                                            key: "sh-{hnd.label}",
+                                            class: "section-handle-pill tabular-nums",
+                                            style: "{style}",
+                                            "{hnd.label}"
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -566,7 +675,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                         }
                     }
                     if section_enabled {
-                        div { class: "section-active-chip", "SECTION BOX ACTIVE · Z CUT" }
+                        div { class: "section-active-chip tabular-nums", "{section_chip_label}" }
                     }
                 }
             }
@@ -669,6 +778,39 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                     div { class: "rebar-legend-row",
                         span { class: "rebar-dot elec-dot-led" }
                         span { class: "rebar-legend-text", "LED Panel (600x600)" }
+                    }
+                }
+            } else if show_thermal_envelope {
+                {
+                    let peak_lbl = match meridian_thermal_envelope() {
+                        Ok(t) => {
+                            let peak = t
+                                .surfaces
+                                .iter()
+                                .find(|s| s.is_peak)
+                                .map_or(t.overall_ottv_w_m2, |s| s.heat_gain_w_m2);
+                            format!("OTTV {:.1} · Peak {peak:.1} W/m²", t.overall_ottv_w_m2)
+                        }
+                        Err(_) => "Peak West 53.8 W/m²".to_owned(),
+                    };
+                    rsx! {
+                        div { class: "rebar-legend-hud thermal-legend-hud",
+                            div { class: "fea-legend-title",
+                                span { "Thermal OTTV (W/m²)" }
+                                span { class: "tabular-nums", "mepr 0.2" }
+                            }
+                            div { class: "thermal-legend-bar" }
+                            div { class: "fea-legend-ticks tabular-nums",
+                                span { "15" }
+                                span { "30" }
+                                span { "45" }
+                                span { "60 W/m²" }
+                            }
+                            div { class: "rebar-legend-row",
+                                span { class: "rebar-dot thermal-dot-west" }
+                                span { class: "rebar-legend-text tabular-nums", "{peak_lbl}" }
+                            }
+                        }
                     }
                 }
             }

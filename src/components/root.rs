@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use aecr_pig::{FamilyParamValue, SnapCandidate, SnapKind};
-use aecr_view::{FACE_MAX_Z, ProjectionMode, RenderMode};
+use aecr_view::{FACE_MAX_X, FACE_MAX_Z, ProjectionMode, RenderMode};
 use dioxus_native::prelude::*;
 use dioxus_native::winit::event::{ElementState, WindowEvent};
 use dioxus_native::winit::keyboard::ModifiersState;
@@ -73,6 +73,9 @@ pub struct StudioRootProps {
     /// Whether live 3D electrical switchgear, rising busbar, cable trays, and LED panel mode starts enabled.
     #[props(default)]
     pub initial_show_electrical: bool,
+    /// Whether live 3D thermal envelope OTTV/RTTV facade heat-gain mode starts enabled.
+    #[props(default)]
+    pub initial_show_thermal_envelope: bool,
     /// Initial Left Browser tab (`Model | Views | Coord`).
     #[props(default = BrowserTab::Model)]
     pub initial_browser_tab: BrowserTab,
@@ -103,6 +106,7 @@ pub const fn active_3d_tab_title(
     show_mep_systems: bool,
     show_civil_site: bool,
     show_electrical: bool,
+    show_thermal_envelope: bool,
     show_rebar_cages: bool,
 ) -> &'static str {
     if show_mep_systems {
@@ -111,6 +115,8 @@ pub const fn active_3d_tab_title(
         "3D Civil"
     } else if show_electrical {
         "3D Electrical"
+    } else if show_thermal_envelope {
+        "3D Thermal"
     } else if show_rebar_cages {
         "3D Rebar"
     } else {
@@ -142,6 +148,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     let initial_show_mep_systems = props.initial_show_mep_systems;
     let initial_show_civil_site = props.initial_show_civil_site;
     let initial_show_electrical = props.initial_show_electrical;
+    let initial_show_thermal_envelope = props.initial_show_thermal_envelope;
     let initial_browser_tab = props.initial_browser_tab;
     let initial_inspector_tab = props.initial_inspector_tab;
     let initial_bottom_drawer = props.initial_bottom_drawer;
@@ -219,9 +226,28 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                         s.select_node(None);
                     }
                 }
+                if initial_show_thermal_envelope {
+                    s.set_workspace_role(WorkspaceRole::Mep);
+                    s.set_show_thermal_envelope(true);
+                    if initial_selected_name.is_none() && !s.selected.is_empty() {
+                        s.select_node(None);
+                    }
+                }
                 if initial_section_cut {
                     s.toggle_section_box();
-                    let _ = s.set_section_face_offset(FACE_MAX_Z, 7.1);
+                    let _ = s.set_section_face_offset(FACE_MAX_X, 12.60);
+                    let _ = s.set_section_face_offset(FACE_MAX_Z, 6.90);
+                    if initial_selected_name.is_none()
+                        && let Some(c203_id) = s
+                            .bus
+                            .graph()
+                            .nodes()
+                            .values()
+                            .find(|n| n.name == "Column C-203")
+                            .map(|n| n.id)
+                    {
+                        s.select_node(Some(c203_id));
+                    }
                 }
                 if seed_family_library_demo {
                     s.set_workspace_role(WorkspaceRole::Architecture);
@@ -326,6 +352,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 current.show_mep_systems,
                 current.show_civil_site,
                 current.show_electrical,
+                current.show_thermal_envelope,
                 current.show_rebar_cages,
             ),
         )
@@ -459,6 +486,7 @@ fn CenterTabBar() -> Element {
         show_mep_systems,
         show_civil_site,
         show_electrical,
+        show_thermal_envelope,
         render_mode,
         is_ortho,
     ) = {
@@ -472,6 +500,7 @@ fn CenterTabBar() -> Element {
             app.show_mep_systems,
             app.show_civil_site,
             app.show_electrical,
+            app.show_thermal_envelope,
             app.render_mode,
             matches!(app.camera.projection, ProjectionMode::Orthographic { .. }),
         )
@@ -482,11 +511,13 @@ fn CenterTabBar() -> Element {
         || show_rebar_cages
         || show_mep_systems
         || show_civil_site
-        || show_electrical;
+        || show_electrical
+        || show_thermal_envelope;
     let tab_3d_title = active_3d_tab_title(
         show_mep_systems,
         show_civil_site,
         show_electrical,
+        show_thermal_envelope,
         show_rebar_cages,
     );
 
@@ -590,6 +621,7 @@ fn CenterTabBar() -> Element {
                             app.set_show_mep_systems(false);
                             app.set_show_civil_site(false);
                             app.set_show_electrical(false);
+                            app.set_show_thermal_envelope(false);
                             sync_bridge(&bridge.read(), &app);
                         },
                         "Model"
@@ -646,6 +678,17 @@ fn CenterTabBar() -> Element {
                         },
                         "Civil"
                     }
+                    button {
+                        class: seg_cls(show_thermal_envelope),
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            app.set_workspace_role(WorkspaceRole::Mep);
+                            app.set_authoring_tool(AuthoringTool::Select);
+                            app.set_show_thermal_envelope(true);
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "Therm"
+                    }
                 }
 
                 div { class: "vp-seg-group",
@@ -660,6 +703,7 @@ fn CenterTabBar() -> Element {
                                 app.set_show_mep_systems(false);
                                 app.set_show_civil_site(false);
                                 app.set_show_electrical(false);
+                                app.set_show_thermal_envelope(false);
                                 app.set_render_mode(mode);
                                 sync_bridge(&bridge.read(), &app);
                             },
@@ -748,20 +792,33 @@ mod tests {
     #[test]
     fn active_3d_tab_title_tracks_discipline_modes() {
         assert_eq!(
-            active_3d_tab_title(false, false, false, false),
+            active_3d_tab_title(false, false, false, false, false),
             "3D Structure"
         );
-        assert_eq!(active_3d_tab_title(true, false, false, false), "3D MEP");
-        assert_eq!(active_3d_tab_title(false, true, false, false), "3D Civil");
         assert_eq!(
-            active_3d_tab_title(false, false, true, false),
+            active_3d_tab_title(true, false, false, false, false),
+            "3D MEP"
+        );
+        assert_eq!(
+            active_3d_tab_title(false, true, false, false, false),
+            "3D Civil"
+        );
+        assert_eq!(
+            active_3d_tab_title(false, false, true, false, false),
             "3D Electrical"
         );
-        assert_eq!(active_3d_tab_title(false, false, false, true), "3D Rebar");
+        assert_eq!(
+            active_3d_tab_title(false, false, false, true, false),
+            "3D Thermal"
+        );
+        assert_eq!(
+            active_3d_tab_title(false, false, false, false, true),
+            "3D Rebar"
+        );
     }
 
     #[test]
-    fn mep_civil_and_electrical_modes_clear_structural_selection() -> Result<(), AppError> {
+    fn mep_civil_electrical_and_thermal_modes_clear_structural_selection() -> Result<(), AppError> {
         let mut state = AppState::with_rich_demo_scene()?;
         assert!(!state.selected.is_empty());
 
@@ -777,16 +834,22 @@ mod tests {
         assert!(!elec_state.selected.is_empty());
         elec_state.set_show_electrical(true);
         assert!(elec_state.selected.is_empty());
+
+        let mut therm_state = AppState::with_rich_demo_scene()?;
+        assert!(!therm_state.selected.is_empty());
+        therm_state.set_show_thermal_envelope(true);
+        assert!(therm_state.selected.is_empty());
         Ok(())
     }
 
     #[test]
     fn discipline_modes_rebuild_vdom_cleanly() {
-        for (rebar, mep, civil, elec, sel) in [
-            (true, false, false, false, Some("Beam B-201")),
-            (false, true, false, false, None),
-            (false, false, true, false, None),
-            (false, false, false, true, None),
+        for (rebar, mep, civil, elec, therm, sel) in [
+            (true, false, false, false, false, Some("Beam B-201")),
+            (false, true, false, false, false, None),
+            (false, false, true, false, false, None),
+            (false, false, false, true, false, None),
+            (false, false, false, false, true, None),
         ] {
             let mut dom = VirtualDom::new_with_props(
                 StudioRoot,
@@ -801,6 +864,7 @@ mod tests {
                     initial_show_mep_systems: mep,
                     initial_show_civil_site: civil,
                     initial_show_electrical: elec,
+                    initial_show_thermal_envelope: therm,
                     initial_browser_tab: BrowserTab::Model,
                     initial_inspector_tab: InspectorTab::Properties,
                     initial_bottom_drawer: None,
@@ -837,6 +901,7 @@ mod tests {
                         initial_show_mep_systems: false,
                         initial_show_civil_site: false,
                         initial_show_electrical: false,
+                        initial_show_thermal_envelope: false,
                         initial_browser_tab: BrowserTab::Model,
                         initial_inspector_tab: InspectorTab::Properties,
                         initial_bottom_drawer: None,
@@ -861,6 +926,7 @@ mod tests {
                     initial_show_mep_systems: false,
                     initial_show_civil_site: false,
                     initial_show_electrical: false,
+                    initial_show_thermal_envelope: false,
                     initial_browser_tab: BrowserTab::Model,
                     initial_inspector_tab: InspectorTab::Properties,
                     initial_bottom_drawer: None,

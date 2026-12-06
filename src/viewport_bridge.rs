@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use aecr_ai::SpatialDiffSession;
 use aecr_pig::{CadrGeometryCache, NodeId, NodePayload, PigSnapshot, VerificationPipeline};
-use aecr_view::{OrbitCamera, OverlayState, RenderMode, SceneBuilder, SectionBox};
+use aecr_view::{
+    FACE_MAX_X, FACE_MAX_Y, FACE_MAX_Z, OrbitCamera, OverlayState, RenderMode, SceneBuilder,
+    SectionBox,
+};
 use anyrender::{AntiAliasing, Paint, PaintScene, RenderContext, ResourceId, Scene};
 use blitz_dom::node::ComputedStyles;
 use dioxus_native::Widget;
@@ -24,6 +27,9 @@ use crate::rebar_detail::{
     should_render_cage_for_node,
 };
 use crate::state::{AppState, ThemeMode};
+use crate::thermal_detail::{
+    ThermalOrientation, meridian_thermal_envelope, thermal_heat_gain_color,
+};
 
 const DARK_CLEAR_RGBA_U8: [u8; 4] = [13, 17, 23, 255];
 const LIGHT_CLEAR_RGBA_U8: [u8; 4] = [241, 245, 249, 255];
@@ -76,6 +82,8 @@ pub struct ViewportSnapshot {
     pub show_civil_site: bool,
     /// Whether live 3D electrical switchgear, rising busbar, cable trays, and LED panels are active.
     pub show_electrical: bool,
+    /// Whether live 3D thermal envelope OTTV/RTTV facade heat-gain shading is active.
+    pub show_thermal_envelope: bool,
     /// Active UI color theme driving viewport backdrop and grid palette.
     pub theme: ThemeMode,
     /// Active authoring tool (used for live 3D ghost solid preview).
@@ -116,6 +124,7 @@ impl ViewportSnapshot {
             show_mep_systems: state.show_mep_systems,
             show_civil_site: state.show_civil_site,
             show_electrical: state.show_electrical,
+            show_thermal_envelope: state.show_thermal_envelope,
             theme: state.theme,
             active_tool: state.authoring.active_tool,
             pending_start: state.authoring.pending_start,
@@ -181,6 +190,9 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &AppState) {
             || guard.latest.show_mep_systems != state.show_mep_systems
             || guard.latest.show_civil_site != state.show_civil_site
             || guard.latest.show_electrical != state.show_electrical
+            || guard.latest.show_thermal_envelope != state.show_thermal_envelope
+            || guard.latest.section_enabled != state.section_enabled
+            || guard.latest.section_box != state.section_box
             || guard.latest.analysis_overlay != state.analysis_overlay
             || guard.latest.active_tool != state.authoring.active_tool
             || guard.latest.pending_start != state.authoring.pending_start
@@ -2108,6 +2120,21 @@ fn rasterize_cpu_scene(
         }
     }
 
+    if snap.section_enabled {
+        draw_section_cut_caps_and_edges(
+            scene,
+            snap,
+            &ctx,
+            &instance_states,
+            &mut color_buf,
+            &mut depth_buf,
+        );
+    }
+
+    if snap.show_thermal_envelope {
+        draw_thermal_envelope_3d(&ctx, &mut color_buf, &mut depth_buf);
+    }
+
     // Soft contact shadows beneath placed site trees and benches over ground or plaza apron (`z = 0.0015`).
     draw_family_contact_shadows(
         &snap.snapshot,
@@ -2146,6 +2173,10 @@ fn rasterize_cpu_scene(
             snap.section_enabled,
             snap.theme,
         );
+    }
+
+    if snap.section_enabled {
+        draw_section_box_gizmo(snap, &vp, &mut color_buf, &depth_buf, w_usize, h_usize);
     }
 
     Some(color_buf)
@@ -2385,6 +2416,26 @@ fn rasterize_triangle(
         .copied()
         .unwrap_or(FeaElementProfile::Other);
     let state_rgb = overlay_state_color(v0.state, base_rgb);
+    let mut slice_mask = 0_u8;
+    if ctx.section_enabled {
+        for (p_idx, plane) in ctx.section_planes.iter().enumerate() {
+            let d0 = plane[0] * v0.world_pos[0]
+                + plane[1] * v0.world_pos[1]
+                + plane[2] * v0.world_pos[2]
+                + plane[3];
+            let d1 = plane[0] * v1.world_pos[0]
+                + plane[1] * v1.world_pos[1]
+                + plane[2] * v1.world_pos[2]
+                + plane[3];
+            let d2 = plane[0] * v2.world_pos[0]
+                + plane[1] * v2.world_pos[1]
+                + plane[2] * v2.world_pos[2]
+                + plane[3];
+            if d0.min(d1).min(d2) < -1.0e-4 && d0.max(d1).max(d2) > 1.0e-4 {
+                slice_mask |= 1_u8 << p_idx;
+            }
+        }
+    }
 
     for py in min_y..=max_y {
         let fy = py as f32 + 0.5;
@@ -2426,9 +2477,10 @@ fn rasterize_triangle(
                 v0.world_pos[2] * pw0 + v1.world_pos[2] * pw1 + v2.world_pos[2] * pw2,
             ];
 
+            let mut near_cut_lip = false;
             if ctx.section_enabled {
                 let mut clipped = false;
-                for plane in &ctx.section_planes {
+                for (p_idx, plane) in ctx.section_planes.iter().enumerate() {
                     let signed = plane[0] * world_pos[0]
                         + plane[1] * world_pos[1]
                         + plane[2] * world_pos[2]
@@ -2436,6 +2488,9 @@ fn rasterize_triangle(
                     if signed < 0.0 {
                         clipped = true;
                         break;
+                    }
+                    if (slice_mask & (1_u8 << p_idx)) != 0 && signed < 0.042 {
+                        near_cut_lip = true;
                     }
                 }
                 if clipped {
@@ -2564,6 +2619,15 @@ fn rasterize_triangle(
                         ]
                     }
                 }
+            };
+
+            let rgb = if near_cut_lip {
+                match ctx.theme {
+                    ThemeMode::Dark => [0.955, 0.340, 0.145],
+                    ThemeMode::Light => [0.875, 0.215, 0.115],
+                }
+            } else {
+                rgb
             };
 
             let out_off = idx * 4;
@@ -3950,6 +4014,7 @@ fn rasterize_world_tri_shaded<F>(
         spec_strength,
         spec_power,
         1.0,
+        0.0,
         color_fn,
         color_buf,
         depth_buf,
@@ -3964,6 +4029,7 @@ fn rasterize_world_tri_shaded_alpha<F>(
     spec_strength: f32,
     spec_power: f32,
     alpha: f32,
+    emissive_mix: f32,
     color_fn: F,
     color_buf: &mut [u8],
     depth_buf: &mut [f32],
@@ -4065,11 +4131,12 @@ fn rasterize_world_tri_shaded_alpha<F>(
             ),
         };
         let hemi_rgb = mix3(ground_col, sky_col, sky_factor);
-        let light_rgb = [
+        let raw_light_rgb = [
             (hemi_rgb[0] + key_weight * ndotl * 1.03 + fill_weight * fill_ndotl * 0.84).min(1.16),
             (hemi_rgb[1] + key_weight * ndotl * 1.00 + fill_weight * fill_ndotl * 0.92).min(1.16),
             (hemi_rgb[2] + key_weight * ndotl * 0.95 + fill_weight * fill_ndotl * 1.04).min(1.16),
         ];
+        let light_rgb = mix3(raw_light_rgb, [1.0, 1.0, 1.0], emissive_mix.clamp(0.0, 1.0));
 
         for py in min_y..=max_y {
             let fy = py as f32 + 0.5;
@@ -4675,6 +4742,7 @@ fn draw_civil_site_3d(ctx: &RasterContext<'_>, color_buf: &mut [u8], depth_buf: 
             0.36,
             36.0,
             0.72,
+            0.0,
             |_| [0.115, 0.495, 0.840],
             color_buf,
             depth_buf,
@@ -5546,6 +5614,1112 @@ fn draw_line_3d(
     }
 }
 
+/// Projected 2D grip descriptor for an active `+X`, `+Y`, or `+Z` section-box face handle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProjectedSectionHandle {
+    /// Axis index (`0` = `+X`, `1` = `+Y`, `2` = `+Z`).
+    pub axis: usize,
+    /// `aecr-view` face index (`FACE_MAX_X`, `FACE_MAX_Y`, or `FACE_MAX_Z`).
+    pub face: usize,
+    /// Short axis tag (`"+X"`, `"+Y"`, `"+Z"`).
+    pub label: &'static str,
+    /// World-space 3D handle anchor `[x, y, z]` in meters.
+    pub world_pos: [f64; 3],
+    /// Projected 2D viewport X coordinate in pixels.
+    pub screen_x: f64,
+    /// Projected 2D viewport Y coordinate in pixels.
+    pub screen_y: f64,
+    /// Unit screen-space drag vector X along `+axis`.
+    pub axis_ux: f64,
+    /// Unit screen-space drag vector Y along `+axis`.
+    pub axis_uy: f64,
+    /// Projected screen pixels per world meter along `+axis`.
+    pub px_per_meter: f64,
+}
+
+fn project_world_f64(vp: &[[f64; 4]; 4], vp_w: f64, vp_h: f64, p: [f64; 3]) -> Option<(f64, f64)> {
+    let cx = vp[0][0] * p[0] + vp[1][0] * p[1] + vp[2][0] * p[2] + vp[3][0];
+    let cy = vp[0][1] * p[0] + vp[1][1] * p[1] + vp[2][1] * p[2] + vp[3][1];
+    let cw = vp[0][3] * p[0] + vp[1][3] * p[1] + vp[2][3] * p[2] + vp[3][3];
+    if !cw.is_finite() || cw <= 1e-5 {
+        return None;
+    }
+    let sx = (cx / cw * 0.5 + 0.5) * vp_w;
+    let sy = (0.5 - cy / cw * 0.5) * vp_h;
+    (sx.is_finite() && sy.is_finite()).then_some((sx, sy))
+}
+
+/// Projects the three interactive `+X`, `+Y`, `+Z` section-box face handles into viewport pixels.
+#[must_use]
+pub fn project_section_handles(
+    camera: &OrbitCamera,
+    section_box: &SectionBox,
+    vp_w: f64,
+    vp_h: f64,
+) -> Vec<ProjectedSectionHandle> {
+    let aspect = vp_w / vp_h.max(1.0);
+    let Ok(vp) = camera.view_proj_f64(aspect) else {
+        return Vec::new();
+    };
+    let mid = [
+        0.5 * (section_box.min[0] + section_box.max[0]),
+        0.5 * (section_box.min[1] + section_box.max[1]),
+        0.5 * (section_box.min[2] + section_box.max[2]),
+    ];
+    let defs = [
+        (0_usize, FACE_MAX_X, "+X"),
+        (1_usize, FACE_MAX_Y, "+Y"),
+        (2_usize, FACE_MAX_Z, "+Z"),
+    ];
+    let mut out = Vec::with_capacity(3);
+    for (axis, face, label) in defs {
+        if !section_box.active[face] {
+            continue;
+        }
+        let mut world_pos = mid;
+        world_pos[axis] = section_box.max[axis];
+        let mut tip = world_pos;
+        tip[axis] += 1.0;
+
+        let Some((sx, sy)) = project_world_f64(&vp, vp_w, vp_h, world_pos) else {
+            continue;
+        };
+        let Some((tx, ty)) = project_world_f64(&vp, vp_w, vp_h, tip) else {
+            continue;
+        };
+        let dx = tx - sx;
+        let dy = ty - sy;
+        let px_per_meter = dx.hypot(dy);
+        if !px_per_meter.is_finite() || px_per_meter < 1e-3 {
+            continue;
+        }
+        out.push(ProjectedSectionHandle {
+            axis,
+            face,
+            label,
+            world_pos,
+            screen_x: sx,
+            screen_y: sy,
+            axis_ux: dx / px_per_meter,
+            axis_uy: dy / px_per_meter,
+            px_per_meter,
+        });
+    }
+    out
+}
+
+/// Returns the closest `+X`, `+Y`, or `+Z` section handle within `max_dist_px` of `(x_px, y_px)`.
+#[must_use]
+pub fn hit_test_section_handle(
+    camera: &OrbitCamera,
+    section_box: &SectionBox,
+    vp_w: f64,
+    vp_h: f64,
+    x_px: f64,
+    y_px: f64,
+    max_dist_px: f64,
+) -> Option<ProjectedSectionHandle> {
+    let mut best: Option<(f64, ProjectedSectionHandle)> = None;
+    for handle in project_section_handles(camera, section_box, vp_w, vp_h) {
+        let dist = (handle.screen_x - x_px).hypot(handle.screen_y - y_px);
+        if dist <= max_dist_px && best.is_none_or(|(d, _)| dist < d) {
+            best = Some((dist, handle));
+        }
+    }
+    best.map(|(_, h)| h)
+}
+
+fn load_world_vertex_pos(
+    vert_idx: usize,
+    positions: &[f32],
+    vertex_instance: &[i32],
+    instance_transforms: &[f32],
+    instance_fea_profiles: &[FeaElementProfile],
+    analysis_overlay: bool,
+) -> Option<([f32; 3], usize)> {
+    let p_off = vert_idx.checked_mul(3)?;
+    let local_pos = [
+        *positions.get(p_off)?,
+        *positions.get(p_off + 1)?,
+        *positions.get(p_off + 2)?,
+    ];
+    let inst_idx = usize::try_from(*vertex_instance.get(vert_idx)?).ok()?;
+    let mat_off = inst_idx.checked_mul(16)?;
+    let m = instance_transforms.get(mat_off..mat_off + 16)?;
+    let wx = m[0] * local_pos[0] + m[4] * local_pos[1] + m[8] * local_pos[2] + m[12];
+    let wy = m[1] * local_pos[0] + m[5] * local_pos[1] + m[9] * local_pos[2] + m[13];
+    let wz = m[2] * local_pos[0] + m[6] * local_pos[1] + m[10] * local_pos[2] + m[14];
+    let ww = m[3] * local_pos[0] + m[7] * local_pos[1] + m[11] * local_pos[2] + m[15];
+    let inv_w = if ww.abs() > 1e-6 { 1.0 / ww } else { 1.0 };
+    let mut world_pos = [wx * inv_w, wy * inv_w, wz * inv_w];
+    if analysis_overlay {
+        let profile = instance_fea_profiles
+            .get(inst_idx)
+            .copied()
+            .unwrap_or(FeaElementProfile::Other);
+        world_pos[2] -= continuous_midspan_sag_m(world_pos, profile);
+    }
+    Some((world_pos, inst_idx))
+}
+
+fn clip_segment_other_planes(
+    mut a: [f32; 3],
+    mut b: [f32; 3],
+    planes: &[[f32; 4]; 6],
+    skip_face: usize,
+) -> Option<([f32; 3], [f32; 3])> {
+    for (p_idx, plane) in planes.iter().enumerate() {
+        if p_idx == skip_face {
+            continue;
+        }
+        let da = plane[0] * a[0] + plane[1] * a[1] + plane[2] * a[2] + plane[3] + 1.0e-4;
+        let db = plane[0] * b[0] + plane[1] * b[1] + plane[2] * b[2] + plane[3] + 1.0e-4;
+        if da < 0.0 && db < 0.0 {
+            return None;
+        }
+        if (da < 0.0) != (db < 0.0) {
+            let denom = da - db;
+            let t = if denom.abs() > 1e-6 {
+                (da / denom).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let mid = [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ];
+            if da < 0.0 {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+    }
+    Some((a, b))
+}
+
+fn point_in_segments_even_odd(u: f32, v: f32, segs: &[([f32; 2], [f32; 2])]) -> bool {
+    let mut inside = false;
+    for &(a, b) in segs {
+        let cond = (a[1] > v) != (b[1] > v);
+        if cond {
+            let x_int = a[0] + (v - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if u < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// Renders solid architectural red/amber poché cut caps (with 45° diagonal hatch) and bright
+/// perimeter cut-edge outlines across all solids sliced by active section planes.
+fn draw_section_cut_caps_and_edges(
+    scene: &CachedCpuScene,
+    snap: &ViewportSnapshot,
+    ctx: &RasterContext<'_>,
+    instance_states: &[i32],
+    color_buf: &mut [u8],
+    depth_buf: &mut [f32],
+) {
+    let cut_outline_rgba = match ctx.theme {
+        ThemeMode::Dark => [249_u8, 115, 22, 255],
+        ThemeMode::Light => [220_u8, 38, 38, 255],
+    };
+    let (poche_base, poche_hatch) = match ctx.theme {
+        ThemeMode::Dark => ([0.820_f32, 0.240, 0.160], [0.960_f32, 0.480, 0.180]),
+        ThemeMode::Light => ([0.860_f32, 0.220, 0.145], [0.640_f32, 0.125, 0.095]),
+    };
+
+    let no_planes = [[0.0_f32; 4]; 6];
+    let wf = ctx.width as f32;
+    let hf = ctx.height as f32;
+
+    for face_idx in 0..6 {
+        if !snap.section_box.active[face_idx] {
+            continue;
+        }
+        let axis = face_idx / 2;
+        let is_max = !face_idx.is_multiple_of(2);
+        let cut_val = if is_max {
+            snap.section_box.max[axis]
+        } else {
+            snap.section_box.min[axis]
+        } as f32;
+        let (u_axis, v_axis) = match axis {
+            0 => (1_usize, 2_usize),
+            1 => (0_usize, 2_usize),
+            _ => (0_usize, 1_usize),
+        };
+        let mut cut_nrm = [0.0_f32; 3];
+        cut_nrm[axis] = if is_max { 1.0 } else { -1.0 };
+
+        let mut face_center = [
+            0.5 * (snap.section_box.min[0] + snap.section_box.max[0]) as f32,
+            0.5 * (snap.section_box.min[1] + snap.section_box.max[1]) as f32,
+            0.5 * (snap.section_box.min[2] + snap.section_box.max[2]) as f32,
+        ];
+        face_center[axis] = cut_val;
+        let cap_faces_camera = dot3_f32(
+            [
+                ctx.eye[0] - face_center[0],
+                ctx.eye[1] - face_center[1],
+                ctx.eye[2] - face_center[2],
+            ],
+            cut_nrm,
+        ) > 0.0;
+
+        type CutSegment = ([f32; 3], [f32; 3]);
+        let mut per_inst_segs: BTreeMap<usize, Vec<CutSegment>> = BTreeMap::new();
+
+        for tri in scene.indices.as_chunks::<3>().0 {
+            let (Ok(i0), Ok(i1), Ok(i2)) = (
+                usize::try_from(tri[0]),
+                usize::try_from(tri[1]),
+                usize::try_from(tri[2]),
+            ) else {
+                continue;
+            };
+            let Some((p0, inst_idx)) = load_world_vertex_pos(
+                i0,
+                &scene.positions,
+                &scene.vertex_instance,
+                &scene.instance_transforms,
+                &scene.instance_fea_profiles,
+                ctx.analysis_overlay,
+            ) else {
+                continue;
+            };
+            let inst_state = instance_states.get(inst_idx).copied().unwrap_or(0);
+            if inst_state == OverlayState::Added as i32
+                && ctx.render_mode != RenderMode::DiffOverlay
+            {
+                continue;
+            }
+            let Some((p1, _)) = load_world_vertex_pos(
+                i1,
+                &scene.positions,
+                &scene.vertex_instance,
+                &scene.instance_transforms,
+                &scene.instance_fea_profiles,
+                ctx.analysis_overlay,
+            ) else {
+                continue;
+            };
+            let Some((p2, _)) = load_world_vertex_pos(
+                i2,
+                &scene.positions,
+                &scene.vertex_instance,
+                &scene.instance_transforms,
+                &scene.instance_fea_profiles,
+                ctx.analysis_overlay,
+            ) else {
+                continue;
+            };
+
+            let d_raw = [
+                if is_max {
+                    cut_val - p0[axis]
+                } else {
+                    p0[axis] - cut_val
+                },
+                if is_max {
+                    cut_val - p1[axis]
+                } else {
+                    p1[axis] - cut_val
+                },
+                if is_max {
+                    cut_val - p2[axis]
+                } else {
+                    p2[axis] - cut_val
+                },
+            ];
+            let min_d = d_raw[0].min(d_raw[1]).min(d_raw[2]);
+            let max_d = d_raw[0].max(d_raw[1]).max(d_raw[2]);
+            if min_d >= -1.0e-4 || max_d <= 1.0e-4 {
+                continue;
+            }
+
+            let pts = [p0, p1, p2];
+            let d = [d_raw[0] + 1.0e-5, d_raw[1] + 1.0e-5, d_raw[2] + 1.0e-5];
+            let mut crossings = [[0.0_f32; 3]; 2];
+            let mut count = 0_usize;
+            for (ea, eb) in [(0_usize, 1_usize), (1, 2), (2, 0)] {
+                if (d[ea] < 0.0) != (d[eb] < 0.0) && count < 2 {
+                    let denom = d[ea] - d[eb];
+                    let t = if denom.abs() > 1.0e-7 {
+                        (d[ea] / denom).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    let mut hit = [
+                        pts[ea][0] + (pts[eb][0] - pts[ea][0]) * t,
+                        pts[ea][1] + (pts[eb][1] - pts[ea][1]) * t,
+                        pts[ea][2] + (pts[eb][2] - pts[ea][2]) * t,
+                    ];
+                    hit[axis] = cut_val;
+                    crossings[count] = hit;
+                    count += 1;
+                }
+            }
+            if count == 2 {
+                let seg_len = (crossings[1][0] - crossings[0][0])
+                    .hypot(crossings[1][1] - crossings[0][1])
+                    .hypot(crossings[1][2] - crossings[0][2]);
+                if seg_len > 1.0e-5 {
+                    per_inst_segs
+                        .entry(inst_idx)
+                        .or_default()
+                        .push((crossings[0], crossings[1]));
+                }
+            }
+        }
+
+        for segs in per_inst_segs.values() {
+            if segs.len() < 3 {
+                continue;
+            }
+
+            if cap_faces_camera {
+                let mut u_min = f32::INFINITY;
+                let mut u_max = f32::NEG_INFINITY;
+                let mut v_min = f32::INFINITY;
+                let mut v_max = f32::NEG_INFINITY;
+                let mut segs_2d = Vec::with_capacity(segs.len());
+                for &(pa, pb) in segs {
+                    let ua = pa[u_axis];
+                    let va = pa[v_axis];
+                    let ub = pb[u_axis];
+                    let vb = pb[v_axis];
+                    u_min = u_min.min(ua).min(ub);
+                    u_max = u_max.max(ua).max(ub);
+                    v_min = v_min.min(va).min(vb);
+                    v_max = v_max.max(va).max(vb);
+                    segs_2d.push(([ua, va], [ub, vb]));
+                }
+                if snap.section_box.active[2 * u_axis] {
+                    u_min = u_min.max(snap.section_box.min[u_axis] as f32);
+                }
+                if snap.section_box.active[2 * u_axis + 1] {
+                    u_max = u_max.min(snap.section_box.max[u_axis] as f32);
+                }
+                if snap.section_box.active[2 * v_axis] {
+                    v_min = v_min.max(snap.section_box.min[v_axis] as f32);
+                }
+                if snap.section_box.active[2 * v_axis + 1] {
+                    v_max = v_max.min(snap.section_box.max[v_axis] as f32);
+                }
+
+                if u_max > u_min + 1.0e-4 && v_max > v_min + 1.0e-4 {
+                    let make_pt = |u: f32, v: f32| -> [f32; 3] {
+                        let mut p = [0.0_f32; 3];
+                        p[axis] = cut_val;
+                        p[u_axis] = u;
+                        p[v_axis] = v;
+                        p
+                    };
+                    let quad = [
+                        make_pt(u_min, v_min),
+                        make_pt(u_max, v_min),
+                        make_pt(u_max, v_max),
+                        make_pt(u_min, v_max),
+                    ];
+                    let tris = [(quad[0], quad[1], quad[2]), (quad[0], quad[2], quad[3])];
+                    for (tp0, tp1, tp2) in tris {
+                        let c0 = mul_mat4_vec4(&ctx.vp, [tp0[0], tp0[1], tp0[2], 1.0]);
+                        let c1 = mul_mat4_vec4(&ctx.vp, [tp1[0], tp1[1], tp1[2], 1.0]);
+                        let c2 = mul_mat4_vec4(&ctx.vp, [tp2[0], tp2[1], tp2[2], 1.0]);
+                        if c0[3] <= 1.0e-4 || c1[3] <= 1.0e-4 || c2[3] <= 1.0e-4 {
+                            continue;
+                        }
+                        let iw0 = 1.0 / c0[3];
+                        let iw1 = 1.0 / c1[3];
+                        let iw2 = 1.0 / c2[3];
+                        let s0 = [
+                            (c0[0] * iw0 * 0.5 + 0.5) * wf,
+                            (0.5 - c0[1] * iw0 * 0.5) * hf,
+                            c0[2] * iw0,
+                        ];
+                        let s1 = [
+                            (c1[0] * iw1 * 0.5 + 0.5) * wf,
+                            (0.5 - c1[1] * iw1 * 0.5) * hf,
+                            c1[2] * iw1,
+                        ];
+                        let s2 = [
+                            (c2[0] * iw2 * 0.5 + 0.5) * wf,
+                            (0.5 - c2[1] * iw2 * 0.5) * hf,
+                            c2[2] * iw2,
+                        ];
+                        let area2 = edge_fn(s0, s1, s2[0], s2[1]);
+                        if !area2.is_finite() || area2.abs() < 1.0e-3 {
+                            continue;
+                        }
+                        let inv_area2 = 1.0 / area2;
+                        let min_x = s0[0].min(s1[0]).min(s2[0]).floor().max(0.0) as usize;
+                        let max_x = (s0[0].max(s1[0]).max(s2[0]).ceil().min(wf - 1.0).max(0.0)
+                            as usize)
+                            .min(ctx.width - 1);
+                        let min_y = s0[1].min(s1[1]).min(s2[1]).floor().max(0.0) as usize;
+                        let max_y = (s0[1].max(s1[1]).max(s2[1]).ceil().min(hf - 1.0).max(0.0)
+                            as usize)
+                            .min(ctx.height - 1);
+                        if min_x > max_x || min_y > max_y {
+                            continue;
+                        }
+                        for py in min_y..=max_y {
+                            let fy = py as f32 + 0.5;
+                            let row_off = py * ctx.width;
+                            for px in min_x..=max_x {
+                                let fx = px as f32 + 0.5;
+                                let b0 = edge_fn(s1, s2, fx, fy) * inv_area2;
+                                let b1 = edge_fn(s2, s0, fx, fy) * inv_area2;
+                                let b2 = edge_fn(s0, s1, fx, fy) * inv_area2;
+                                if b0 < -1.0e-5 || b1 < -1.0e-5 || b2 < -1.0e-5 {
+                                    continue;
+                                }
+                                let w_interp = b0 * iw0 + b1 * iw1 + b2 * iw2;
+                                if w_interp <= 1.0e-7 {
+                                    continue;
+                                }
+                                let z = b0 * s0[2] + b1 * s1[2] + b2 * s2[2];
+                                if !(0.0..=1.0).contains(&z) {
+                                    continue;
+                                }
+                                let idx = row_off + px;
+                                if z >= depth_buf[idx] {
+                                    continue;
+                                }
+                                let pw0 = b0 * iw0 / w_interp;
+                                let pw1 = b1 * iw1 / w_interp;
+                                let pw2 = b2 * iw2 / w_interp;
+                                let wp = [
+                                    tp0[0] * pw0 + tp1[0] * pw1 + tp2[0] * pw2,
+                                    tp0[1] * pw0 + tp1[1] * pw1 + tp2[1] * pw2,
+                                    tp0[2] * pw0 + tp1[2] * pw1 + tp2[2] * pw2,
+                                ];
+                                let clipped_other =
+                                    ctx.section_planes.iter().enumerate().any(|(pi, pl)| {
+                                        pi != face_idx
+                                            && pl[0] * wp[0] + pl[1] * wp[1] + pl[2] * wp[2] + pl[3]
+                                                < -1.0e-4
+                                    });
+                                if clipped_other {
+                                    continue;
+                                }
+                                let u = wp[u_axis];
+                                let v = wp[v_axis];
+                                if !point_in_segments_even_odd(u, v, &segs_2d) {
+                                    continue;
+                                }
+                                depth_buf[idx] = z;
+                                let hatch_line = ((u + v) * 8.5).rem_euclid(1.0) < 0.24;
+                                let col = if hatch_line { poche_hatch } else { poche_base };
+                                let out_off = idx * 4;
+                                color_buf[out_off] = to_u8_channel(col[0]);
+                                color_buf[out_off + 1] = to_u8_channel(col[1]);
+                                color_buf[out_off + 2] = to_u8_channel(col[2]);
+                                color_buf[out_off + 3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for &(pa, pb) in segs {
+                if let Some((ca, cb)) =
+                    clip_segment_other_planes(pa, pb, &ctx.section_planes, face_idx)
+                {
+                    draw_edge_line_3d_styled(
+                        color_buf,
+                        depth_buf,
+                        ctx.width,
+                        ctx.height,
+                        &ctx.vp,
+                        ca,
+                        cb,
+                        cut_outline_rgba,
+                        &no_planes,
+                        false,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_gizmo_line_3d(
+    color_buf: &mut [u8],
+    depth_buf: &[f32],
+    width: usize,
+    height: usize,
+    vp: &[[f32; 4]; 4],
+    a: [f32; 3],
+    b: [f32; 3],
+    front_rgba: [u8; 4],
+    back_rgba: [u8; 4],
+    thick: bool,
+) {
+    let mut c0 = mul_mat4_vec4(vp, [a[0], a[1], a[2], 1.0]);
+    let mut c1 = mul_mat4_vec4(vp, [b[0], b[1], b[2], 1.0]);
+    let in0 = c0[2] >= 0.0 && c0[3] > 1e-4;
+    let in1 = c1[2] >= 0.0 && c1[3] > 1e-4;
+    if !in0 && !in1 {
+        return;
+    }
+    if in0 != in1 {
+        let denom = c0[2] - c1[2];
+        let t = if denom.abs() > 1e-6 {
+            (c0[2] / denom).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let clipped = [
+            c0[0] + (c1[0] - c0[0]) * t,
+            c0[1] + (c1[1] - c0[1]) * t,
+            c0[2] + (c1[2] - c0[2]) * t,
+            c0[3] + (c1[3] - c0[3]) * t,
+        ];
+        if !in0 {
+            c0 = clipped;
+        } else {
+            c1 = clipped;
+        }
+    }
+    if c0[3] <= 1e-4 || c1[3] <= 1e-4 {
+        return;
+    }
+
+    let wf = width as f32;
+    let hf = height as f32;
+    let x0 = (c0[0] / c0[3] * 0.5 + 0.5) * wf;
+    let y0 = (0.5 - c0[1] / c0[3] * 0.5) * hf;
+    let z0 = c0[2] / c0[3];
+    let x1 = (c1[0] / c1[3] * 0.5 + 0.5) * wf;
+    let y1 = (0.5 - c1[1] / c1[3] * 0.5) * hf;
+    let z1 = c1[2] / c1[3];
+
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let steps = dx.abs().max(dy.abs()).ceil();
+    if !steps.is_finite() || steps < 1.0 || steps > 16_384.0 {
+        return;
+    }
+    let step_count = steps as usize;
+    let inv_steps = 1.0 / steps;
+    let depth_bias = 0.0025_f32;
+
+    for s in 0..=step_count {
+        let t = s as f32 * inv_steps;
+        let x = x0 + dx * t;
+        let y = y0 + dy * t;
+        if x < 0.0 || y < 0.0 || x >= wf || y >= hf {
+            continue;
+        }
+        let z = z0 + (z1 - z0) * t;
+        if !(0.0..=1.0).contains(&z) {
+            continue;
+        }
+        let px = x as usize;
+        let py = y as usize;
+        if px >= width || py >= height {
+            continue;
+        }
+        let idx = py * width + px;
+        let is_front = z <= depth_buf[idx] + depth_bias;
+        let rgba = if is_front { front_rgba } else { back_rgba };
+        let alpha = f32::from(rgba[3]) / 255.0;
+        let inv_alpha = 1.0 - alpha;
+        let out_off = idx * 4;
+        color_buf[out_off] =
+            (f32::from(rgba[0]) * alpha + f32::from(color_buf[out_off]) * inv_alpha) as u8;
+        color_buf[out_off + 1] =
+            (f32::from(rgba[1]) * alpha + f32::from(color_buf[out_off + 1]) * inv_alpha) as u8;
+        color_buf[out_off + 2] =
+            (f32::from(rgba[2]) * alpha + f32::from(color_buf[out_off + 2]) * inv_alpha) as u8;
+        color_buf[out_off + 3] = 255;
+
+        if thick && is_front {
+            let neighbor = if dx.abs() >= dy.abs() && py + 1 < height {
+                Some((py + 1) * width + px)
+            } else if dy.abs() > dx.abs() && px + 1 < width {
+                Some(py * width + px + 1)
+            } else {
+                None
+            };
+            if let Some(n_idx) = neighbor {
+                let n_off = n_idx * 4;
+                color_buf[n_off] =
+                    (f32::from(rgba[0]) * alpha + f32::from(color_buf[n_off]) * inv_alpha) as u8;
+                color_buf[n_off + 1] = (f32::from(rgba[1]) * alpha
+                    + f32::from(color_buf[n_off + 1]) * inv_alpha)
+                    as u8;
+                color_buf[n_off + 2] = (f32::from(rgba[2]) * alpha
+                    + f32::from(color_buf[n_off + 2]) * inv_alpha)
+                    as u8;
+                color_buf[n_off + 3] = 255;
+            }
+        }
+    }
+}
+
+fn draw_diamond_grip_2d(
+    color_buf: &mut [u8],
+    width: usize,
+    height: usize,
+    cx: f32,
+    cy: f32,
+    fill_rgba: [u8; 4],
+    border_rgba: [u8; 4],
+) {
+    let radius = 7.5_f32;
+    let min_x = (cx - radius - 1.0).floor().max(0.0) as usize;
+    let max_x = ((cx + radius + 1.0).ceil().min(width as f32 - 1.0).max(0.0) as usize)
+        .min(width.saturating_sub(1));
+    let min_y = (cy - radius - 1.0).floor().max(0.0) as usize;
+    let max_y = ((cy + radius + 1.0).ceil().min(height as f32 - 1.0).max(0.0) as usize)
+        .min(height.saturating_sub(1));
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    for py in min_y..=max_y {
+        let dy = (py as f32 + 0.5 - cy).abs();
+        for px in min_x..=max_x {
+            let dx = (px as f32 + 0.5 - cx).abs();
+            let manhattan = dx + dy;
+            if manhattan > radius {
+                continue;
+            }
+            let col = if manhattan > radius - 1.8 {
+                border_rgba
+            } else if manhattan < 2.2 {
+                [255, 255, 255, 255]
+            } else {
+                fill_rgba
+            };
+            let out_off = (py * width + px) * 4;
+            color_buf[out_off] = col[0];
+            color_buf[out_off + 1] = col[1];
+            color_buf[out_off + 2] = col[2];
+            color_buf[out_off + 3] = 255;
+        }
+    }
+}
+
+/// Renders the cyan/amber 3D section-box bounding frame, corner brackets, and interactive
+/// `+X`, `+Y`, `+Z` face drag handles around the active cut volume.
+fn draw_section_box_gizmo(
+    snap: &ViewportSnapshot,
+    vp: &[[f32; 4]; 4],
+    color_buf: &mut [u8],
+    depth_buf: &[f32],
+    width: usize,
+    height: usize,
+) {
+    let mn = snap.section_box.min.map(|v| v as f32);
+    let mx = snap.section_box.max.map(|v| v as f32);
+    let corners = [
+        [mn[0], mn[1], mn[2]],
+        [mx[0], mn[1], mn[2]],
+        [mx[0], mx[1], mn[2]],
+        [mn[0], mx[1], mn[2]],
+        [mn[0], mn[1], mx[2]],
+        [mx[0], mn[1], mx[2]],
+        [mx[0], mx[1], mx[2]],
+        [mn[0], mx[1], mx[2]],
+    ];
+    let box_edges = [
+        (0_usize, 1_usize),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+
+    let (cyan_front, cyan_back, amber_front, amber_back, grip_border) = match snap.theme {
+        ThemeMode::Dark => (
+            [34_u8, 211, 238, 240],
+            [34_u8, 211, 238, 72],
+            [251_u8, 191, 36, 248],
+            [251_u8, 191, 36, 110],
+            [15_u8, 23, 42, 255],
+        ),
+        ThemeMode::Light => (
+            [2_u8, 132, 199, 240],
+            [2_u8, 132, 199, 78],
+            [217_u8, 119, 6, 248],
+            [217_u8, 119, 6, 120],
+            [248_u8, 250, 252, 255],
+        ),
+    };
+
+    for (a, b) in box_edges {
+        draw_gizmo_line_3d(
+            color_buf, depth_buf, width, height, vp, corners[a], corners[b], cyan_front, cyan_back,
+            true,
+        );
+    }
+
+    // Crisp amber corner L-brackets at each corner of the active section box.
+    let tick = 0.65_f32
+        .min((mx[0] - mn[0]) * 0.25)
+        .min((mx[1] - mn[1]) * 0.25)
+        .min((mx[2] - mn[2]) * 0.25)
+        .max(0.15);
+    for (c_idx, &c) in corners.iter().enumerate() {
+        let sx = if c_idx % 4 == 0 || c_idx % 4 == 3 {
+            1.0
+        } else {
+            -1.0
+        };
+        let sy = if c_idx % 4 < 2 { 1.0 } else { -1.0 };
+        let sz = if c_idx < 4 { 1.0 } else { -1.0 };
+        for end in [
+            [c[0] + sx * tick, c[1], c[2]],
+            [c[0], c[1] + sy * tick, c[2]],
+            [c[0], c[1], c[2] + sz * tick],
+        ] {
+            draw_gizmo_line_3d(
+                color_buf,
+                depth_buf,
+                width,
+                height,
+                vp,
+                c,
+                end,
+                amber_front,
+                amber_back,
+                true,
+            );
+        }
+    }
+
+    // Interactive +X, +Y, +Z face drag handles (outward amber arrow + diamond grip).
+    for handle in
+        project_section_handles(&snap.camera, &snap.section_box, width as f64, height as f64)
+    {
+        let p = handle.world_pos.map(|v| v as f32);
+        let mut tip = p;
+        tip[handle.axis] += 0.90;
+        draw_gizmo_line_3d(
+            color_buf,
+            depth_buf,
+            width,
+            height,
+            vp,
+            p,
+            tip,
+            amber_front,
+            amber_front,
+            true,
+        );
+
+        let tan_a = (handle.axis + 1) % 3;
+        let tan_b = (handle.axis + 2) % 3;
+        for (sign_a, sign_b) in [(1.0_f32, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let mut barb = tip;
+            barb[handle.axis] -= 0.26;
+            barb[tan_a] += sign_a * 0.16;
+            barb[tan_b] += sign_b * 0.16;
+            draw_gizmo_line_3d(
+                color_buf,
+                depth_buf,
+                width,
+                height,
+                vp,
+                tip,
+                barb,
+                amber_front,
+                amber_front,
+                true,
+            );
+        }
+
+        draw_diamond_grip_2d(
+            color_buf,
+            width,
+            height,
+            handle.screen_x as f32,
+            handle.screen_y as f32,
+            amber_front,
+            grip_border,
+        );
+    }
+}
+
+/// Renders the 5 color-coded building thermal envelope surfaces (`North`, `South`, `East`,
+/// `West`, `Roof`) with glazing/spandrel architectural articulation over the structural frame.
+fn draw_thermal_envelope_3d(ctx: &RasterContext<'_>, color_buf: &mut [u8], depth_buf: &mut [f32]) {
+    let Ok(report) = meridian_thermal_envelope() else {
+        return;
+    };
+
+    let mut ordered: Vec<_> = report.surfaces.iter().collect();
+    ordered.sort_by(|a, b| {
+        let dist_sq = |o: [f64; 3], s: [f64; 3]| {
+            let cx = (o[0] + s[0] * 0.5) as f32;
+            let cy = (o[1] + s[1] * 0.5) as f32;
+            let cz = (o[2] + s[2] * 0.5) as f32;
+            let dx = cx - ctx.eye[0];
+            let dy = cy - ctx.eye[1];
+            let dz = cz - ctx.eye[2];
+            dx * dx + dy * dy + dz * dz
+        };
+        dist_sq(b.origin, b.size).total_cmp(&dist_sq(a.origin, a.size))
+    });
+
+    let mullion_rgba = match ctx.theme {
+        ThemeMode::Dark => [15_u8, 23, 42, 165],
+        ThemeMode::Light => [30_u8, 41, 59, 155],
+    };
+    let peak_rgba = match ctx.theme {
+        ThemeMode::Dark => [254_u8, 215, 170, 235],
+        ThemeMode::Light => [185_u8, 28, 28, 235],
+    };
+
+    for surf in ordered {
+        let base_col = thermal_heat_gain_color(surf.heat_gain_w_m2, ctx.theme);
+        let glass_col = mix3(base_col, [1.0, 1.0, 0.98], 0.08);
+        let spandrel_col = scale3(base_col, 0.92);
+        let o = surf.origin.map(|v| v as f32);
+        let s = surf.size.map(|v| v as f32);
+
+        match surf.orientation {
+            ThermalOrientation::Roof => {
+                let z = o[2] + s[2] * 0.5;
+                let x0 = o[0];
+                let x1 = o[0] + s[0];
+                let y0 = o[1];
+                let y1 = o[1] + s[1];
+                let sk_x0 = 3.6_f32;
+                let sk_x1 = 14.4_f32;
+                let sk_y0 = 5.0_f32;
+                let sk_y1 = 7.0_f32;
+                let nrm = [0.0_f32, 0.0, 1.0];
+
+                let roof_bands = [
+                    ([x0, y0], [x1, sk_y0], spandrel_col, 0.60_f32),
+                    ([x0, sk_y1], [x1, y1], spandrel_col, 0.60_f32),
+                    ([x0, sk_y0], [sk_x0, sk_y1], spandrel_col, 0.60_f32),
+                    ([sk_x1, sk_y0], [x1, sk_y1], spandrel_col, 0.60_f32),
+                    ([sk_x0, sk_y0], [sk_x1, sk_y1], glass_col, 0.44_f32),
+                ];
+                for (a_xy, b_xy, col, alpha) in roof_bands {
+                    let p0 = [a_xy[0], a_xy[1], z];
+                    let p1 = [b_xy[0], a_xy[1], z];
+                    let p2 = [b_xy[0], b_xy[1], z];
+                    let p3 = [a_xy[0], b_xy[1], z];
+                    for tri in [[p0, p1, p2], [p0, p2, p3]] {
+                        rasterize_world_tri_shaded_alpha(
+                            ctx,
+                            tri,
+                            nrm,
+                            0.10,
+                            18.0,
+                            alpha,
+                            0.62,
+                            |_| col,
+                            color_buf,
+                            depth_buf,
+                        );
+                    }
+                }
+                for (pa, pb) in [
+                    ([sk_x0, sk_y0, z], [sk_x1, sk_y0, z]),
+                    ([sk_x1, sk_y0, z], [sk_x1, sk_y1, z]),
+                    ([sk_x1, sk_y1, z], [sk_x0, sk_y1, z]),
+                    ([sk_x0, sk_y1, z], [sk_x0, sk_y0, z]),
+                ] {
+                    draw_edge_line_3d(
+                        color_buf,
+                        depth_buf,
+                        ctx.width,
+                        ctx.height,
+                        &ctx.vp,
+                        pa,
+                        pb,
+                        mullion_rgba,
+                        &ctx.section_planes,
+                        ctx.section_enabled,
+                    );
+                }
+            }
+            ThermalOrientation::North | ThermalOrientation::South => {
+                let y = o[1] + s[1] * 0.5;
+                let x0 = o[0];
+                let x1 = o[0] + s[0];
+                let nrm = if surf.orientation == ThermalOrientation::North {
+                    [0.0_f32, 1.0, 0.0]
+                } else {
+                    [0.0_f32, -1.0, 0.0]
+                };
+                let wwr = surf.opening_ratio as f32;
+                let storey_h = 3.6_f32;
+                for storey in 0..3 {
+                    let zb = o[2] + storey as f32 * storey_h;
+                    let sill = zb + storey_h * (1.0 - wwr) * 0.72;
+                    let head = sill + storey_h * wwr;
+                    let zt = zb + storey_h;
+                    for (z_lo, z_hi, col, alpha) in [
+                        (zb, sill, spandrel_col, 0.66_f32),
+                        (sill, head, glass_col, 0.52_f32),
+                        (head, zt, spandrel_col, 0.66_f32),
+                    ] {
+                        let p0 = [x0, y, z_lo];
+                        let p1 = [x1, y, z_lo];
+                        let p2 = [x1, y, z_hi];
+                        let p3 = [x0, y, z_hi];
+                        for tri in [[p0, p1, p2], [p0, p2, p3]] {
+                            rasterize_world_tri_shaded_alpha(
+                                ctx,
+                                tri,
+                                nrm,
+                                0.12,
+                                20.0,
+                                alpha,
+                                0.62,
+                                |_| col,
+                                color_buf,
+                                depth_buf,
+                            );
+                        }
+                    }
+                    draw_edge_line_3d(
+                        color_buf,
+                        depth_buf,
+                        ctx.width,
+                        ctx.height,
+                        &ctx.vp,
+                        [x0, y, zt],
+                        [x1, y, zt],
+                        mullion_rgba,
+                        &ctx.section_planes,
+                        ctx.section_enabled,
+                    );
+                }
+                for step in 0..=6 {
+                    let xm = x0 + (x1 - x0) * (step as f32 / 6.0);
+                    draw_edge_line_3d(
+                        color_buf,
+                        depth_buf,
+                        ctx.width,
+                        ctx.height,
+                        &ctx.vp,
+                        [xm, y, o[2]],
+                        [xm, y, o[2] + s[2]],
+                        mullion_rgba,
+                        &ctx.section_planes,
+                        ctx.section_enabled,
+                    );
+                }
+            }
+            ThermalOrientation::East | ThermalOrientation::West => {
+                let x = o[0] + s[0] * 0.5;
+                let y0 = o[1];
+                let y1 = o[1] + s[1];
+                let nrm = if surf.orientation == ThermalOrientation::East {
+                    [1.0_f32, 0.0, 0.0]
+                } else {
+                    [-1.0_f32, 0.0, 0.0]
+                };
+                let wwr = surf.opening_ratio as f32;
+                let storey_h = 3.6_f32;
+                for storey in 0..3 {
+                    let zb = o[2] + storey as f32 * storey_h;
+                    let sill = zb + storey_h * (1.0 - wwr) * 0.72;
+                    let head = sill + storey_h * wwr;
+                    let zt = zb + storey_h;
+                    for (z_lo, z_hi, col, alpha) in [
+                        (zb, sill, spandrel_col, 0.68_f32),
+                        (sill, head, glass_col, 0.54_f32),
+                        (head, zt, spandrel_col, 0.68_f32),
+                    ] {
+                        let p0 = [x, y0, z_lo];
+                        let p1 = [x, y1, z_lo];
+                        let p2 = [x, y1, z_hi];
+                        let p3 = [x, y0, z_hi];
+                        for tri in [[p0, p1, p2], [p0, p2, p3]] {
+                            rasterize_world_tri_shaded_alpha(
+                                ctx,
+                                tri,
+                                nrm,
+                                0.12,
+                                22.0,
+                                alpha,
+                                0.62,
+                                |_| col,
+                                color_buf,
+                                depth_buf,
+                            );
+                        }
+                    }
+                    draw_edge_line_3d(
+                        color_buf,
+                        depth_buf,
+                        ctx.width,
+                        ctx.height,
+                        &ctx.vp,
+                        [x, y0, zt],
+                        [x, y1, zt],
+                        mullion_rgba,
+                        &ctx.section_planes,
+                        ctx.section_enabled,
+                    );
+                }
+                for step in 0..=4 {
+                    let ym = y0 + (y1 - y0) * (step as f32 / 4.0);
+                    draw_edge_line_3d(
+                        color_buf,
+                        depth_buf,
+                        ctx.width,
+                        ctx.height,
+                        &ctx.vp,
+                        [x, ym, o[2]],
+                        [x, ym, o[2] + s[2]],
+                        mullion_rgba,
+                        &ctx.section_planes,
+                        ctx.section_enabled,
+                    );
+                }
+                if surf.is_peak {
+                    let z0 = o[2];
+                    let z1 = o[2] + s[2];
+                    for (pa, pb) in [
+                        ([x, y0, z0], [x, y1, z0]),
+                        ([x, y1, z0], [x, y1, z1]),
+                        ([x, y1, z1], [x, y0, z1]),
+                        ([x, y0, z1], [x, y0, z0]),
+                    ] {
+                        draw_edge_line_3d_styled(
+                            color_buf,
+                            depth_buf,
+                            ctx.width,
+                            ctx.height,
+                            &ctx.vp,
+                            pa,
+                            pb,
+                            peak_rgba,
+                            &ctx.section_planes,
+                            ctx.section_enabled,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[inline]
 fn edge_fn(a: [f32; 3], b: [f32; 3], px: f32, py: f32) -> f32 {
     (px - a[0]) * (b[1] - a[1]) - (py - a[1]) * (b[0] - a[0])
@@ -6107,6 +7281,84 @@ mod tests {
             bright_white(&sel_rgba) > bright_white(&unsel_rgba) + 20,
             "expected dashed #f8fafc selection core outline pixels on selected Beam B-201 in rebar mode"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn section_box_gizmo_projection_and_cut_capping_modify_pixels() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let uncut_snap = ViewportSnapshot::from_state(&state);
+        let uncut_rgba = render_cpu_rgba8(&uncut_snap, 320, 200)
+            .ok_or_else(|| AppError::InvalidInput("uncut cpu render returned None".to_owned()))?;
+
+        state.toggle_section_box();
+        state.set_section_face_offset(super::FACE_MAX_Z, 6.90)?;
+        state.set_section_face_offset(super::FACE_MAX_X, 12.60)?;
+
+        let handles =
+            super::project_section_handles(&state.camera, &state.section_box, 904.0, 728.0);
+        assert_eq!(handles.len(), 3);
+        let z_handle = handles
+            .iter()
+            .find(|h| h.axis == 2)
+            .ok_or_else(|| AppError::InvalidInput("missing +Z section handle".to_owned()))?;
+        let hit = super::hit_test_section_handle(
+            &state.camera,
+            &state.section_box,
+            904.0,
+            728.0,
+            z_handle.screen_x + 2.0,
+            z_handle.screen_y - 2.0,
+            18.0,
+        )
+        .ok_or_else(|| AppError::InvalidInput("expected +Z section handle hit".to_owned()))?;
+        assert_eq!(hit.axis, 2);
+
+        let cut_snap = ViewportSnapshot::from_state(&state);
+        let cut_rgba = render_cpu_rgba8(&cut_snap, 320, 200)
+            .ok_or_else(|| AppError::InvalidInput("cut cpu render returned None".to_owned()))?;
+        assert_ne!(uncut_rgba, cut_rgba);
+
+        let cyan_pixels = cut_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[2] > 200 && px[1] > 180 && px[0] < 90)
+            .count();
+        let poche_pixels = cut_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 175 && px[1] < 130 && px[2] < 80)
+            .count();
+        assert!(
+            cyan_pixels > 40,
+            "expected cyan section-box gizmo pixels, got {cyan_pixels}"
+        );
+        assert!(
+            poche_pixels > 20,
+            "expected architectural red/amber poché cut pixels, got {poche_pixels}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thermal_envelope_3d_renders_heat_gain_surfaces() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let base_rgba = render_cpu_rgba8(&ViewportSnapshot::from_state(&state), 320, 200)
+            .ok_or_else(|| {
+                AppError::InvalidInput("baseline cpu render returned None".to_owned())
+            })?;
+
+        state.set_show_thermal_envelope(true);
+        assert!(state.show_thermal_envelope);
+        assert!(state.selected.is_empty());
+
+        let therm_snap = ViewportSnapshot::from_state(&state);
+        assert!(therm_snap.show_thermal_envelope);
+        let therm_rgba = render_cpu_rgba8(&therm_snap, 320, 200)
+            .ok_or_else(|| AppError::InvalidInput("thermal cpu render returned None".to_owned()))?;
+        assert_ne!(base_rgba, therm_rgba);
         Ok(())
     }
 }
