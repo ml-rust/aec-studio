@@ -13,12 +13,15 @@ use aecr_cost::{
     BoqCompiler, BoqDocument, ElementInput, ElementKind, RateBook, RebarTakeoff, RegionCode,
     SlabTakeoff, WallTakeoff, WorkSection, from_pig_box_node,
 };
-use aecr_draw::{DrawingSheet, EvaluatedSheet, extract_walls_from_pig};
+use aecr_draw::{
+    DrawingSheet, EvaluatedSheet, KeynoteDatabase, ViewRegistry, extract_walls_from_pig,
+};
 use aecr_pig::physics::{Tier2Config, Tier2Report, register_and_run_tier2_cpu};
 use aecr_pig::{
     ActorId, CadrGeometryCache, CheckKind, Command, CommandBus, ContentHash, DatumAnchor,
-    Diagnostic, DiagnosticSeverity, ElementGuid, NodeId, NodeKind, NodePayload, PigNode,
-    RevisionId, SharedCoordinates, VerificationPipeline, VerificationState, VerificationTier,
+    Diagnostic, DiagnosticSeverity, ElementGuid, FamilyCatalog, NodeId, NodeKind, NodePayload,
+    PigNode, PinRegistry, RevisionId, SharedCoordinates, VerificationPipeline, VerificationState,
+    VerificationTier,
 };
 use aecr_sync::CdeState;
 use aecr_view::{
@@ -251,6 +254,14 @@ pub enum DockTab {
 pub struct AppState {
     /// Transactional Command Bus owning the Parametric Intent Graph and undo/redo stacks.
     pub bus: CommandBus,
+    /// Registry of pinned PIG nodes protected from in-place CAD modification.
+    pub pin_registry: PinRegistry,
+    /// Parametric family catalog pre-populated with the 12 production starter families.
+    pub family_catalog: FamilyCatalog,
+    /// Multi-view registry managing plan, section, elevation, and 3D view definitions.
+    pub view_registry: ViewRegistry,
+    /// Project keynote database for sheet annotation legends and element keynote tags.
+    pub keynote_db: KeynoteDatabase,
     /// Incremental B-Rep geometry cache synced with `bus.graph()`.
     pub cadr_cache: CadrGeometryCache,
     /// Stateful 3-tier verification tracker.
@@ -735,6 +746,10 @@ impl AppState {
 
         let mut state = Self {
             bus,
+            pin_registry: PinRegistry::new(),
+            family_catalog: FamilyCatalog::with_starter_library(),
+            view_registry: ViewRegistry::new(),
+            keynote_db: KeynoteDatabase::new(),
             cadr_cache: CadrGeometryCache::new(),
             verification,
             diff_session,

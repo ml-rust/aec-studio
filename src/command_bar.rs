@@ -1,8 +1,13 @@
 //! Rhino-style deterministic command-line parser and executor for the `aec-studio` workbench.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use aecr_ai::AiToolCall;
+use aecr_pig::{
+    ActorId, NodeId, NodePayload, PlaceInstanceSpec, SnapEngine, SnapMask, SnapQuery, copy_nodes,
+    linear_array, measure_between, move_nodes, rotate_nodes,
+};
 use aecr_sync::CdeState;
 
 use crate::ai_bridge::{list_mcp_tools, run_ai_boq_summary, run_ai_tool_call, run_ai_tool_json};
@@ -10,17 +15,21 @@ use crate::error::AppError;
 use crate::io::{
     SheetExportFormat, export_bbs_csv, export_bcf3_file, export_boq_csv, export_boq_xlsx,
     export_dossier_pdf, export_ifc_file, export_saf_file, export_sheet_file, export_sld_svg_file,
-    import_ifc_file, open_project_store, save_project_store,
+    import_ifc_file, open_project_store, publish_plan_sheet_set, save_project_store,
 };
 use crate::live_mcp::live_studio_mcp_tools;
 use crate::state::{AppState, WorkspaceRole};
 
 const DEFAULT_WALL_THICKNESS_M: f64 = 0.2;
+const DEFAULT_SNAP_TOLERANCE_M: f64 = 5.0;
 
 const HELP_TEXT: &str = "Commands: help | undo | redo | fit | section | verify | \
 role <arch|struct|civil|mep|qs|codes> | level <name> <elev_m> | \
 box <name> <x,y,z> <dx,dy,dz> | cyl <name> <x,y,z> <r> <h> | \
 wall <name> <x0,y0> <x1,y1> <h> [t] | delete | \
+move <dx,dy,dz> | copy <dx,dy,dz> | rotate <px,py> <deg> | array <dx,dy,dz> <count> | \
+pin | unpin | measure <x0,y0,z0> <x1,y1,z1> | snap <x,y,z> | \
+families | place <family_id> <type_id> <x,y,z> | publish-set <dir> | \
 borrow | release | promote <shared|published> [waiver] | sync-url <url> | \
 ai-tools | mcp-tools | ai-failing | ai-boq | ai-endpoint <url> [model] | ai <json> | \
 save <path> | open <path> | export-ifc <path> | import-ifc <path> | \
@@ -87,6 +96,59 @@ pub enum ParsedCommand {
     },
     /// Delete the currently selected PIG nodes.
     Delete,
+    /// Translate the currently selected PIG nodes in place by `[dx, dy, dz]` meters.
+    Move {
+        /// Translation offset `[dx, dy, dz]` in meters.
+        delta: [f64; 3],
+    },
+    /// Duplicate the currently selected PIG nodes translated by `[dx, dy, dz]` meters.
+    Copy {
+        /// Translation offset `[dx, dy, dz]` in meters.
+        delta: [f64; 3],
+    },
+    /// Rotate the currently selected PIG nodes around 2D pivot `[px, py]` by `angle_deg` degrees.
+    Rotate {
+        /// Rotation pivot `[px, py]` in meters.
+        pivot: [f64; 2],
+        /// Counter-clockwise rotation angle in degrees.
+        angle_deg: f64,
+    },
+    /// Create `count` linearly spaced copies of the currently selected PIG nodes.
+    Array {
+        /// Step offset `[dx, dy, dz]` per copy in meters.
+        step: [f64; 3],
+        /// Number of copies to generate.
+        count: usize,
+    },
+    /// Pin the currently selected PIG nodes against in-place CAD modification.
+    Pin,
+    /// Unpin the currently selected PIG nodes to allow in-place CAD modification.
+    Unpin,
+    /// Measure 3D distance, horizontal span, and XY azimuth between two world points.
+    Measure {
+        /// Start point `[x0, y0, z0]` in meters.
+        start: [f64; 3],
+        /// End point `[x1, y1, z1]` in meters.
+        end: [f64; 3],
+    },
+    /// Query the nearest CAD object snap target to `cursor`.
+    Snap {
+        /// Cursor query point `[x, y, z]` in meters.
+        cursor: [f64; 3],
+    },
+    /// List registered parametric family identifiers in the starter library.
+    Families,
+    /// Place a parametric family instance at `origin` (using first selected wall when hosted).
+    Place {
+        /// Registered family identifier.
+        family_id: String,
+        /// Registered type identifier within `family_id`.
+        type_id: String,
+        /// Placement origin `[x, y, z]` in meters.
+        origin: [f64; 3],
+    },
+    /// Publish the active plan sheet in PDF/A-2b + DXF + `transmittal.csv` into a directory.
+    PublishSet(PathBuf),
     /// Acquire ISO 19650 workset borrow locks on currently selected nodes.
     Borrow,
     /// Release ISO 19650 workset borrow locks on selected nodes (or all owned locks).
@@ -195,6 +257,68 @@ pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
         "delete" | "del" => {
             expect_args::<0>(verb, args)?;
             Ok(ParsedCommand::Delete)
+        }
+        "move" => {
+            let [raw_delta] = expect_args(verb, args)?;
+            let delta = parse_tuple::<3>(raw_delta, "delta", "dx,dy,dz")?;
+            Ok(ParsedCommand::Move { delta })
+        }
+        "copy" => {
+            let [raw_delta] = expect_args(verb, args)?;
+            let delta = parse_tuple::<3>(raw_delta, "delta", "dx,dy,dz")?;
+            Ok(ParsedCommand::Copy { delta })
+        }
+        "rotate" => {
+            let [raw_pivot, raw_deg] = expect_args(verb, args)?;
+            let pivot = parse_tuple::<2>(raw_pivot, "pivot", "px,py")?;
+            let angle_deg = parse_f64(raw_deg, "angle_deg")?;
+            Ok(ParsedCommand::Rotate { pivot, angle_deg })
+        }
+        "array" => {
+            let [raw_step, raw_count] = expect_args(verb, args)?;
+            let step = parse_tuple::<3>(raw_step, "step", "dx,dy,dz")?;
+            let count: usize = raw_count.parse().map_err(|_| {
+                AppError::InvalidInput(format!(
+                    "invalid integer value '{raw_count}' for array count"
+                ))
+            })?;
+            Ok(ParsedCommand::Array { step, count })
+        }
+        "pin" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::Pin)
+        }
+        "unpin" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::Unpin)
+        }
+        "measure" => {
+            let [raw_start, raw_end] = expect_args(verb, args)?;
+            let start = parse_tuple::<3>(raw_start, "start", "x0,y0,z0")?;
+            let end = parse_tuple::<3>(raw_end, "end", "x1,y1,z1")?;
+            Ok(ParsedCommand::Measure { start, end })
+        }
+        "snap" => {
+            let [raw_cursor] = expect_args(verb, args)?;
+            let cursor = parse_tuple::<3>(raw_cursor, "cursor", "x,y,z")?;
+            Ok(ParsedCommand::Snap { cursor })
+        }
+        "families" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::Families)
+        }
+        "place" => {
+            let [family_id, type_id, raw_origin] = expect_args(verb, args)?;
+            let origin = parse_tuple::<3>(raw_origin, "origin", "x,y,z")?;
+            Ok(ParsedCommand::Place {
+                family_id: family_id.to_owned(),
+                type_id: type_id.to_owned(),
+                origin,
+            })
+        }
+        "publish-set" => {
+            let [dir] = expect_args(verb, args)?;
+            Ok(ParsedCommand::PublishSet(PathBuf::from(dir)))
         }
         "borrow" => {
             expect_args::<0>(verb, args)?;
@@ -456,6 +580,189 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
             let count = state.delete_selected()?;
             format!("Deleted {count} element(s)")
         }
+        ParsedCommand::Move { delta } => {
+            let nodes = selected_nodes_or_err(state)?;
+            let ts = state.alloc_timestamp();
+            let record = move_nodes(
+                &mut state.bus,
+                &state.pin_registry,
+                &nodes,
+                delta,
+                ActorId::new("author"),
+                ts,
+            )?;
+            let msg = format!(
+                "Moved {} node(s) by ({:.2}, {:.2}, {:.2}) m",
+                nodes.len(),
+                delta[0],
+                delta[1],
+                delta[2]
+            );
+            state.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+            msg
+        }
+        ParsedCommand::Copy { delta } => {
+            let nodes = selected_nodes_or_err(state)?;
+            let ts = state.alloc_timestamp();
+            let (record, created) =
+                copy_nodes(&mut state.bus, &nodes, delta, ActorId::new("author"), ts)?;
+            let msg = format!(
+                "Copied {} node(s) by ({:.2}, {:.2}, {:.2}) m",
+                created.len(),
+                delta[0],
+                delta[1],
+                delta[2]
+            );
+            state.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+            msg
+        }
+        ParsedCommand::Rotate { pivot, angle_deg } => {
+            let nodes = selected_nodes_or_err(state)?;
+            let ts = state.alloc_timestamp();
+            let record = rotate_nodes(
+                &mut state.bus,
+                &state.pin_registry,
+                &nodes,
+                pivot,
+                angle_deg.to_radians(),
+                ActorId::new("author"),
+                ts,
+            )?;
+            let msg = format!(
+                "Rotated {} node(s) by {angle_deg:.2} deg around ({:.2}, {:.2})",
+                nodes.len(),
+                pivot[0],
+                pivot[1]
+            );
+            state.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+            msg
+        }
+        ParsedCommand::Array { step, count } => {
+            let nodes = selected_nodes_or_err(state)?;
+            let ts = state.alloc_timestamp();
+            let (record, created) = linear_array(
+                &mut state.bus,
+                &nodes,
+                step,
+                count,
+                ActorId::new("author"),
+                ts,
+            )?;
+            let msg = format!(
+                "Arrayed {} node(s) x{count} ({} created)",
+                nodes.len(),
+                created.len()
+            );
+            state.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+            msg
+        }
+        ParsedCommand::Pin => {
+            let nodes = selected_nodes_or_err(state)?;
+            let mut newly_pinned = 0_usize;
+            for id in &nodes {
+                if state.pin_registry.pin(*id) {
+                    newly_pinned += 1;
+                }
+            }
+            format!(
+                "Pinned {newly_pinned} node(s) ({} total pinned)",
+                state.pin_registry.pinned_nodes().len()
+            )
+        }
+        ParsedCommand::Unpin => {
+            let nodes = selected_nodes_or_err(state)?;
+            let mut unpinned = 0_usize;
+            for id in &nodes {
+                if state.pin_registry.unpin(*id) {
+                    unpinned += 1;
+                }
+            }
+            format!(
+                "Unpinned {unpinned} node(s) ({} remaining pinned)",
+                state.pin_registry.pinned_nodes().len()
+            )
+        }
+        ParsedCommand::Measure { start, end } => {
+            let res = measure_between(start, end)?;
+            format!(
+                "Distance: {:.3} m (horizontal {:.3} m, angle {:.2} deg)",
+                res.distance_m, res.horizontal_m, res.angle_xy_deg
+            )
+        }
+        ParsedCommand::Snap { cursor } => {
+            let query = SnapQuery {
+                cursor,
+                tolerance_m: DEFAULT_SNAP_TOLERANCE_M,
+                mask: SnapMask::all(),
+            };
+            match SnapEngine::find_nearest(state.bus.graph(), &query) {
+                Some(hit) => format!(
+                    "Snap {:?} at ({:.3}, {:.3}, {:.3}) m (dist {:.4} m)",
+                    hit.kind, hit.point[0], hit.point[1], hit.point[2], hit.distance_m
+                ),
+                None => format!("No snap target within {DEFAULT_SNAP_TOLERANCE_M:.2} m"),
+            }
+        }
+        ParsedCommand::Families => {
+            let ids: Vec<&str> = state
+                .family_catalog
+                .families()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            format!("Families ({}): {}", ids.len(), ids.join(", "))
+        }
+        ParsedCommand::Place {
+            family_id,
+            type_id,
+            origin,
+        } => {
+            let is_hosted = state
+                .family_catalog
+                .family(&family_id)
+                .is_some_and(|def| def.hosted);
+            let host_node_id = if is_hosted {
+                find_selected_wall_host(state)
+            } else {
+                None
+            };
+            let ts = state.alloc_timestamp();
+            let spec = PlaceInstanceSpec {
+                node_id: None,
+                name: None,
+                family_id: family_id.clone(),
+                type_id: type_id.clone(),
+                host_node_id,
+                level_id: None,
+                origin,
+                rotation_rad: 0.0,
+                flipped: false,
+                instance_overrides: BTreeMap::new(),
+            };
+            let (record, instance) = state.family_catalog.place_instance(
+                &mut state.bus,
+                spec,
+                ActorId::new("author"),
+                ts,
+            )?;
+            let msg = format!(
+                "Placed {family_id}:{type_id} (#{}) at ({:.2}, {:.2}, {:.2}) m",
+                instance.node_id.get(),
+                origin[0],
+                origin[1],
+                origin[2]
+            );
+            state.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+            msg
+        }
+        ParsedCommand::PublishSet(dir) => {
+            let report = publish_plan_sheet_set(state, &dir)?;
+            format!(
+                "Published {} artifact(s) + transmittal.csv to {}",
+                report.items.len(),
+                dir.display()
+            )
+        }
         ParsedCommand::Borrow => {
             let count = state.borrow_selected()?;
             format!("Borrowed {count} node(s)")
@@ -617,6 +924,35 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
     };
     state.status_message = msg.clone();
     Ok(msg)
+}
+
+fn selected_nodes_or_err(state: &AppState) -> Result<Vec<NodeId>, AppError> {
+    if state.selected.is_empty() {
+        return Err(AppError::NoSelection);
+    }
+    Ok(state.selected.iter().copied().collect())
+}
+
+fn find_selected_wall_host(state: &AppState) -> Option<NodeId> {
+    state
+        .selected
+        .iter()
+        .copied()
+        .find(|&id| {
+            state.bus.graph().get(id).is_some_and(|node| {
+                node.name.to_ascii_lowercase().contains("wall")
+                    || matches!(
+                        &node.payload,
+                        NodePayload::CustomJson(val)
+                            if val
+                                .get("kind")
+                                .or_else(|| val.get("category"))
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|tag| tag.to_ascii_lowercase().contains("wall"))
+                    )
+            })
+        })
+        .or_else(|| state.primary_selected())
 }
 
 fn strip_raw_verb<'a>(trimmed: &'a str, verb: &str) -> Option<&'a str> {
@@ -1003,6 +1339,178 @@ mod tests {
         )?;
         assert!(raw_ai_msg.contains("Ground Slab"));
         assert_eq!(state.ai_log.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_cad_modify_snap_family_and_publish_commands() -> Result<(), AppError> {
+        assert_eq!(
+            parse_command_line("move 1.5,-2,0.5")?,
+            ParsedCommand::Move {
+                delta: [1.5, -2.0, 0.5],
+            }
+        );
+        assert_eq!(
+            parse_command_line("copy 3,0,0")?,
+            ParsedCommand::Copy {
+                delta: [3.0, 0.0, 0.0],
+            }
+        );
+        assert_eq!(
+            parse_command_line("rotate 4,2 90")?,
+            ParsedCommand::Rotate {
+                pivot: [4.0, 2.0],
+                angle_deg: 90.0,
+            }
+        );
+        assert_eq!(
+            parse_command_line("array 2,0,0 3")?,
+            ParsedCommand::Array {
+                step: [2.0, 0.0, 0.0],
+                count: 3,
+            }
+        );
+        assert_eq!(parse_command_line("pin")?, ParsedCommand::Pin);
+        assert_eq!(parse_command_line("unpin")?, ParsedCommand::Unpin);
+        assert_eq!(
+            parse_command_line("measure 0,0,0 3,4,0")?,
+            ParsedCommand::Measure {
+                start: [0.0, 0.0, 0.0],
+                end: [3.0, 4.0, 0.0],
+            }
+        );
+        assert_eq!(
+            parse_command_line("snap 0.05,0.02,0")?,
+            ParsedCommand::Snap {
+                cursor: [0.05, 0.02, 0.0],
+            }
+        );
+        assert_eq!(parse_command_line("families")?, ParsedCommand::Families);
+        assert_eq!(
+            parse_command_line("place col-rc-circ D500 5,5,0")?,
+            ParsedCommand::Place {
+                family_id: "col-rc-circ".to_owned(),
+                type_id: "D500".to_owned(),
+                origin: [5.0, 5.0, 0.0],
+            }
+        );
+        assert_eq!(
+            parse_command_line("publish-set out/set")?,
+            ParsedCommand::PublishSet(PathBuf::from("out/set"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn executes_cad_modify_pin_and_undo_restores_exact_root_hash() -> Result<(), AppError> {
+        use aecr_pig::NodeId;
+
+        let mut state = AppState::with_demo_scene()?;
+        let base_hash = state.bus.graph().root_hash();
+        let base_count = state.bus.graph().nodes().len();
+
+        state.select_node(Some(NodeId(14)));
+
+        // Pin blocks in-place move and rotate; unpin re-enables them.
+        let pin_msg = execute_command_line(&mut state, "pin")?;
+        assert!(pin_msg.contains("Pinned 1"));
+        assert!(state.pin_registry.is_pinned(NodeId(14)));
+        assert!(execute_command_line(&mut state, "move 1,0,0").is_err());
+        assert!(execute_command_line(&mut state, "rotate 0,0 45").is_err());
+
+        let unpin_msg = execute_command_line(&mut state, "unpin")?;
+        assert!(unpin_msg.contains("Unpinned 1"));
+        assert!(!state.pin_registry.is_pinned(NodeId(14)));
+
+        let geo_before_move = state.geometry_revision;
+        let move_msg = execute_command_line(&mut state, "move 1,2,0")?;
+        assert!(move_msg.contains("Moved 1"));
+        assert!(state.geometry_revision > geo_before_move);
+        assert_ne!(state.bus.graph().root_hash(), base_hash);
+
+        let rotate_msg = execute_command_line(&mut state, "rotate 8,0.45 90")?;
+        assert!(rotate_msg.contains("Rotated 1"));
+
+        let copy_msg = execute_command_line(&mut state, "copy 0,3,0")?;
+        assert!(copy_msg.contains("Copied 1"));
+        assert_eq!(state.bus.graph().nodes().len(), base_count + 1);
+
+        let array_msg = execute_command_line(&mut state, "array 2,0,0 2")?;
+        assert!(array_msg.contains("2 created"));
+        assert_eq!(state.bus.graph().nodes().len(), base_count + 3);
+
+        // Undo all 4 transactions (array, copy, rotate, move) -> exact initial root hash.
+        for _ in 0..4 {
+            let _ = execute_command_line(&mut state, "undo")?;
+        }
+        assert_eq!(state.bus.graph().nodes().len(), base_count);
+        assert_eq!(state.bus.graph().root_hash(), base_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn executes_measure_snap_families_place_and_publish_set() -> Result<(), AppError> {
+        use aecr_pig::NodeId;
+
+        let mut state = AppState::with_demo_scene()?;
+        let base_hash = state.bus.graph().root_hash();
+        let base_count = state.bus.graph().nodes().len();
+
+        let help_msg = execute_command_line(&mut state, "help")?;
+        assert!(help_msg.contains("move"));
+        assert!(help_msg.contains("publish-set"));
+        assert!(help_msg.contains("families"));
+
+        let measure_msg = execute_command_line(&mut state, "measure 0,0,0 3,4,0")?;
+        assert!(measure_msg.contains("5.000 m"));
+        assert!(measure_msg.contains("horizontal 5.000 m"));
+        assert!(measure_msg.contains("53.13 deg"));
+
+        let snap_msg = execute_command_line(&mut state, "snap 0.02,0.01,0")?;
+        assert!(snap_msg.starts_with("Snap "));
+        assert!(snap_msg.contains("dist "));
+
+        let families_msg = execute_command_line(&mut state, "families")?;
+        assert!(families_msg.contains("Families (12)"));
+        assert!(families_msg.contains("col-rc-circ"));
+        assert!(families_msg.contains("door-single-flush"));
+
+        // Non-hosted family placement.
+        let geo_before_place = state.geometry_revision;
+        let place_col = execute_command_line(&mut state, "place col-rc-circ D500 5,5,0")?;
+        assert!(place_col.contains("Placed col-rc-circ:D500"));
+        assert!(state.geometry_revision > geo_before_place);
+        assert_eq!(state.bus.graph().nodes().len(), base_count + 1);
+
+        // Hosted family placement uses first selected wall as host_node_id.
+        state.select_node(Some(NodeId(11)));
+        let place_door =
+            execute_command_line(&mut state, "place door-single-flush 900x2100 2,0,0.3")?;
+        assert!(place_door.contains("Placed door-single-flush:900x2100"));
+        assert_eq!(state.bus.graph().nodes().len(), base_count + 2);
+
+        // Undo both placements restores exact root hash.
+        let _ = execute_command_line(&mut state, "undo")?;
+        let _ = execute_command_line(&mut state, "undo")?;
+        assert_eq!(state.bus.graph().nodes().len(), base_count);
+        assert_eq!(state.bus.graph().root_hash(), base_hash);
+
+        // Batch publish active plan sheet (PDF/A-2b + DXF + transmittal.csv).
+        let publish_dir = temp_path("publish_set", "dir");
+        let pub_msg = execute_command_line(
+            &mut state,
+            &format!("publish-set \"{}\"", publish_dir.display()),
+        )?;
+        assert!(pub_msg.contains("Published 2 artifact(s) + transmittal.csv"));
+
+        let pdf_bytes = std::fs::read(publish_dir.join("A-101.pdf"))?;
+        let dxf_bytes = std::fs::read(publish_dir.join("A-101.dxf"))?;
+        let csv_text = std::fs::read_to_string(publish_dir.join("transmittal.csv"))?;
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+        assert!(!dxf_bytes.is_empty());
+        assert!(csv_text.contains("A-101"));
+
+        let _ = std::fs::remove_dir_all(&publish_dir);
         Ok(())
     }
 }

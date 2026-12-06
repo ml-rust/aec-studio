@@ -17,12 +17,13 @@ use aecr_draw::dossier::{
     BeamDiagramSeries, CheckAuditRow, DossierHeader, EngineeringDossier, export_dossier_pdf_a2b,
 };
 use aecr_draw::{
-    DimensionChain, DimensionTick, DrawingLayer, DrawingScale, DrawingSheet, EvaluatedSheet,
-    HatchPattern, PaperOrientation, PaperSize, SheetFormat, SheetViewport, TitleBlockSpec,
+    BatchPublishReport, DimensionChain, DimensionTick, DrawingLayer, DrawingScale, DrawingSheet,
+    EvaluatedSheet, HatchPattern, PaperOrientation, PaperSize, RevisionEntry, SheetFormat,
+    SheetIssueRecord, SheetViewport, TitleBlockSpec, publish_sheet_set_with_model,
 };
 use aecr_pig::store::{InFlightDraft, PigStore, StartupRecoveryReport};
 use aecr_pig::{ActorId, NodePayload, VerificationState};
-use cadr::brep::BrepModel;
+use cadr::brep::{BrepModel, SolidId};
 use cadr::hlr::{HlrConfig, SectionPlane, SectionVolume, ViewProjection};
 use electr::core::{Branch, BranchId, BranchKind, Bus, BusId, BusKind, Load, LoadId, PowerNetwork};
 use mepr::duct::{
@@ -303,10 +304,7 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
     Ok(sheet)
 }
 
-fn rebuild_plan_sheet(
-    sheet: &mut DrawingSheet,
-    state: &AppState,
-) -> Result<EvaluatedSheet, AppError> {
+fn build_brep_from_state(state: &AppState) -> (BrepModel, Vec<SolidId>) {
     let graph = state.bus.graph();
     let mut brep = BrepModel::new();
     let mut solids = Vec::new();
@@ -330,7 +328,15 @@ fn rebuild_plan_sheet(
             _ => {}
         }
     }
+    (brep, solids)
+}
 
+fn rebuild_plan_sheet(
+    sheet: &mut DrawingSheet,
+    state: &AppState,
+) -> Result<EvaluatedSheet, AppError> {
+    let graph = state.bus.graph();
+    let (brep, solids) = build_brep_from_state(state);
     let evaluated = sheet.rebuild(&brep, &solids, Some(graph))?;
     Ok(evaluated)
 }
@@ -364,6 +370,44 @@ pub fn export_sheet_file(
     let bytes = compile_plan_sheet_bytes(state, format)?;
     std::fs::write(path, &bytes)?;
     Ok(bytes.len())
+}
+
+/// Batch-publishes the active plan sheet in PDF/A-2b and DXF R2000 formats along with a CSV
+/// transmittal matrix (`transmittal.csv`) into `dir` via `aecr-draw`.
+pub fn publish_plan_sheet_set(
+    state: &AppState,
+    dir: &Path,
+) -> Result<BatchPublishReport, AppError> {
+    let sheet = compile_plan_sheet(state)?;
+    let (brep, solids) = build_brep_from_state(state);
+    let issue = SheetIssueRecord {
+        sheet_number: sheet.title_block.drawing_no.clone(),
+        sheet_title: sheet.title_block.drawing_title.clone(),
+        revisions: vec![RevisionEntry {
+            code: sheet.title_block.revision.clone(),
+            date_iso: sheet.title_block.date_iso.clone(),
+            description: "Batch publish from AECR Studio".to_owned(),
+            issued_to: sheet.title_block.client_name.clone(),
+        }],
+        clouds: Vec::new(),
+    };
+    let (report, artifacts) = publish_sheet_set_with_model(
+        &[sheet],
+        &brep,
+        &solids,
+        Some(state.bus.graph()),
+        &[issue],
+        &[SheetFormat::PdfA2b, SheetFormat::DxfR2000],
+    )?;
+    std::fs::create_dir_all(dir)?;
+    for (filename, bytes) in &artifacts {
+        std::fs::write(dir.join(filename), bytes)?;
+    }
+    std::fs::write(
+        dir.join("transmittal.csv"),
+        report.transmittal_csv.as_bytes(),
+    )?;
+    Ok(report)
 }
 
 /// Runs `export_fn` to a deterministic temp file `<temp_dir>/<stem>.<ext>` and writes the
