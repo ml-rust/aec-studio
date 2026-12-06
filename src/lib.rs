@@ -4,6 +4,7 @@
 
 pub mod ai_bridge;
 pub mod ai_client;
+pub mod authoring;
 pub mod cde;
 pub mod command_bar;
 pub mod components;
@@ -16,6 +17,7 @@ pub mod shortcuts;
 pub mod state;
 pub mod sync_http;
 pub mod viewport_bridge;
+pub mod virtual_table;
 
 pub use ai_bridge::{
     AiLogEntry, list_mcp_tools, run_ai_boq_summary, run_ai_tool_call, run_ai_tool_json,
@@ -24,6 +26,7 @@ pub use ai_client::{
     AiCompletionOutcome, AiEndpointConfig, apply_ai_outcome, build_chat_request,
     parse_chat_tool_calls, send_ai_prompt,
 };
+pub use authoring::{AuthoringSession, AuthoringTool, DEFAULT_AUTHORING_SNAP_TOLERANCE_M};
 pub use cde::{CdeSession, PromotionDecision};
 pub use command_bar::{ParsedCommand, execute_command_line, parse_command_line};
 pub use components::{RootApp, StudioRoot, StudioRootProps};
@@ -44,4 +47,7 @@ pub use sync_http::{
 pub use viewport_bridge::{
     AecrViewportWidget, SharedViewportBridge, ViewportBridgeState, ViewportSnapshot,
     render_cpu_rgba8,
+};
+pub use virtual_table::{
+    VirtualRowBuffer, VirtualSlice, VirtualTableWindow, compute_virtual_slice,
 };

@@ -11,6 +11,7 @@ use aecr_pig::{
 use aecr_sync::CdeState;
 
 use crate::ai_bridge::{list_mcp_tools, run_ai_boq_summary, run_ai_tool_call, run_ai_tool_json};
+use crate::authoring::AuthoringTool;
 use crate::error::AppError;
 use crate::io::{
     SheetExportFormat, export_bbs_csv, export_bcf3_file, export_boq_csv, export_boq_xlsx,
@@ -24,6 +25,7 @@ const DEFAULT_WALL_THICKNESS_M: f64 = 0.2;
 const DEFAULT_SNAP_TOLERANCE_M: f64 = 5.0;
 
 const HELP_TEXT: &str = "Commands: help | undo | redo | fit | section | verify | \
+tool <select|wall|column|beam|door|window|measure|move> | cancel | \
 role <arch|struct|civil|mep|qs|codes> | level <name> <elev_m> | \
 box <name> <x,y,z> <dx,dy,dz> | cyl <name> <x,y,z> <r> <h> | \
 wall <name> <x0,y0> <x1,y1> <h> [t] | delete | \
@@ -52,6 +54,10 @@ pub enum ParsedCommand {
     Section,
     /// Run live Tier 2 multi-physics verification (`femr`/`electr`/`mepr`).
     Verify,
+    /// Activate an interactive viewport [`AuthoringTool`].
+    Tool(AuthoringTool),
+    /// Cancel the active interactive authoring tool and return to [`AuthoringTool::Select`].
+    Cancel,
     /// Switch the active [`WorkspaceRole`].
     Role(WorkspaceRole),
     /// Author a new `Level` datum node.
@@ -253,6 +259,19 @@ pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
         "verify" => {
             expect_args::<0>(verb, args)?;
             Ok(ParsedCommand::Verify)
+        }
+        "tool" => {
+            let [raw_tool] = expect_args(verb, args)?;
+            let tool = AuthoringTool::parse_slug(raw_tool).ok_or_else(|| {
+                AppError::InvalidInput(format!(
+                    "unknown authoring tool '{raw_tool}'; expected select|wall|column|beam|door|window|measure|move",
+                ))
+            })?;
+            Ok(ParsedCommand::Tool(tool))
+        }
+        "cancel" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::Cancel)
         }
         "delete" | "del" => {
             expect_args::<0>(verb, args)?;
@@ -540,6 +559,14 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
         }
         ParsedCommand::Verify => {
             let _ = state.run_tier2_verification()?;
+            state.status_message.clone()
+        }
+        ParsedCommand::Tool(tool) => {
+            state.set_authoring_tool(tool);
+            state.status_message.clone()
+        }
+        ParsedCommand::Cancel => {
+            state.cancel_authoring_tool();
             state.status_message.clone()
         }
         ParsedCommand::Role(role) => {
@@ -1511,6 +1538,59 @@ mod tests {
         assert!(csv_text.contains("A-101"));
 
         let _ = std::fs::remove_dir_all(&publish_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_and_executes_authoring_tool_and_cancel_commands() -> Result<(), AppError> {
+        use crate::authoring::AuthoringTool;
+
+        assert_eq!(
+            parse_command_line("tool select")?,
+            ParsedCommand::Tool(AuthoringTool::Select)
+        );
+        assert_eq!(
+            parse_command_line("tool wall")?,
+            ParsedCommand::Tool(AuthoringTool::DrawWall)
+        );
+        assert_eq!(
+            parse_command_line("tool column")?,
+            ParsedCommand::Tool(AuthoringTool::PlaceColumn)
+        );
+        assert_eq!(
+            parse_command_line("tool measure")?,
+            ParsedCommand::Tool(AuthoringTool::Measure)
+        );
+        assert_eq!(
+            parse_command_line("tool move")?,
+            ParsedCommand::Tool(AuthoringTool::Move)
+        );
+        assert_eq!(parse_command_line("cancel")?, ParsedCommand::Cancel);
+        assert!(parse_command_line("tool unknown-mode").is_err());
+
+        let mut state = AppState::with_demo_scene()?;
+        state.authoring.snap_tolerance_m = 0.0;
+
+        let msg = execute_command_line(&mut state, "tool wall")?;
+        assert!(msg.contains("Draw Wall"));
+        assert_eq!(state.authoring.active_tool, AuthoringTool::DrawWall);
+
+        let _ = state.handle_viewport_world_click([0.0, 0.0, 0.0])?;
+        assert!(state.authoring.pending_start.is_some());
+
+        let cancel_msg = execute_command_line(&mut state, "cancel")?;
+        assert!(cancel_msg.contains("cancelled"));
+        assert_eq!(state.authoring.active_tool, AuthoringTool::Select);
+        assert_eq!(state.authoring.pending_start, None);
+
+        let _ = execute_command_line(&mut state, "tool column")?;
+        assert_eq!(state.authoring.active_tool, AuthoringTool::PlaceColumn);
+        let _ = execute_command_line(&mut state, "tool measure")?;
+        assert_eq!(state.authoring.active_tool, AuthoringTool::Measure);
+        let _ = execute_command_line(&mut state, "tool move")?;
+        assert_eq!(state.authoring.active_tool, AuthoringTool::Move);
+        let _ = execute_command_line(&mut state, "tool select")?;
+        assert_eq!(state.authoring.active_tool, AuthoringTool::Select);
         Ok(())
     }
 }

@@ -32,6 +32,7 @@ use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 
 use crate::ai_bridge::AiLogEntry;
 use crate::ai_client::AiEndpointConfig;
+use crate::authoring::{AuthoringSession, AuthoringTool};
 use crate::cde::{CdeSession, PromotionDecision};
 use crate::error::AppError;
 use crate::shortcuts::ShortcutAction;
@@ -294,6 +295,8 @@ pub struct AppState {
     pub section_enabled: bool,
     /// Currently selected PIG node identifiers.
     pub selected: BTreeSet<NodeId>,
+    /// Interactive click-to-draw authoring tool state, snap state, and measurement telemetry.
+    pub authoring: AuthoringSession,
     /// CPU-side 12-bin SAH BVH for exact `f64` Möller-Trumbore ray picking.
     pub bvh: SceneBvh,
     /// Tight world-space bounding box of the active scene in meters.
@@ -766,6 +769,7 @@ impl AppState {
             section_box: SectionBox::unbounded(),
             section_enabled: false,
             selected: BTreeSet::new(),
+            authoring: AuthoringSession::default(),
             bvh: SceneBvh::build(Vec::new()),
             world_bounds: Aabb3::empty(),
             overlay_states: BTreeMap::new(),
@@ -1602,6 +1606,10 @@ impl AppState {
             ShortcutAction::ClearSelection => {
                 if self.command_palette_open {
                     self.set_command_palette_open(false);
+                } else if self.authoring.active_tool != AuthoringTool::Select
+                    || self.authoring.pending_start.is_some()
+                {
+                    self.cancel_authoring_tool();
                 } else {
                     self.select_node(None);
                 }
@@ -1671,6 +1679,10 @@ impl AppState {
 
     fn bump_scene_revision(&mut self) {
         self.scene_revision = self.scene_revision.saturating_add(1);
+    }
+
+    pub(crate) fn bump_overlay_revision_pub(&mut self) {
+        self.bump_overlay_revision();
     }
 
     fn bump_overlay_revision(&mut self) {

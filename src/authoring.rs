@@ -1,0 +1,498 @@
+//! Interactive click-to-draw viewport authoring session and tool state machine.
+
+use std::collections::BTreeMap;
+
+use aecr_pig::{
+    ActorId, MeasureResult, NodeId, NodePayload, PlaceInstanceSpec, SnapCandidate, SnapEngine,
+    SnapMask, SnapQuery, measure_between, move_nodes,
+};
+
+use crate::error::AppError;
+use crate::state::AppState;
+
+/// Default snap capture radius in meters for interactive viewport clicks.
+pub const DEFAULT_AUTHORING_SNAP_TOLERANCE_M: f64 = 0.5;
+const DEFAULT_WALL_HEIGHT_M: f64 = 3.2;
+const DEFAULT_WALL_THICKNESS_M: f64 = 0.2;
+const MIN_WALL_LENGTH_M: f64 = 1e-4;
+
+/// Active interactive viewport authoring tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AuthoringTool {
+    /// Default pointer selection mode.
+    #[default]
+    Select,
+    /// Two-click parametric wall centerline authoring.
+    DrawWall,
+    /// Single-click rectangular RC column placement (`col-rc-rect:400x400`).
+    PlaceColumn,
+    /// Single-click rectangular RC beam placement (`beam-rc-rect:300x600`).
+    PlaceBeam,
+    /// Single-click hosted door placement (`door-single-flush:900x2100`).
+    PlaceDoor,
+    /// Single-click hosted window placement (`window-casement:1200x1500`).
+    PlaceWindow,
+    /// Two-click 3D distance and azimuth measurement.
+    Measure,
+    /// Two-click translation of currently selected nodes.
+    Move,
+}
+
+impl AuthoringTool {
+    /// All supported authoring tools in toolbar order.
+    pub const ALL: [Self; 8] = [
+        Self::Select,
+        Self::DrawWall,
+        Self::PlaceColumn,
+        Self::PlaceBeam,
+        Self::PlaceDoor,
+        Self::PlaceWindow,
+        Self::Measure,
+        Self::Move,
+    ];
+
+    /// Human-readable display label for status messages and toolbar buttons.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Select => "Select",
+            Self::DrawWall => "Draw Wall",
+            Self::PlaceColumn => "Place Column",
+            Self::PlaceBeam => "Place Beam",
+            Self::PlaceDoor => "Place Door",
+            Self::PlaceWindow => "Place Window",
+            Self::Measure => "Measure",
+            Self::Move => "Move",
+        }
+    }
+
+    /// Stable lowercase command-bar slug.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Select => "select",
+            Self::DrawWall => "wall",
+            Self::PlaceColumn => "column",
+            Self::PlaceBeam => "beam",
+            Self::PlaceDoor => "door",
+            Self::PlaceWindow => "window",
+            Self::Measure => "measure",
+            Self::Move => "move",
+        }
+    }
+
+    /// Parses a command-bar tool slug (`select`, `wall`, `column`, `beam`, `door`, `window`, `measure`, `move`).
+    #[must_use]
+    pub fn parse_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "select" => Some(Self::Select),
+            "wall" | "draw-wall" | "drawwall" => Some(Self::DrawWall),
+            "column" | "col" | "place-column" => Some(Self::PlaceColumn),
+            "beam" | "place-beam" => Some(Self::PlaceBeam),
+            "door" | "place-door" => Some(Self::PlaceDoor),
+            "window" | "place-window" => Some(Self::PlaceWindow),
+            "measure" => Some(Self::Measure),
+            "move" => Some(Self::Move),
+            _ => None,
+        }
+    }
+}
+
+/// Stateful interactive authoring session tracked on [`AppState`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthoringSession {
+    /// Currently active viewport authoring tool.
+    pub active_tool: AuthoringTool,
+    /// First-click anchor point `[x, y, z]` in meters for two-click tools.
+    pub pending_start: Option<[f64; 3]>,
+    /// Most recent CAD object snap candidate resolved during a click.
+    pub last_snap: Option<SnapCandidate>,
+    /// Most recent two-click distance measurement result.
+    pub last_measure: Option<MeasureResult>,
+    /// Maximum Euclidean capture distance in meters for object snapping.
+    pub snap_tolerance_m: f64,
+}
+
+impl Default for AuthoringSession {
+    fn default() -> Self {
+        Self {
+            active_tool: AuthoringTool::Select,
+            pending_start: None,
+            last_snap: None,
+            last_measure: None,
+            snap_tolerance_m: DEFAULT_AUTHORING_SNAP_TOLERANCE_M,
+        }
+    }
+}
+
+impl AppState {
+    /// Activates `tool`, clears any pending two-click anchor, and updates the status message.
+    pub fn set_authoring_tool(&mut self, tool: AuthoringTool) {
+        self.authoring.active_tool = tool;
+        self.authoring.pending_start = None;
+        self.status_message = format!("Authoring tool: {}", tool.label());
+        self.bump_overlay_revision_pub();
+    }
+
+    /// Cancels the active authoring operation (`Escape`), clearing `pending_start` and returning to [`AuthoringTool::Select`].
+    pub fn cancel_authoring_tool(&mut self) {
+        self.authoring.pending_start = None;
+        self.authoring.active_tool = AuthoringTool::Select;
+        self.status_message = "Authoring tool cancelled (Select)".to_owned();
+        self.bump_overlay_revision_pub();
+    }
+
+    /// Processes a world-space viewport click at `raw_point` under the active [`AuthoringTool`].
+    ///
+    /// Snaps `raw_point` against `self.bus.graph()` using `self.authoring.snap_tolerance_m`,
+    /// records `last_snap`, and dispatches single-click or two-click authoring actions.
+    pub fn handle_viewport_world_click(&mut self, raw_point: [f64; 3]) -> Result<String, AppError> {
+        if !raw_point.iter().all(|v| v.is_finite()) {
+            return Err(AppError::InvalidInput(
+                "viewport click coordinates must be finite".to_owned(),
+            ));
+        }
+
+        let tolerance_m = if self.authoring.snap_tolerance_m.is_finite()
+            && self.authoring.snap_tolerance_m > 0.0
+        {
+            self.authoring.snap_tolerance_m
+        } else {
+            0.0
+        };
+
+        let snap = if tolerance_m > 0.0 {
+            let query = SnapQuery {
+                cursor: raw_point,
+                tolerance_m,
+                mask: SnapMask::all(),
+            };
+            SnapEngine::find_nearest(self.bus.graph(), &query)
+        } else {
+            None
+        };
+        self.authoring.last_snap = snap;
+        let snapped = snap.map_or(raw_point, |hit| hit.point);
+
+        match self.authoring.active_tool {
+            AuthoringTool::Select => {
+                let msg = format!(
+                    "Select click at ({:.2}, {:.2}, {:.2}) m",
+                    snapped[0], snapped[1], snapped[2]
+                );
+                self.status_message = msg.clone();
+                Ok(msg)
+            }
+            AuthoringTool::DrawWall => self.handle_draw_wall_click(snapped),
+            AuthoringTool::PlaceColumn => {
+                self.place_authoring_family("col-rc-rect", "400x400", snapped, false)
+            }
+            AuthoringTool::PlaceBeam => {
+                self.place_authoring_family("beam-rc-rect", "300x600", snapped, false)
+            }
+            AuthoringTool::PlaceDoor => {
+                self.place_authoring_family("door-single-flush", "900x2100", snapped, true)
+            }
+            AuthoringTool::PlaceWindow => {
+                self.place_authoring_family("window-casement", "1200x1500", snapped, true)
+            }
+            AuthoringTool::Measure => self.handle_measure_click(snapped),
+            AuthoringTool::Move => self.handle_move_click(snapped),
+        }
+    }
+
+    fn handle_draw_wall_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        let Some(start) = self.authoring.pending_start else {
+            self.authoring.pending_start = Some(snapped);
+            let msg = format!(
+                "Draw Wall: start set at ({:.2}, {:.2}) m — click end point",
+                snapped[0], snapped[1]
+            );
+            self.status_message = msg.clone();
+            self.bump_overlay_revision_pub();
+            return Ok(msg);
+        };
+
+        let dx = snapped[0] - start[0];
+        let dy = snapped[1] - start[1];
+        if dx.hypot(dy) < MIN_WALL_LENGTH_M {
+            return Err(AppError::InvalidInput(
+                "wall start and end points must differ by at least 0.1 mm".to_owned(),
+            ));
+        }
+
+        let name = format!("Wall-{}", self.next_node_id().get());
+        let wall_id = self.create_wall(
+            &name,
+            [start[0], start[1]],
+            [snapped[0], snapped[1]],
+            DEFAULT_WALL_HEIGHT_M,
+            DEFAULT_WALL_THICKNESS_M,
+        )?;
+        self.authoring.pending_start = None;
+        let msg = format!(
+            "Created wall '{name}' (#{}) from ({:.2}, {:.2}) to ({:.2}, {:.2}) m",
+            wall_id.get(),
+            start[0],
+            start[1],
+            snapped[0],
+            snapped[1]
+        );
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn place_authoring_family(
+        &mut self,
+        family_id: &str,
+        type_id: &str,
+        origin: [f64; 3],
+        hosted: bool,
+    ) -> Result<String, AppError> {
+        let host_node_id = if hosted {
+            self.find_selected_wall_host_node()
+        } else {
+            None
+        };
+        let ts = self.alloc_timestamp();
+        let spec = PlaceInstanceSpec {
+            node_id: None,
+            name: None,
+            family_id: family_id.to_owned(),
+            type_id: type_id.to_owned(),
+            host_node_id,
+            level_id: None,
+            origin,
+            rotation_rad: 0.0,
+            flipped: false,
+            instance_overrides: BTreeMap::new(),
+        };
+        let (record, instance) =
+            self.family_catalog
+                .place_instance(&mut self.bus, spec, ActorId::new("author"), ts)?;
+        let msg = format!(
+            "Placed {family_id}:{type_id} (#{}) at ({:.2}, {:.2}, {:.2}) m",
+            instance.node_id.get(),
+            origin[0],
+            origin[1],
+            origin[2]
+        );
+        self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+        self.select_node(Some(instance.node_id));
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn handle_measure_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        let Some(start) = self.authoring.pending_start else {
+            self.authoring.pending_start = Some(snapped);
+            let msg = format!(
+                "Measure: start set at ({:.2}, {:.2}, {:.2}) m — click end point",
+                snapped[0], snapped[1], snapped[2]
+            );
+            self.status_message = msg.clone();
+            self.bump_overlay_revision_pub();
+            return Ok(msg);
+        };
+
+        let result = measure_between(start, snapped)?;
+        self.authoring.last_measure = Some(result);
+        self.authoring.pending_start = None;
+        let msg = format!(
+            "Distance: {:.3} m (horizontal {:.3} m, angle {:.2} deg)",
+            result.distance_m, result.horizontal_m, result.angle_xy_deg
+        );
+        self.status_message = msg.clone();
+        self.bump_overlay_revision_pub();
+        Ok(msg)
+    }
+
+    fn handle_move_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        if self.selected.is_empty() {
+            return Err(AppError::NoSelection);
+        }
+
+        let Some(start) = self.authoring.pending_start else {
+            self.authoring.pending_start = Some(snapped);
+            let msg = format!(
+                "Move: base point set at ({:.2}, {:.2}, {:.2}) m — click target point",
+                snapped[0], snapped[1], snapped[2]
+            );
+            self.status_message = msg.clone();
+            self.bump_overlay_revision_pub();
+            return Ok(msg);
+        };
+
+        let delta = [
+            snapped[0] - start[0],
+            snapped[1] - start[1],
+            snapped[2] - start[2],
+        ];
+        let nodes: Vec<NodeId> = self.selected.iter().copied().collect();
+        let ts = self.alloc_timestamp();
+        let record = move_nodes(
+            &mut self.bus,
+            &self.pin_registry,
+            &nodes,
+            delta,
+            ActorId::new("author"),
+            ts,
+        )?;
+        self.authoring.pending_start = None;
+        let msg = format!(
+            "Moved {} node(s) by ({:.2}, {:.2}, {:.2}) m",
+            nodes.len(),
+            delta[0],
+            delta[1],
+            delta[2]
+        );
+        self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+        Ok(msg)
+    }
+
+    fn find_selected_wall_host_node(&self) -> Option<NodeId> {
+        self.selected
+            .iter()
+            .copied()
+            .find(|&id| {
+                self.bus.graph().get(id).is_some_and(|node| {
+                    node.name.to_ascii_lowercase().contains("wall")
+                        || matches!(
+                            &node.payload,
+                            NodePayload::CustomJson(val)
+                                if val
+                                    .get("kind")
+                                    .or_else(|| val.get("category"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_some_and(|tag| tag.to_ascii_lowercase().contains("wall"))
+                        )
+                })
+            })
+            .or_else(|| self.primary_selected())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aecr_pig::{NodeId, NodePayload};
+
+    use super::AuthoringTool;
+    use crate::error::AppError;
+    use crate::state::AppState;
+
+    #[test]
+    fn draw_wall_two_clicks_commits_undoable_wall_and_clears_pending() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        state.authoring.snap_tolerance_m = 0.0;
+        let before_count = state.bus.graph().nodes().len();
+
+        state.set_authoring_tool(AuthoringTool::DrawWall);
+        assert_eq!(state.authoring.active_tool, AuthoringTool::DrawWall);
+        assert_eq!(state.authoring.pending_start, None);
+
+        let first = state.handle_viewport_world_click([1.0, 2.0, 0.0])?;
+        assert!(first.contains("start set"));
+        assert_eq!(state.authoring.pending_start, Some([1.0, 2.0, 0.0]));
+
+        let second = state.handle_viewport_world_click([5.0, 2.0, 0.0])?;
+        assert!(second.contains("Created wall"));
+        assert_eq!(state.authoring.pending_start, None);
+        assert_eq!(state.bus.graph().nodes().len(), before_count + 1);
+
+        state.undo()?;
+        assert_eq!(state.bus.graph().nodes().len(), before_count);
+        Ok(())
+    }
+
+    #[test]
+    fn place_column_single_click_places_rc_column_at_snapped_point() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let before_count = state.bus.graph().nodes().len();
+
+        state.set_authoring_tool(AuthoringTool::PlaceColumn);
+        let msg = state.handle_viewport_world_click([4.02, 0.01, 0.0])?;
+        assert!(msg.contains("col-rc-rect:400x400"));
+        assert_eq!(state.bus.graph().nodes().len(), before_count + 1);
+        assert!(state.authoring.last_snap.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn measure_two_clicks_records_last_measure_and_clears_pending() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        state.authoring.snap_tolerance_m = 0.0;
+        state.set_authoring_tool(AuthoringTool::Measure);
+
+        let _ = state.handle_viewport_world_click([0.0, 0.0, 0.0])?;
+        assert_eq!(state.authoring.pending_start, Some([0.0, 0.0, 0.0]));
+
+        let msg = state.handle_viewport_world_click([3.0, 4.0, 0.0])?;
+        assert!(msg.contains("5.000 m"));
+        assert_eq!(state.authoring.pending_start, None);
+        let Some(measure) = state.authoring.last_measure else {
+            return Err(AppError::InvalidInput("expected last_measure".to_owned()));
+        };
+        assert!((measure.distance_m - 5.0).abs() < 1e-9);
+        assert!((measure.horizontal_m - 5.0).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn move_two_clicks_translates_selected_and_respects_pin_registry() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        state.authoring.snap_tolerance_m = 0.0;
+        let col_id = NodeId(14);
+        state.select_node(Some(col_id));
+
+        let orig_origin = match state.bus.graph().get(col_id).map(|n| &n.payload) {
+            Some(
+                NodePayload::BoxSolid { origin, .. } | NodePayload::CylinderSolid { origin, .. },
+            ) => *origin,
+            _ => {
+                return Err(AppError::InvalidInput(
+                    "expected solid payload for NodeId(14)".to_owned(),
+                ));
+            }
+        };
+
+        state.set_authoring_tool(AuthoringTool::Move);
+        let _ = state.handle_viewport_world_click([1.0, 1.0, 0.0])?;
+        let msg = state.handle_viewport_world_click([2.5, 3.0, 0.0])?;
+        assert!(msg.contains("Moved 1 node(s)"));
+        assert_eq!(state.authoring.pending_start, None);
+
+        let moved_origin = match state.bus.graph().get(col_id).map(|n| &n.payload) {
+            Some(
+                NodePayload::BoxSolid { origin, .. } | NodePayload::CylinderSolid { origin, .. },
+            ) => *origin,
+            _ => {
+                return Err(AppError::InvalidInput(
+                    "expected solid payload after move".to_owned(),
+                ));
+            }
+        };
+        assert!((moved_origin[0] - (orig_origin[0] + 1.5)).abs() < 1e-9);
+        assert!((moved_origin[1] - (orig_origin[1] + 2.0)).abs() < 1e-9);
+
+        // Pin node and check Move rejects translation.
+        state.pin_registry.pin(col_id);
+        let _ = state.handle_viewport_world_click([0.0, 0.0, 0.0])?;
+        let err = state.handle_viewport_world_click([1.0, 0.0, 0.0]);
+        assert!(err.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_clears_pending_and_resets_to_select() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        state.authoring.snap_tolerance_m = 0.0;
+        state.set_authoring_tool(AuthoringTool::DrawWall);
+        let _ = state.handle_viewport_world_click([0.0, 0.0, 0.0])?;
+        assert!(state.authoring.pending_start.is_some());
+
+        state.cancel_authoring_tool();
+        assert_eq!(state.authoring.active_tool, AuthoringTool::Select);
+        assert_eq!(state.authoring.pending_start, None);
+        Ok(())
+    }
+}
