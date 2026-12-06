@@ -7,6 +7,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-06
+
+### Added
+
+- `section`: offset `+X`, `+Y`, and `+Z` section-cut drag handles cleanly outside the cut bounding frame with bold filled directional arrowheads, display all 3 active axes in the `SECTION CUT · X 12.60m · Y 12.30m · Z 6.90m` pill, and draw the dashed 3D selection outline on `Column C-203`.
+- `sheet`: add `6,000` / `18,000 mm` and `12,000 mm` outer dimension chains, rotated West dimensions, `A–A` section-cut line with directional North arrows, and explicit bundled `Inter` / `JetBrains Mono` SVG fonts on ISO A3 `S-101` (`studio-2d-sheet.png`).
+- `ui`: add live Undo/Redo step counts and counter badges in the Studio header.
+
+### Changed
+
+- `ui`: darken Light-theme SFD `±V_Rd,s` amber labels (`#92400e` / `#b45309`) for WCAG AA contrast, standardize `×` and spaced SI units in `Electrical 3D` and `MEP Systems 3D` legends, and keep `Reference Level` and `BS 8666:2020 BAR SCHEDULE` single-line above all 5 unclipped bar rows.
+
 ## [0.8.0] - 2026-12-06
 
 ### Added
@@ -93,7 +105,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `authoring`: add click-to-draw tool session (`Select`, `Wall`, `Column`, `Beam`, `Measure`, `Move`, etc.) with precision `SnapEngine` snaps, `PinRegistry`, parametric starter families, Rhino-style command bar, and `Cmd+K` palette.
 - `deliverables`: add ISO A3 `S-101` framing plan export (`PDF/A-2b`, `DXF`, `SVG`), virtualized 5D BOQ with BS 8666:2020 Bar Bending Schedule reconciliation, split 3D Clash Coordination with BCF 3.0 export, ISO 19650 CDE push/pull, `DRAFT_WAL` crash recovery, and 13-tool live open-session MCP server.
 
-[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/ml-rust/aec-studio/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/ml-rust/aec-studio/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/ml-rust/aec-studio/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/ml-rust/aec-studio/compare/v0.5.0...v0.6.0
