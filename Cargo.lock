@@ -138,9 +138,9 @@ dependencies = [
 
 [[package]]
 name = "aecr"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d510be318c1cb98133f7a19a39508662ae5638e579f660412fae4def1dc7634"
+checksum = "87d653094c88536da3a226aa14dd14b38a3a664b3c08c822ad55dbb692b78e71"
 dependencies = [
  "aecr-ai",
  "aecr-arch",
@@ -157,28 +157,30 @@ dependencies = [
  "mepr",
  "serde",
  "serde_json",
+ "sonic-rs",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "aecr-ai"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0848dcaadfedde9d58a4f82666eba85ff7c9fbc44ad5d464d706679e1f75e698"
+checksum = "474ca6815bc5267d93b999a12e458647f3ebe3b040e72a76e9b2d380b943f814"
 dependencies = [
  "aecr-codes",
  "aecr-cost",
  "aecr-pig",
  "serde",
  "serde_json",
+ "sonic-rs",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "aecr-arch"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7fa4a5298e28d6846460020360d1f86e5397ffea844e4864cf89b74e57a8ec80"
+checksum = "3d3d0588ba7e162474146256afbd19b6e381361c53f71396086171aead7681d0"
 dependencies = [
  "aecr-codes",
  "aecr-cost",
@@ -191,9 +193,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-civil"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24b6c11df821349bf3ffa38868a971ee32ce2e3d7f0af9ba6943ac1cd31c3df2"
+checksum = "95c4a31799fdf7b7030b2fa4de233c2ea43cd950d34d74a06c5127ff266227f8"
 dependencies = [
  "aecr-cost",
  "aecr-pig",
@@ -206,9 +208,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-codes"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3dfb350f807e186de6eaa2d3516c2684bd0f35ac84b40e16077a8f31795bffe3"
+checksum = "587993755002b6f8aacf792f72a7689536b5fb2182eda32e04a8ceebf49b450a"
 dependencies = [
  "aecr-pig",
  "serde",
@@ -218,9 +220,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-cost"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d383e772b3df4b9d1101bc87fe677eb425144e291ee59807d2de62bdb9b8433"
+checksum = "6b118cb608be495233e0a71fe7aded4fafe4675d140287642c5c986c3b4a09cc"
 dependencies = [
  "aecr-pig",
  "serde",
@@ -230,9 +232,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-draw"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d88b0e715d591ec39e55d1884e7a41bc1200da3ec60b1fb210993277d04c1107"
+checksum = "43b37479a873ef5bc103c3955e83836d7af96832af1e3f6d3308334b71b1c1c0"
 dependencies = [
  "aecr-arch",
  "aecr-pig",
@@ -244,9 +246,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-pig"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "842f1d2371685c8d102d29751c92ce8d971be1d65e4fa2c8fb5341e7b44e3b8c"
+checksum = "5058948949ea95a6520bf880e0f4d1f1dcf3ae4f91ee5f7c2395a7b4be0fa805"
 dependencies = [
  "cadr",
  "electr",
@@ -258,14 +260,16 @@ dependencies = [
  "rkyv",
  "serde",
  "serde_json",
+ "sonic-rs",
  "thiserror 2.0.21",
+ "zerompk",
 ]
 
 [[package]]
 name = "aecr-sync"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ff0b1aeba52a7798c7dfbc8bde1f50c2fb2bb8484d1ad568f3b9caf1dd3ddbd"
+checksum = "cb03087de2dca619c4e47646dcb36ab08347055dde488e4362fbecf944ddd188"
 dependencies = [
  "aecr-pig",
  "axum",
@@ -277,9 +281,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-view"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb240c8cb622014b4f704a2d030c80630550b2f5be80f33c42b414e07332066f"
+checksum = "5e750d71143065ec0f3fcf00cf3814149f2dae5f67f42e0546ad129edde4bb83"
 dependencies = [
  "aecr-ai",
  "aecr-pig",
@@ -8165,6 +8169,26 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+
+[[package]]
+name = "zerompk"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44c3e632951a5d373caf7c818d92f0157f5a69d94d9decdb155ce80d26f20e9a"
+dependencies = [
+ "zerompk_derive",
+]
+
+[[package]]
+name = "zerompk_derive"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a45d40506e32ba80b9a861df3a0f30aa910cf1e6465ebc14ab2b8fdb2b40eec7"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerotrie"
