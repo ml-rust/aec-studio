@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- `rebar`: add `Rebar` X-ray concrete viewport mode rendering 3D `B20`/`B25` longitudinal steel and `B10` `Shape 51` closed seismic stirrups from `aecr 0.9` (`RebarCage3D`) with exact BS 8666:2020 Bar Bending Schedule mass reconciliation (`studio-rebar-cage.png`).
+- `fea`: couple Eurocode 2 flexural (`M_Rd`) and stirrup shear (`V_Rd,s`) design capacities directly to scheduled section reinforcement, add 3D fixed-support cones at `L01` column bases, add `0` baseline ticks and split `M D/C` / `V D/C` badges on BMD/SFD, and fix beam elevation schema (`Reference Level` + `Soffit Elev`).
+- `library`: add live `-` / `+` parametric dimension steppers (`Width`, `Depth`/`Length`, `Height`, `Offset`) in the `Place Family` inspector and render translucent 3D placement ghosts on the active work plane.
+
 ## 0.2.0
 
 - `library`: add searchable 54-family parametric Library browser (`Model`/`Views`/`Library`/`Coord`), interactive `Ref Level` (`L01`/`L02`/`L03`/`Roof`) and rotation pills, and full-width unclipped family cards.
