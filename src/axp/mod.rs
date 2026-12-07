@@ -39,10 +39,10 @@ mod tests {
         let workspace = std::env::temp_dir();
         let (sid, _token) = host.open_session(&workspace, None).await?;
 
-        // 1. find_tools discovers all 13 registered capabilities (including matlr lookup).
+        // 1. find_tools discovers all 14 registered capabilities (including matlr & sewerage).
         let found = host.find_tools(&sid, None, Some("aec"), Some(50))?;
         assert_eq!(found.entries.len(), AEC_CAPABILITY_NAMES.len());
-        assert!(found.entries.len() >= 13);
+        assert_eq!(found.entries.len(), 14);
 
         let mat_resp = host
             .run_tool(
@@ -275,6 +275,73 @@ mod tests {
             "aec-studio-bootstrap-token-0123456789abcdef",
         )?;
         let _ = router;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn axp_analyze_sewerage_evaluates_all_three_global_presets() -> Result<(), AppError> {
+        let app = AppState::with_demo_scene()?;
+        let host = AecAxpHost::new(Arc::new(Mutex::new(app)))?;
+        let workspace = std::env::temp_dir();
+        let (sid, _token) = host.open_session(&workspace, None).await?;
+
+        let mut pwwf_by_code = Vec::new();
+        for (slug, expected_name) in [
+            ("en_752", "EN 752 / Sewers for Adoption"),
+            ("ten_states_us", "Ten States Standards (GLUMRB)"),
+            ("msig_vol3", "MSIG Vol. 3 (Sewerage)"),
+        ] {
+            let resp = host
+                .run_tool(
+                    &sid,
+                    "aec.analyze_sewerage",
+                    json!({ "code": slug }),
+                    false,
+                    None,
+                    Some(5_000),
+                )
+                .await?;
+            assert_eq!(resp.status, Some(JobStatusProto::Exited { code: 0 }));
+            let payload = resp
+                .result
+                .as_ref()
+                .ok_or_else(|| AppError::InvalidInput("missing sewerage result".to_owned()))?;
+            assert_eq!(payload["code_slug"].as_str(), Some(slug));
+            assert_eq!(payload["code_name"].as_str(), Some(expected_name));
+            assert!(
+                payload["total_pe"]
+                    .as_f64()
+                    .is_some_and(|pe| (pe - 180.0).abs() < 1e-6)
+            );
+            let pwwf_ls = payload["outfall_pwwf_ls"]
+                .as_f64()
+                .ok_or_else(|| AppError::InvalidInput("missing outfall_pwwf_ls".to_owned()))?;
+            assert!(pwwf_ls > 1.5);
+            assert_eq!(
+                payload["network_report"]["pipe_schedule"]
+                    .as_array()
+                    .map(Vec::len),
+                Some(3)
+            );
+            assert_eq!(
+                payload["network_report"]["manhole_schedule"]
+                    .as_array()
+                    .map(Vec::len),
+                Some(4)
+            );
+            assert!(
+                payload["pumping_station_report"]["total_dynamic_head_m"]
+                    .as_f64()
+                    .is_some_and(|tdh| tdh > 10.5)
+            );
+            pwwf_by_code.push((slug, pwwf_ls));
+        }
+
+        // Ten States (100 gpcd + Harmon) yields a strictly higher outfall PWWF than EN 752 & MSIG.
+        assert!(pwwf_by_code[1].1 > pwwf_by_code[0].1);
+        assert!(pwwf_by_code[1].1 > pwwf_by_code[2].1);
+
+        let _ = host.close(&sid)?;
         Ok(())
     }
 }

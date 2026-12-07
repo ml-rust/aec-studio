@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::axp::meta_tools::sync_state_store_to;
+use crate::civil_detail::{SewerCodePreset, analyze_meridian_sewerage};
 use crate::state::AppState;
 use crate::thermal_detail::meridian_thermal_envelope;
 
@@ -34,6 +35,7 @@ pub const AEC_CAPABILITY_NAMES: &[&str] = &[
     "aec.get_timeliner_status",
     "aec.get_thermal_summary",
     "aec.lookup_material",
+    "aec.analyze_sewerage",
     "aec.export_boq_csv",
     "aec.propose_add_wall",
     "aec.propose_resize_member",
@@ -940,7 +942,7 @@ pub fn build_aec_provider(
 
     // 12. aec.stage_spatial_diff_commit (requires explicit approval)
     {
-        let st = state;
+        let st = Arc::clone(&state);
         let store = state_store;
         builder = builder.capability_with_meta(
             "aec.stage_spatial_diff_commit",
@@ -1102,6 +1104,84 @@ pub fn build_aec_provider(
                         "embodied_carbon_kg_co2e": takeoff.embodied_carbon_kg_co2e,
                         "thermal_conductivity_w_mk": takeoff.thermal_conductivity_w_mk,
                         "pbr_rgba": rgba,
+                    }))
+                })
+            },
+        );
+    }
+
+    // 14. aec.analyze_sewerage (read-only, aecr-civil 0.17 sanitary sewerage solver)
+    {
+        let st = state;
+        builder = builder.capability_with_meta(
+            "aec.analyze_sewerage",
+            "Evaluate sanitary gravity sewer hydraulics, backdrops, and terminal pump station under global design codes",
+            "aec.analyze_sewerage(code?: \"en_752\" | \"ten_states_us\" | \"msig_vol3\") -> SewerageAnalysis",
+            json!({
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "enum": ["en_752", "ten_states_us", "msig_vol3"]
+                    }
+                },
+                "additionalProperties": false
+            }),
+            Some(json!({
+                "type": "object",
+                "properties": {
+                    "code_slug": { "type": "string" },
+                    "code_name": { "type": "string" },
+                    "total_pe": { "type": "number" },
+                    "outfall_pwwf_ls": { "type": "number" },
+                    "passes_all_checks": { "type": "boolean" },
+                    "network_report": { "type": "object" },
+                    "pumping_station_report": { "type": "object" }
+                },
+                "required": [
+                    "code_slug",
+                    "code_name",
+                    "total_pe",
+                    "outfall_pwwf_ls",
+                    "passes_all_checks",
+                    "network_report",
+                    "pumping_station_report"
+                ]
+            })),
+            read_only_annotations(),
+            move |params, _ctx| {
+                let st = Arc::clone(&st);
+                let code_param = params
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                Box::pin(async move {
+                    let preset = match code_param {
+                        Some(raw) => {
+                            SewerCodePreset::parse_slug(&raw).ok_or_else(|| {
+                                AxpError::InvalidParams {
+                                    reason: format!(
+                                        "unsupported sewerage code '{raw}'; expected en_752, ten_states_us, or msig_vol3"
+                                    ),
+                                }
+                            })?
+                        }
+                        None => st.lock().await.sewer_code_preset,
+                    };
+                    let (network_report, pumping_station_report) =
+                        analyze_meridian_sewerage(preset).map_err(|err| AxpError::JobSpawn {
+                            reason: err.to_string(),
+                        })?;
+                    let passes_all_checks =
+                        network_report.passes_all_checks && pumping_station_report.passes_all_checks;
+                    InProcessOutput::json(&json!({
+                        "code_slug": preset.slug(),
+                        "code_name": network_report.code_name,
+                        "total_pe": network_report.total_pe,
+                        "outfall_pwwf_ls": network_report.outfall_pwwf_m3s * 1_000.0,
+                        "passes_all_checks": passes_all_checks,
+                        "network_report": network_report,
+                        "pumping_station_report": pumping_station_report,
                     }))
                 })
             },

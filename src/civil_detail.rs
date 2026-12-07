@@ -8,9 +8,11 @@ use aecr_civil::{
     Alignment3D, AlignmentSample, Assembly, CatchmentSpec, CorridorEngine, CorridorResult,
     CorridorSpec, EarthworkSummary, FeatureLine3D, GradingEngine, GradingPad, GradingResult,
     GradingSide, GradingSpec, GradingTarget, GravityPipe, GreenAmptSoilSpec, HorizontalElement,
-    IdfCurve, Manhole, OsdEvaluationResult, OsdPondSpec, PipeCheckRule, PipeNetwork,
-    PipeNetworkReport, Subassembly, SuperelevationSchedule, TinSurface, TurnSign, VerticalElement,
-    compute_cut_fill_tin, evaluate_detention_pond,
+    IdfCurve, Manhole, ManholeInflow, OsdEvaluationResult, OsdPondSpec, PipeCheckRule, PipeNetwork,
+    PipeNetworkReport, PumpingStationReport, PumpingStationSpec, SewerDesignCode, SewerNetwork,
+    SewerNetworkReport, SewerPipe, SewerPipeMaterial, Subassembly, SuperelevationSchedule,
+    TinSurface, TurnSign, VerticalElement, analyze_pumping_station, compute_cut_fill_tin,
+    evaluate_detention_pond,
 };
 use aecr_draw::{
     DrawingScale, EvaluatedSheet, PaperOrientation, PaperSize, PlanProfileInput,
@@ -142,6 +144,267 @@ pub struct CivilContourSegment {
     pub b: [f32; 3],
     /// `true` for 1.0 m index contours, `false` for 0.5 m intermediate contours.
     pub is_major: bool,
+}
+
+/// Total tributary Population Equivalent (PE) served by the Meridian Office sanitary sewer.
+pub const MERIDIAN_SEWER_TOTAL_PE: f64 = 180.0;
+
+/// Selectable global sanitary sewerage design code preset backed by [`SewerDesignCode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SewerCodePreset {
+    /// European / UK BS EN 752 & Sewers for Adoption (`6 * DWF`).
+    #[default]
+    En752,
+    /// North American Ten States Standards (GLUMRB, Harmon peak factor).
+    TenStatesUs,
+    /// Malaysian Sewerage Industry Guidelines Volume 3 (`4.7 * (PE/1000)^-0.11`).
+    MsigVol3,
+}
+
+impl SewerCodePreset {
+    /// All supported global sewerage code presets in canonical UI order.
+    pub const ALL: [Self; 3] = [Self::En752, Self::TenStatesUs, Self::MsigVol3];
+
+    /// Converts this preset into its live [`SewerDesignCode`] rule set.
+    #[must_use]
+    pub fn to_code(self) -> SewerDesignCode {
+        match self {
+            Self::En752 => SewerDesignCode::en_752(),
+            Self::TenStatesUs => SewerDesignCode::ten_states_us(),
+            Self::MsigVol3 => SewerDesignCode::msig_vol3(),
+        }
+    }
+
+    /// Human-readable display label for status messages and telemetry headers.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::En752 => "EN 752",
+            Self::TenStatesUs => "Ten States",
+            Self::MsigVol3 => "MSIG Vol. 3",
+        }
+    }
+
+    /// Compact label for the 3-segment Civil Inspector code switcher.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::En752 => "EN 752",
+            Self::TenStatesUs => "Ten States",
+            Self::MsigVol3 => "MSIG",
+        }
+    }
+
+    /// Stable lowercase identifier for AXP parameters and CLI slugs.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::En752 => "en_752",
+            Self::TenStatesUs => "ten_states_us",
+            Self::MsigVol3 => "msig_vol3",
+        }
+    }
+
+    /// Parses a preset slug (`"en_752"`, `"ten_states_us"`, `"msig_vol3"`).
+    #[must_use]
+    pub fn parse_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "en_752" | "en752" | "en-752" => Some(Self::En752),
+            "ten_states_us" | "ten_states" | "ten-states" | "glumrb" => Some(Self::TenStatesUs),
+            "msig_vol3" | "msig" | "msig-vol3" => Some(Self::MsigVol3),
+            _ => None,
+        }
+    }
+}
+
+/// Live sanitary sewerage network and terminal SPS summary for `AppState` and Civil Inspector.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CivilSewerageSummary {
+    /// Active sewerage design code preset.
+    pub preset: SewerCodePreset,
+    /// Full standard name reported by [`SewerNetworkReport::code_name`].
+    pub code_name: String,
+    /// Total tributary Population Equivalent (`PE`).
+    pub total_pe: f64,
+    /// Outfall Peak Wet Weather Flow (`L/s`).
+    pub outfall_pwwf_ls: f64,
+    /// Maximum normal depth ratio `d/D` across all gravity sewer pipes.
+    pub max_depth_ratio: f64,
+    /// Minimum design flow velocity across all gravity sewer pipes (`m/s`).
+    pub min_velocity_ms: f64,
+    /// Maximum design flow velocity across all gravity sewer pipes (`m/s`).
+    pub max_velocity_ms: f64,
+    /// Minimum boundary tractive shear stress across all gravity sewer pipes (`Pa`).
+    pub min_tractive_shear_pa: f64,
+    /// Number of manholes flagged as requiring a backdrop drop structure.
+    pub backdrop_count: usize,
+    /// Total gravity sewer and pumping station rule violations.
+    pub violation_count: usize,
+    /// `true` when both the gravity sewer network and terminal SPS pass all checks.
+    pub passes_all_checks: bool,
+    /// Terminal sewage pumping station Total Dynamic Head (`m`).
+    pub sps_tdh_m: f64,
+    /// Terminal sewage pumping station active wet-well working volume (`m³`).
+    pub sps_wet_well_m3: f64,
+    /// Per-pump mechanical shaft / brake power (`kW`).
+    pub sps_per_pump_shaft_kw: f64,
+    /// Per-pump electrical wire-to-water input power (`kW`).
+    pub sps_per_pump_input_kw: f64,
+    /// Pressure rising main velocity (`m/s`).
+    pub sps_rising_main_velocity_ms: f64,
+}
+
+/// Builds and analyzes the 4-manhole, 3-pipe sanitary sewer network and terminal SPS rising main
+/// serving `Meridian Office` (`180 PE`) under the selected [`SewerCodePreset`].
+pub fn analyze_meridian_sewerage(
+    preset: SewerCodePreset,
+) -> Result<(SewerNetworkReport, PumpingStationReport), AppError> {
+    let manholes = vec![
+        Manhole {
+            id: "SAN-MH1".to_owned(),
+            x: 0.0,
+            y: 2.0,
+            rim_elevation_m: 0.00,
+            invert_elevation_m: -1.65,
+            diameter_m: 1.20,
+        },
+        Manhole {
+            id: "SAN-MH2".to_owned(),
+            x: 10.0,
+            y: 2.0,
+            rim_elevation_m: 0.00,
+            invert_elevation_m: -1.95,
+            diameter_m: 1.20,
+        },
+        Manhole {
+            id: "SAN-MH3".to_owned(),
+            x: 20.0,
+            y: 2.0,
+            rim_elevation_m: 0.00,
+            invert_elevation_m: -2.23,
+            diameter_m: 1.20,
+        },
+        Manhole {
+            id: "SAN-SPS".to_owned(),
+            x: 28.0,
+            y: -2.0,
+            rim_elevation_m: 0.00,
+            invert_elevation_m: -2.45,
+            diameter_m: 1.50,
+        },
+    ];
+    let pipes = vec![
+        SewerPipe {
+            id: "SAN-P1".to_owned(),
+            from_manhole: "SAN-MH1".to_owned(),
+            to_manhole: "SAN-MH2".to_owned(),
+            diameter_m: 0.225,
+            material: SewerPipeMaterial::Upvc,
+            upstream_invert_m: -1.65,
+            downstream_invert_m: -1.95,
+        },
+        SewerPipe {
+            id: "SAN-P2".to_owned(),
+            from_manhole: "SAN-MH2".to_owned(),
+            to_manhole: "SAN-MH3".to_owned(),
+            diameter_m: 0.225,
+            material: SewerPipeMaterial::Upvc,
+            upstream_invert_m: -1.95,
+            downstream_invert_m: -2.23,
+        },
+        SewerPipe {
+            id: "SAN-P3".to_owned(),
+            from_manhole: "SAN-MH3".to_owned(),
+            to_manhole: "SAN-SPS".to_owned(),
+            diameter_m: 0.225,
+            material: SewerPipeMaterial::Upvc,
+            upstream_invert_m: -2.23,
+            downstream_invert_m: -2.45,
+        },
+    ];
+    let inflows = vec![
+        ManholeInflow {
+            manhole_id: "SAN-MH1".to_owned(),
+            population_equivalent: 120.0,
+            point_flow_l_s: 0.0,
+        },
+        ManholeInflow {
+            manhole_id: "SAN-MH2".to_owned(),
+            population_equivalent: 40.0,
+            point_flow_l_s: 0.0,
+        },
+        ManholeInflow {
+            manhole_id: "SAN-MH3".to_owned(),
+            population_equivalent: 20.0,
+            point_flow_l_s: 0.0,
+        },
+    ];
+
+    let network = SewerNetwork::new(manholes, pipes, inflows)?;
+    let code = preset.to_code();
+    let report = network.analyze(&code, Some(-2.45))?;
+
+    let sps_spec = PumpingStationSpec {
+        pump_flow_m3s: report.outfall_pwwf_m3s.max(0.001),
+        max_starts_per_hour: 6.0,
+        static_lift_m: 10.5,
+        rising_main_length_m: 120.0,
+        rising_main_diameter_m: 0.050,
+        rising_main_material: SewerPipeMaterial::Hdpe,
+        minor_loss_k_total: 4.5,
+        pump_efficiency: 0.65,
+        motor_efficiency: 0.88,
+        duty_pumps: 1,
+        standby_pumps: 1,
+        min_velocity_ms: 0.80,
+        max_velocity_ms: 2.50,
+    };
+    let sps_report = analyze_pumping_station(&sps_spec)?;
+    Ok((report, sps_report))
+}
+
+/// Computes the compact [`CivilSewerageSummary`] for `Meridian Office` under `preset`.
+pub fn compute_meridian_sewerage_summary(
+    preset: SewerCodePreset,
+) -> Result<CivilSewerageSummary, AppError> {
+    let (report, sps) = analyze_meridian_sewerage(preset)?;
+    let mut max_depth_ratio = 0.0_f64;
+    let mut min_vel = f64::INFINITY;
+    let mut max_vel = 0.0_f64;
+    let mut min_shear = f64::INFINITY;
+
+    for row in &report.pipe_schedule {
+        max_depth_ratio = max_depth_ratio.max(row.depth_ratio_d_over_d);
+        min_vel = min_vel.min(row.velocity_ms);
+        max_vel = max_vel.max(row.velocity_ms);
+        min_shear = min_shear.min(row.tractive_shear_pa);
+    }
+    if !min_vel.is_finite() {
+        min_vel = 0.0;
+    }
+    if !min_shear.is_finite() {
+        min_shear = 0.0;
+    }
+
+    let violation_count = report.violations.len() + sps.violations.len();
+    Ok(CivilSewerageSummary {
+        preset,
+        code_name: report.code_name,
+        total_pe: report.total_pe,
+        outfall_pwwf_ls: report.outfall_pwwf_m3s * 1_000.0,
+        max_depth_ratio,
+        min_velocity_ms: min_vel,
+        max_velocity_ms: max_vel,
+        min_tractive_shear_pa: min_shear,
+        backdrop_count: report.backdrop_manholes.len(),
+        violation_count,
+        passes_all_checks: report.passes_all_checks && sps.passes_all_checks,
+        sps_tdh_m: sps.total_dynamic_head_m,
+        sps_wet_well_m3: sps.wet_well_working_volume_m3,
+        sps_per_pump_shaft_kw: sps.per_pump_brake_power_kw,
+        sps_per_pump_input_kw: sps.per_pump_input_power_kw,
+        sps_rising_main_velocity_ms: sps.rising_main_velocity_ms,
+    })
 }
 
 /// Compact live solver KPI summary for `AppState` and Civil View HUD/Inspector readouts.
@@ -929,7 +1192,10 @@ fn tri_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
 
 #[cfg(test)]
 mod tests {
-    use super::{CivilSurfaceKind, PAD_ELEVATION_M, ROAD_WIDTH_M, build_meridian_civil_site};
+    use super::{
+        CivilSurfaceKind, MERIDIAN_SEWER_TOTAL_PE, PAD_ELEVATION_M, ROAD_WIDTH_M, SewerCodePreset,
+        build_meridian_civil_site, compute_meridian_sewerage_summary,
+    };
     use crate::error::AppError;
 
     #[test]
@@ -996,6 +1262,30 @@ mod tests {
                 .iter()
                 .any(|t| t.kind == CivilSurfaceKind::OsdWater)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn meridian_sewerage_solves_live_across_all_global_presets() -> Result<(), AppError> {
+        let en = compute_meridian_sewerage_summary(SewerCodePreset::En752)?;
+        let us = compute_meridian_sewerage_summary(SewerCodePreset::TenStatesUs)?;
+        let my = compute_meridian_sewerage_summary(SewerCodePreset::MsigVol3)?;
+
+        for summary in [&en, &us, &my] {
+            assert!((summary.total_pe - MERIDIAN_SEWER_TOTAL_PE).abs() < 1e-6);
+            assert!(summary.outfall_pwwf_ls > 1.5 && summary.outfall_pwwf_ls < 6.0);
+            assert!(summary.max_depth_ratio > 0.0 && summary.max_depth_ratio < 0.75);
+            assert!(summary.min_velocity_ms > 0.5);
+            assert!(summary.max_velocity_ms >= summary.min_velocity_ms);
+            assert!(summary.min_tractive_shear_pa > 1.0);
+            assert!(summary.sps_tdh_m > 10.5);
+            assert!(summary.sps_wet_well_m3 > 0.1);
+            assert!(summary.sps_per_pump_input_kw > summary.sps_per_pump_shaft_kw);
+        }
+        // Ten States (378.54 L/PE/d * Harmon) produces higher outfall PWWF than EN 752 & MSIG.
+        assert!(us.outfall_pwwf_ls > en.outfall_pwwf_ls);
+        assert!(en.passes_all_checks);
+        assert!(us.passes_all_checks);
         Ok(())
     }
 }

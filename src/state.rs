@@ -48,7 +48,10 @@ use crate::ai_bridge::AiLogEntry;
 use crate::ai_client::AiEndpointConfig;
 use crate::authoring::{AuthoringSession, AuthoringTool};
 use crate::cde::{CdeSession, PromotionDecision};
-use crate::civil_detail::{CivilSiteSummary, meridian_civil_site};
+use crate::civil_detail::{
+    CivilSewerageSummary, CivilSiteSummary, SewerCodePreset, compute_meridian_sewerage_summary,
+    meridian_civil_site,
+};
 use crate::dxf_underlay::DxfUnderlay;
 use crate::error::AppError;
 use crate::shortcuts::ShortcutAction;
@@ -841,6 +844,10 @@ pub struct AppState {
     pub timeliner_scurve: Vec<SCurvePoint>,
     /// Live `aecr-civil` corridor sweep, pad grading, and gravity stormwater pipe network summary.
     pub civil_summary: Option<CivilSiteSummary>,
+    /// Active global sanitary sewerage design code preset (`EN 752`, `Ten States`, `MSIG Vol. 3`).
+    pub sewer_code_preset: SewerCodePreset,
+    /// Live `aecr-civil::sewerage` gravity sewer and terminal SPS summary for [`Self::sewer_code_preset`].
+    pub sewerage_summary: Option<CivilSewerageSummary>,
     /// Active parametric Visual Scripting DAG evaluated via [`aecr::script::ScriptEngine`].
     pub script_graph: ScriptGraph,
     /// Latest deterministic evaluation result for [`Self::script_graph`].
@@ -1519,6 +1526,8 @@ impl AppState {
             timeliner_cpm: None,
             timeliner_scurve: Vec::new(),
             civil_summary: meridian_civil_site().ok().map(|s| s.summary()),
+            sewer_code_preset: SewerCodePreset::En752,
+            sewerage_summary: compute_meridian_sewerage_summary(SewerCodePreset::En752).ok(),
             script_graph,
             script_eval,
             lighting_preset: LightingPreset::Daylight,
@@ -3049,9 +3058,35 @@ impl AppState {
     pub fn refresh_civil_site(&mut self) -> Result<&CivilSiteSummary, AppError> {
         let summary = meridian_civil_site()?.summary();
         self.civil_summary = Some(summary);
+        self.sewerage_summary = compute_meridian_sewerage_summary(self.sewer_code_preset).ok();
         self.civil_summary
             .as_ref()
             .ok_or_else(|| AppError::InvalidInput("civil site summary unavailable".to_owned()))
+    }
+
+    /// Switches the active [`SewerCodePreset`] and recomputes [`Self::sewerage_summary`] live.
+    pub fn set_sewer_code_preset(&mut self, preset: SewerCodePreset) {
+        self.sewer_code_preset = preset;
+        match compute_meridian_sewerage_summary(preset) {
+            Ok(summary) => {
+                let status = if summary.passes_all_checks {
+                    "PASS".to_owned()
+                } else {
+                    format!("{} WARN", summary.violation_count)
+                };
+                self.status_message = format!(
+                    "Sewerage ({}): {:.2} L/s · TDH {:.1} m · {status}",
+                    preset.label(),
+                    summary.outfall_pwwf_ls,
+                    summary.sps_tdh_m,
+                );
+                self.sewerage_summary = Some(summary);
+            }
+            Err(err) => {
+                self.sewerage_summary = None;
+                self.status_message = format!("Sewerage solver error: {err}");
+            }
+        }
     }
 
     /// Switches the active architectural [`LightingPreset`] and triggers a 3D viewport repaint.

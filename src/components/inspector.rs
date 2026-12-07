@@ -10,7 +10,10 @@ use aecr_view::SectionBox;
 use dioxus_native::prelude::*;
 
 use crate::authoring::AuthoringTool;
-use crate::civil_detail::{PAD_ELEVATION_M, ROAD_WIDTH_M, meridian_civil_site};
+use crate::civil_detail::{
+    CivilSewerageSummary, PAD_ELEVATION_M, ROAD_WIDTH_M, SewerCodePreset,
+    compute_meridian_sewerage_summary, meridian_civil_site,
+};
 use crate::components::icons::IconTrash;
 use crate::electrical_detail::{ElectricalElementKind, meridian_electrical_system};
 use crate::io::{export_member_rebar_ifc43, export_with_dialog_status};
@@ -611,7 +614,7 @@ pub fn Inspector() -> Element {
                 if show_mep_systems && active_tab != InspectorTab::Meta {
                     {render_mep_telemetry_panel()}
                 } else if show_civil_site && active_tab != InspectorTab::Meta {
-                    {render_civil_telemetry_panel()}
+                    {render_civil_telemetry_panel(state)}
                 } else if show_electrical && active_tab != InspectorTab::Meta {
                     {render_electrical_telemetry_panel()}
                 } else if show_thermal_envelope && active_tab != InspectorTab::Meta {
@@ -1077,12 +1080,18 @@ fn render_mep_telemetry_panel() -> Element {
     }
 }
 
-fn render_civil_telemetry_panel() -> Element {
+fn render_civil_telemetry_panel(mut state: Signal<AppState>) -> Element {
     let Ok(site) = meridian_civil_site() else {
         return rsx! {
             div { class: "empty-hint", "Civil site telemetry unavailable." }
         };
     };
+    let (active_sewer_preset, cached_sewer) = {
+        let app = state.read();
+        (app.sewer_code_preset, app.sewerage_summary.clone())
+    };
+    let sewer: Option<CivilSewerageSummary> =
+        cached_sewer.or_else(|| compute_meridian_sewerage_summary(active_sewer_preset).ok());
     let summary = site.summary();
     let all_pass = site.osd_eval.compliant && summary.pipe_passes_all_checks;
     let (badge_cls, badge_lbl) = if all_pass {
@@ -1096,11 +1105,13 @@ fn render_civil_telemetry_panel() -> Element {
         "MSMA / HGL FAIL"
     };
     let tri_count = site.proposed_tin.triangles.len();
-    let pad_elev = format!("{PAD_ELEVATION_M:+.2} m");
-    let cut_vol = format!("{:.1} m³", site.earthworks.cut_m3);
-    let fill_vol = format!("{:.1} m³", site.earthworks.fill_m3);
+    let pad_elev = format!("{PAD_ELEVATION_M:+.2}\u{00A0}m");
+    let cut_fill_vol = format!(
+        "{:.1} / {:.1}\u{00A0}m³",
+        site.earthworks.cut_m3, site.earthworks.fill_m3
+    );
     let net_vol = format!(
-        "{:+.1} m³ ({})",
+        "{:+.1}\u{00A0}m³ ({})",
         site.earthworks.net_m3,
         if site.earthworks.net_m3 >= 0.0 {
             "Cut"
@@ -1109,21 +1120,23 @@ fn render_civil_telemetry_panel() -> Element {
         }
     );
     let osd_vol = format!(
-        "{:.1} m³ (Peak {:.1} m³)",
+        "{:.1}\u{00A0}m³ (Peak {:.1}\u{00A0}m³)",
         site.osd_capacity_m3, site.osd_eval.peak_storage_m3
     );
-    let q100_runoff = format!("{:.1} L/s", site.q_100_peak_runoff_ls);
-    let q100_detained = format!("{:.1} L/s", site.q_100_detained_ls);
+    let q100_flow = format!(
+        "{:.1} → {:.1}\u{00A0}L/s",
+        site.q_100_peak_runoff_ls, site.q_100_detained_ls
+    );
     let road_spec = format!(
-        "{ROAD_WIDTH_M:.1} m × {:.1} m ({} stn)",
+        "{ROAD_WIDTH_M:.1}m × {:.1}m ({}\u{00A0}stn)",
         summary.corridor_length_m, summary.corridor_stations
     );
     let corr_vols = format!(
-        "Cut {:.1} · Fill {:.1} · Pave {:.1} m³",
+        "Cut {:.1} · Fill {:.1} · Pave {:.1}\u{00A0}m³",
         summary.corridor_cut_m3, summary.corridor_fill_m3, summary.corridor_pavement_m3
     );
     let grade_spec = format!(
-        "{} daylight pts · Cut {:.1} / Fill {:.1} m³",
+        "{} daylight pts · Cut {:.1} / Fill {:.1}\u{00A0}m³",
         summary.grading_daylight_vertices, summary.grading_cut_m3, summary.grading_fill_m3
     );
     let (pipe_badge_cls, pipe_badge_lbl) = if summary.pipe_passes_all_checks {
@@ -1132,49 +1145,79 @@ fn render_civil_telemetry_panel() -> Element {
         ("pill-badge badge-danger", "HGL FAIL")
     };
     let pipe_spec = format!(
-        "{}×Ø375 · {:.1} m · {:.0} L/s",
+        "{}×Ø375 · {:.1}m · {:.0}\u{00A0}L/s",
         summary.pipe_count, summary.pipe_total_length_m, summary.pipe_max_capacity_ls
     );
     let pipe_hydraulics = format!(
-        "v {:.2}–{:.2} m/s · Cover ≥ {:.2} m · HGL {:+.2} m",
+        "v {:.2}–{:.2}\u{00A0}m/s · Cov ≥{:.2}m · HGL {:+.2}m",
         summary.pipe_min_velocity_ms,
         summary.pipe_max_velocity_ms,
         summary.pipe_min_cover_m,
         summary.pipe_max_hgl_m
     );
-    let elev_range = format!("{:+.2} m .. {:+.2} m", site.min_elev_m, site.max_elev_m);
+    let elev_range = format!("{:+.2}..{:+.2}m", site.min_elev_m, site.max_elev_m);
+
+    let (sewer_badge_cls, sewer_badge_lbl, sewer_flow, sewer_hydraulics, sewer_sps) =
+        if let Some(ref sw) = sewer {
+            let (cls, lbl) = if sw.passes_all_checks {
+                ("pill-badge badge-success", "PASS".to_owned())
+            } else {
+                (
+                    "pill-badge badge-warning",
+                    format!("{}\u{00A0}WARN", sw.violation_count),
+                )
+            };
+            (
+                cls,
+                lbl,
+                format!(
+                    "{:.0}\u{00A0}PE · {:.2}\u{00A0}L/s",
+                    sw.total_pe, sw.outfall_pwwf_ls
+                ),
+                format!(
+                    "d/D\u{00A0}{:.2} · {:.2}\u{00A0}m/s · {:.1}\u{00A0}Pa",
+                    sw.max_depth_ratio, sw.min_velocity_ms, sw.min_tractive_shear_pa
+                ),
+                format!(
+                    "TDH\u{00A0}{:.1}m · {:.2}m³ · {:.2}\u{00A0}kW",
+                    sw.sps_tdh_m, sw.sps_wet_well_m3, sw.sps_per_pump_input_kw
+                ),
+            )
+        } else {
+            (
+                "pill-badge badge-muted",
+                "N/A".to_owned(),
+                "—".to_owned(),
+                "—".to_owned(),
+                "—".to_owned(),
+            )
+        };
 
     rsx! {
-        div { class: "section-subtitle", "Civil Site & Drainage Telemetry" }
-        div { class: "dc-ratio-banner",
+        div { class: "section-subtitle civil-section-subtitle", "Civil Site & Drainage Telemetry" }
+        div { class: "dc-ratio-banner civil-dc-banner",
             div { class: "dc-ratio-main",
                 span { class: "field-label", "MSMA / HDS-5 & Pipe HGL" }
                 span { class: "dc-ratio-value tabular-nums", "{code_status}" }
             }
             span { class: "{badge_cls}", "{badge_lbl}" }
         }
-        div { class: "form-grid form-grid-ec2",
-            span { class: "field-label", "TIN Triangles" }
-            span { class: "field-value-mono tabular-nums", "{tri_count} faces" }
-            span { class: "field-label", "Pad Elevation" }
-            span { class: "field-value-mono tabular-nums", "{pad_elev}" }
-            span { class: "field-label", "Cut Volume" }
-            span { class: "field-value-mono tabular-nums", "{cut_vol}" }
-            span { class: "field-label", "Fill Volume" }
-            span { class: "field-value-mono tabular-nums", "{fill_vol}" }
+        div { class: "form-grid form-grid-ec2 form-grid-civil",
+            span { class: "field-label", "TIN / Pad" }
+            span { class: "field-value-mono tabular-nums", "{tri_count} faces · {pad_elev}" }
+            span { class: "field-label", "Cut / Fill" }
+            span { class: "field-value-mono tabular-nums", "{cut_fill_vol}" }
             span { class: "field-label", "Net Earthworks" }
             span { class: "field-value-mono tabular-nums", "{net_vol}" }
             span { class: "field-label", "OSD Volume" }
             span { class: "field-value-mono tabular-nums", "{osd_vol}" }
-            span { class: "field-label", "Q_100 Runoff" }
-            span { class: "field-value-mono tabular-nums", "{q100_runoff}" }
-            span { class: "field-label", "Q_100 Detained" }
-            span { class: "field-value-mono tabular-nums", "{q100_detained}" }
+            span { class: "field-label", "Q_100 Outflow" }
+            span { class: "field-value-mono tabular-nums", "{q100_flow}" }
         }
-        div { class: "section-subtitle", "Corridor, Grading & Pipe Network" }
-        div { class: "rebar-schedule-card",
-            div { class: "rebar-marks-list",
-                div { class: "rebar-mark-row",
+        div { class: "section-subtitle civil-section-subtitle", "Corridor, Grading & Pipe Network" }
+        div { class: "rebar-schedule-card civil-schedule-card",
+            div { class: "rebar-marks-list civil-marks-list",
+                div { class: "rebar-mark-row civil-mark-row",
                     div { class: "rebar-mark-top",
                         div { class: "rebar-mark-id",
                             span { class: "rebar-dot civil-dot-road" }
@@ -1184,7 +1227,7 @@ fn render_civil_telemetry_panel() -> Element {
                     }
                     div { class: "rebar-mark-sub tabular-nums", "{corr_vols}" }
                 }
-                div { class: "rebar-mark-row",
+                div { class: "rebar-mark-row civil-mark-row",
                     div { class: "rebar-mark-top",
                         div { class: "rebar-mark-id",
                             span { class: "rebar-dot civil-dot-water" }
@@ -1195,7 +1238,7 @@ fn render_civil_telemetry_panel() -> Element {
                     }
                     div { class: "rebar-mark-sub tabular-nums", "{pipe_hydraulics}" }
                 }
-                div { class: "rebar-mark-row",
+                div { class: "rebar-mark-row civil-mark-row",
                     div { class: "rebar-mark-top",
                         div { class: "rebar-mark-id",
                             span { class: "rebar-dot civil-dot-road" }
@@ -1205,16 +1248,51 @@ fn render_civil_telemetry_panel() -> Element {
                     }
                     div { class: "rebar-mark-sub tabular-nums", "{grade_spec}" }
                 }
-                div { class: "rebar-mark-row",
+                div { class: "rebar-mark-row civil-mark-row",
                     div { class: "rebar-mark-top",
                         div { class: "rebar-mark-id",
                             span { class: "rebar-dot civil-dot-water" }
                             span { class: "pill-badge badge-muted", "OSD" }
-                            span { class: "field-value-mono tabular-nums", "Depth {site.osd_eval.max_pond_depth_m:.2} m / 1.55 m" }
+                            span { class: "field-value-mono tabular-nums", "Depth {site.osd_eval.max_pond_depth_m:.2}\u{00A0}m / 1.55\u{00A0}m" }
                         }
                     }
-                    div { class: "rebar-mark-sub tabular-nums", "Ø100 mm orifice · 1.5 m weir · TIN {elev_range}" }
+                    div { class: "rebar-mark-sub tabular-nums", "Ø100mm orifice · 1.5m weir · TIN {elev_range}" }
                 }
+            }
+        }
+        div { class: "sewer-header",
+            div { class: "section-subtitle civil-section-subtitle sewer-title", "Sanitary Sewerage" }
+            span { class: "{sewer_badge_cls}", "{sewer_badge_lbl}" }
+        }
+        div { class: "rebar-schedule-card sewer-card",
+            div { class: "sewer-seg-group",
+                for preset in SewerCodePreset::ALL {
+                    {
+                        let btn_cls = if preset == active_sewer_preset {
+                            "sewer-seg-btn sewer-seg-btn-active"
+                        } else {
+                            "sewer-seg-btn"
+                        };
+                        rsx! {
+                            button {
+                                key: "sewer-preset-{preset.slug()}",
+                                class: "{btn_cls}",
+                                onclick: move |_| {
+                                    state.write().set_sewer_code_preset(preset);
+                                },
+                                "{preset.short_label()}"
+                            }
+                        }
+                    }
+                }
+            }
+            div { class: "form-grid form-grid-sewer",
+                span { class: "field-label", "Design Flow" }
+                span { class: "field-value-mono tabular-nums", "{sewer_flow}" }
+                span { class: "field-label", "Hydraulics" }
+                span { class: "field-value-mono tabular-nums", "{sewer_hydraulics}" }
+                span { class: "field-label", "Pump Station" }
+                span { class: "field-value-mono tabular-nums", "{sewer_sps}" }
             }
         }
     }
