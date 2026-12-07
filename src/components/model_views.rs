@@ -240,6 +240,75 @@ pub fn PlanSheet2DView() -> Element {
                                                 stroke_width: "0.4",
                                             }
                                         }
+                                        // Revision cloud delta callout (REV 01 · C-204) & linked Title Block Revision Table
+                                        g {
+                                            line {
+                                                x1: "298.5",
+                                                y1: "178.0",
+                                                x2: "305.0",
+                                                y2: "178.0",
+                                                stroke: "#dc2626",
+                                                stroke_width: "0.6",
+                                            }
+                                            polygon {
+                                                points: "310.0 172.8 305.5 180.6 314.5 180.6",
+                                                fill: "#fef2f2",
+                                                stroke: "#dc2626",
+                                                stroke_width: "0.7",
+                                                stroke_linejoin: "round",
+                                            }
+                                            // Linked Revision Schedule table seated directly atop the ISO title block
+                                            rect {
+                                                x: "292.0",
+                                                y: "211.0",
+                                                width: "118.0",
+                                                height: "16.0",
+                                                fill: "#ffffff",
+                                                stroke: "#1e293b",
+                                                stroke_width: "0.55",
+                                            }
+                                            rect {
+                                                x: "292.0",
+                                                y: "211.0",
+                                                width: "118.0",
+                                                height: "6.5",
+                                                fill: "#f8fafc",
+                                                stroke: "#1e293b",
+                                                stroke_width: "0.45",
+                                            }
+                                            rect {
+                                                x: "292.0",
+                                                y: "217.5",
+                                                width: "118.0",
+                                                height: "9.5",
+                                                fill: "rgba(220,38,38,0.06)",
+                                                stroke: "#dc2626",
+                                                stroke_width: "0.45",
+                                            }
+                                            line {
+                                                x1: "312.0",
+                                                y1: "211.0",
+                                                x2: "312.0",
+                                                y2: "227.0",
+                                                stroke: "#1e293b",
+                                                stroke_width: "0.4",
+                                            }
+                                            line {
+                                                x1: "338.0",
+                                                y1: "211.0",
+                                                x2: "338.0",
+                                                y2: "227.0",
+                                                stroke: "#1e293b",
+                                                stroke_width: "0.4",
+                                            }
+                                            polygon {
+                                                points: "297.2 219.8 294.7 224.2 299.7 224.2",
+                                                fill: "#fef2f2",
+                                                stroke: "#dc2626",
+                                                stroke_width: "0.5",
+                                                stroke_linejoin: "round",
+                                            }
+                                        }
                                     }
                                     for (idx, prim) in text_prims.into_iter().enumerate() {
                                         {render_sheet_text_overlay(idx, prim, w, h)}
@@ -274,6 +343,47 @@ pub fn PlanSheet2DView() -> Element {
                                     span { class: "sheet-member-tag", style: "left: 61.8%; top: 65.4%;", "B-203" }
                                     span { class: "sheet-member-tag", style: "left: 27.9%; top: 56.5%;", "B-204" }
                                     span { class: "sheet-slab-tag", style: "left: 54.0%; top: 34.0%;", "180mm RC SLAB" }
+                                    // Revision cloud callout & linked Title Block Revision Table labels
+                                    span {
+                                        class: "sheet-text-label",
+                                        style: "left: 73.81%; top: 60.05%; font-family: \"JetBrains Mono\", monospace; font-size: 7.2px; font-weight: 700; color: #dc2626; transform: translate(-50%, -50%);",
+                                        "1"
+                                    }
+                                    span {
+                                        class: "sheet-text-label",
+                                        style: "left: 75.4%; top: 59.95%; font-family: \"JetBrains Mono\", monospace; font-size: 7.2px; font-weight: 700; color: #dc2626; transform: translate(0, -50%);",
+                                        "REV 01 · C-204 BEAM-COLUMN JOINT"
+                                    }
+                                    span {
+                                        class: "sheet-text-label",
+                                        style: "left: 70.1%; top: 72.15%; font-family: \"Inter\", sans-serif; font-size: 6.8px; font-weight: 700; color: #334155; transform: translate(0, -50%);",
+                                        "REV"
+                                    }
+                                    span {
+                                        class: "sheet-text-label",
+                                        style: "left: 74.8%; top: 72.15%; font-family: \"Inter\", sans-serif; font-size: 6.8px; font-weight: 700; color: #334155; transform: translate(0, -50%);",
+                                        "DATE"
+                                    }
+                                    span {
+                                        class: "sheet-text-label",
+                                        style: "left: 81.1%; top: 72.15%; font-family: \"Inter\", sans-serif; font-size: 6.8px; font-weight: 700; color: #334155; transform: translate(0, -50%);",
+                                        "REVISION DESCRIPTION"
+                                    }
+                                    span {
+                                        class: "sheet-text-label",
+                                        style: "left: 71.75%; top: 74.85%; font-family: \"JetBrains Mono\", monospace; font-size: 7.0px; font-weight: 700; color: #dc2626; transform: translate(0, -50%);",
+                                        "01"
+                                    }
+                                    span {
+                                        class: "sheet-text-label",
+                                        style: "left: 74.8%; top: 74.85%; font-family: \"JetBrains Mono\", monospace; font-size: 6.8px; font-weight: 600; color: #0f172a; transform: translate(0, -50%);",
+                                        "2026-12-06"
+                                    }
+                                    span {
+                                        class: "sheet-text-label",
+                                        style: "left: 81.1%; top: 74.85%; font-family: \"JetBrains Mono\", monospace; font-size: 6.8px; font-weight: 700; color: #dc2626; transform: translate(0, -50%);",
+                                        "C-204 BEAM-COLUMN JOINT"
+                                    }
                                 }
                             }
                         }
@@ -1504,7 +1614,80 @@ fn render_sheet_primitive(idx: usize, prim: SheetPrimitive, sheet_height_mm: f64
                 }
             }
         }
-        SheetPrimitive::Text { .. } | SheetPrimitive::RevisionCloud { .. } => rsx! {},
+        SheetPrimitive::RevisionCloud {
+            polygon,
+            arc_radius_mm,
+            ..
+        } => {
+            if polygon.len() < 3 || !arc_radius_mm.is_finite() || arc_radius_mm <= 0.0 {
+                return rsx! {};
+            }
+            // Mirror aecr_draw::paper::revision_cloud_scallops (CCW 120-deg outward-bulging arcs).
+            let mut signed_area2 = 0.0_f64;
+            for i in 0..polygon.len() {
+                let a = polygon[i];
+                let b = polygon[(i + 1) % polygon.len()];
+                signed_area2 += a[0] * b[1] - b[0] * a[1];
+            }
+            let mut pts = polygon;
+            if signed_area2 < 0.0 {
+                pts.reverse();
+            }
+            let sqrt3 = 3.0_f64.sqrt();
+            let target_chord = 2.0 * arc_radius_mm;
+            let mut d = String::new();
+            let mut started = false;
+            for i in 0..pts.len() {
+                let p = pts[i];
+                let q = pts[(i + 1) % pts.len()];
+                let dx = q[0] - p[0];
+                let dy = q[1] - p[1];
+                let edge_len = dx.hypot(dy);
+                if edge_len <= 1e-9 {
+                    continue;
+                }
+                let n_seg = (edge_len / target_chord).round().max(1.0) as usize;
+                let chord = edge_len / (n_seg as f64);
+                let radius = chord / sqrt3;
+                for k in 0..n_seg {
+                    let t0 = (k as f64) / (n_seg as f64);
+                    let t1 = ((k + 1) as f64) / (n_seg as f64);
+                    let start = [p[0] + dx * t0, p[1] + dy * t0];
+                    let end = if k + 1 == n_seg {
+                        q
+                    } else {
+                        [p[0] + dx * t1, p[1] + dy * t1]
+                    };
+                    if !started {
+                        let _ = write!(d, "M {:.2} {:.2}", start[0], to_y(start[1]));
+                        started = true;
+                    }
+                    let _ = write!(
+                        d,
+                        " A {:.2} {:.2} 0 0 0 {:.2} {:.2}",
+                        radius,
+                        radius,
+                        end[0],
+                        to_y(end[1])
+                    );
+                }
+            }
+            if !started {
+                return rsx! {};
+            }
+            d.push_str(" Z");
+            rsx! {
+                path {
+                    key: "rc-{idx}",
+                    d: "{d}",
+                    fill: "rgba(220,38,38,0.06)",
+                    stroke: "#dc2626",
+                    stroke_width: "0.75",
+                    stroke_linejoin: "round",
+                }
+            }
+        }
+        SheetPrimitive::Text { .. } => rsx! {},
     }
 }
 
@@ -3294,6 +3477,7 @@ pub fn ScheduleView() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mut filter_query = use_signal(String::new);
+    let mut focused_cell: Signal<Option<(NodeId, ScheduleField)>> = use_signal(|| None);
 
     let (rows, rev, root_hash_short, can_undo, can_redo) = {
         let app = state.read();
@@ -3466,6 +3650,20 @@ pub fn ScheduleView() -> Element {
                                     let depth_str = row.depth_mm.map(|v| v.to_string()).unwrap_or_else(|| "-".to_owned());
                                     let has_width = row.width_mm.is_some();
                                     let has_depth = row.depth_mm.is_some();
+                                    let width_focused =
+                                        *focused_cell.read() == Some((nid, ScheduleField::SectionWidthMm));
+                                    let depth_focused =
+                                        *focused_cell.read() == Some((nid, ScheduleField::SectionDepthMm));
+                                    let width_input_cls = if width_focused {
+                                        "schedule-cell-input schedule-num-input tabular-nums"
+                                    } else {
+                                        "schedule-cell-input schedule-num-input schedule-num-input-masked tabular-nums"
+                                    };
+                                    let depth_input_cls = if depth_focused {
+                                        "schedule-cell-input schedule-num-input tabular-nums"
+                                    } else {
+                                        "schedule-cell-input schedule-num-input schedule-num-input-masked tabular-nums"
+                                    };
                                     rsx! {
                                         tr {
                                             key: "sched-{nid.get()}",
@@ -3503,24 +3701,35 @@ pub fn ScheduleView() -> Element {
                                             }
                                             td { class: "num-col",
                                                 if has_width {
-                                                    input {
-                                                        class: "schedule-cell-input schedule-num-input tabular-nums",
-                                                        r#type: "text",
-                                                        value: "{width_str}",
-                                                        onfocusin: move |_| state.write().set_text_input_focused(true),
-                                                        onfocusout: move |_| state.write().set_text_input_focused(false),
-                                                        onchange: move |evt| {
-                                                            let val = evt.value();
-                                                            let mut app = state.write();
-                                                            if let Err(err) = app.update_schedule_element_field(
-                                                                nid,
-                                                                ScheduleField::SectionWidthMm,
-                                                                &val,
-                                                            ) {
-                                                                app.status_message = format!("Schedule edit error: {err}");
-                                                            }
-                                                            sync_bridge(&bridge.read(), &app);
-                                                        },
+                                                    div { class: "schedule-num-wrap",
+                                                        input {
+                                                            class: "{width_input_cls}",
+                                                            r#type: "text",
+                                                            value: "{width_str}",
+                                                            onfocusin: move |_| {
+                                                                focused_cell.set(Some((nid, ScheduleField::SectionWidthMm)));
+                                                                state.write().set_text_input_focused(true);
+                                                            },
+                                                            onfocusout: move |_| {
+                                                                focused_cell.set(None);
+                                                                state.write().set_text_input_focused(false);
+                                                            },
+                                                            onchange: move |evt| {
+                                                                let val = evt.value();
+                                                                let mut app = state.write();
+                                                                if let Err(err) = app.update_schedule_element_field(
+                                                                    nid,
+                                                                    ScheduleField::SectionWidthMm,
+                                                                    &val,
+                                                                ) {
+                                                                    app.status_message = format!("Schedule edit error: {err}");
+                                                                }
+                                                                sync_bridge(&bridge.read(), &app);
+                                                            },
+                                                        }
+                                                        if !width_focused {
+                                                            span { class: "schedule-num-overlay tabular-nums", "{width_str}" }
+                                                        }
                                                     }
                                                 } else {
                                                     span { class: "field-value-mono", "-" }
@@ -3528,24 +3737,35 @@ pub fn ScheduleView() -> Element {
                                             }
                                             td { class: "num-col",
                                                 if has_depth {
-                                                    input {
-                                                        class: "schedule-cell-input schedule-num-input tabular-nums",
-                                                        r#type: "text",
-                                                        value: "{depth_str}",
-                                                        onfocusin: move |_| state.write().set_text_input_focused(true),
-                                                        onfocusout: move |_| state.write().set_text_input_focused(false),
-                                                        onchange: move |evt| {
-                                                            let val = evt.value();
-                                                            let mut app = state.write();
-                                                            if let Err(err) = app.update_schedule_element_field(
-                                                                nid,
-                                                                ScheduleField::SectionDepthMm,
-                                                                &val,
-                                                            ) {
-                                                                app.status_message = format!("Schedule edit error: {err}");
-                                                            }
-                                                            sync_bridge(&bridge.read(), &app);
-                                                        },
+                                                    div { class: "schedule-num-wrap",
+                                                        input {
+                                                            class: "{depth_input_cls}",
+                                                            r#type: "text",
+                                                            value: "{depth_str}",
+                                                            onfocusin: move |_| {
+                                                                focused_cell.set(Some((nid, ScheduleField::SectionDepthMm)));
+                                                                state.write().set_text_input_focused(true);
+                                                            },
+                                                            onfocusout: move |_| {
+                                                                focused_cell.set(None);
+                                                                state.write().set_text_input_focused(false);
+                                                            },
+                                                            onchange: move |evt| {
+                                                                let val = evt.value();
+                                                                let mut app = state.write();
+                                                                if let Err(err) = app.update_schedule_element_field(
+                                                                    nid,
+                                                                    ScheduleField::SectionDepthMm,
+                                                                    &val,
+                                                                ) {
+                                                                    app.status_message = format!("Schedule edit error: {err}");
+                                                                }
+                                                                sync_bridge(&bridge.read(), &app);
+                                                            },
+                                                        }
+                                                        if !depth_focused {
+                                                            span { class: "schedule-num-overlay tabular-nums", "{depth_str}" }
+                                                        }
                                                     }
                                                 } else {
                                                     span { class: "field-value-mono", "-" }
@@ -3589,6 +3809,7 @@ pub fn TimeLinerView() -> Element {
 
     let (
         day,
+        is_playing,
         total_days,
         total_cost,
         cum_cost,
@@ -3601,6 +3822,7 @@ pub fn TimeLinerView() -> Element {
         let app = state.read();
         let total_d = app.timeliner_total_days();
         let cur_day = app.timeliner_day.clamp(0.0, total_d);
+        let playing = app.timeliner_playing;
         let frame = app.evaluate_timeliner_frame();
         let total_c = app.timeliner.total_planned_cost().max(1.0);
         let cpm = app.timeliner_cpm.as_ref();
@@ -3648,6 +3870,7 @@ pub fn TimeLinerView() -> Element {
 
         (
             cur_day,
+            playing,
             total_d,
             total_c,
             frame.cumulative_cost,
@@ -3769,6 +3992,21 @@ pub fn TimeLinerView() -> Element {
                 div { class: "timeliner-scrubber-bar",
                     div { class: "timeliner-scrubber-btns",
                         button {
+                            class: if is_playing { "btn btn-active timeliner-play-btn" } else { "btn timeliner-play-btn" },
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.toggle_timeliner_playing();
+                                if app.timeliner_playing {
+                                    app.step_timeliner_day(1.0);
+                                }
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            IconPlay {}
+                            span {
+                                if is_playing { "Pause" } else { "Play" }
+                            }
+                        }
+                        button {
                             class: "btn timeliner-step-btn",
                             onclick: move |_| {
                                 let mut app = state.write();
@@ -3848,7 +4086,7 @@ pub fn TimeLinerView() -> Element {
                                     th { class: "num-col", "Float" }
                                     th { "Path" }
                                     th { class: "num-col", "MYR" }
-                                    th { "Timeline (0-{total_days_i}d)" }
+                                    th { "Timeline (D30 · D60 · D90)" }
                                 }
                             }
                             tbody {
@@ -3891,6 +4129,9 @@ pub fn TimeLinerView() -> Element {
                                                 td { class: "num-col tabular-nums", "{cost_k:.0}k" }
                                                 td { class: "gantt-cell",
                                                     div { class: "gantt-track",
+                                                        div { class: "gantt-gridline", style: "left: 25%;" }
+                                                        div { class: "gantt-gridline", style: "left: 50%;" }
+                                                        div { class: "gantt-gridline", style: "left: 75%;" }
                                                         div {
                                                             class: "{row.bar_class}",
                                                             style: "{bar_style}",
@@ -3996,7 +4237,11 @@ pub fn TimeLinerView() -> Element {
                                     stroke_width: "1.5",
                                 }
                             }
-                            // Crisp HTML Y-axis labels
+                            // Crisp HTML Y-axis unit & labels
+                            span {
+                                class: "scurve-y-unit",
+                                "MYR"
+                            }
                             for (_, top_pct, y_lbl) in &y_ticks {
                                 {
                                     let y_style = format!("top: {top_pct:.2}%;");

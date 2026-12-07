@@ -59,6 +59,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         show_rebar_cages,
         show_mep_systems,
         show_civil_site,
+        civil_summary,
         show_electrical,
         show_thermal_envelope,
         section_enabled,
@@ -81,6 +82,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
             app.show_rebar_cages,
             app.show_mep_systems,
             app.show_civil_site,
+            app.civil_summary.clone(),
             app.show_electrical,
             app.show_thermal_envelope,
             app.section_enabled,
@@ -1005,24 +1007,56 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                     }
                 }
             } else if show_civil_site {
-                div { class: "rebar-legend-hud civil-legend-hud",
-                    div { class: "fea-legend-title",
-                        span { "Civil Site 3D" }
-                        span { class: "tabular-nums", "TIN 0.5m" }
-                    }
-                    div { class: "civil-legend-bar" }
-                    div { class: "fea-legend-ticks tabular-nums",
-                        span { "-1.6 m" }
-                        span { "+0.0 m" }
-                        span { "+3.2 m" }
-                    }
-                    div { class: "rebar-legend-row",
-                        span { class: "rebar-dot civil-dot-road" }
-                        span { class: "rebar-legend-text", "Road Corridor (6.5 m)" }
-                    }
-                    div { class: "rebar-legend-row",
-                        span { class: "rebar-dot civil-dot-water" }
-                        span { class: "rebar-legend-text", "OSD Stormwater Pond" }
+                {
+                    let (road_lbl, pipe_lbl, pipe_dot_cls) = match &civil_summary {
+                        Some(cs) => {
+                            let road = format!(
+                                "Corridor ({} stn · {:.0} m³ pave)",
+                                cs.corridor_stations, cs.corridor_pavement_m3
+                            );
+                            let hgl_status = if cs.pipe_passes_all_checks {
+                                "PASS"
+                            } else {
+                                "FAIL"
+                            };
+                            let pipe = format!(
+                                "Pipes: {} · {:.0} L/s · HGL {hgl_status}",
+                                cs.pipe_count, cs.pipe_max_capacity_ls
+                            );
+                            let dot = if cs.pipe_passes_all_checks {
+                                "rebar-dot civil-dot-water"
+                            } else {
+                                "rebar-dot mep-dot-fire"
+                            };
+                            (road, pipe, dot)
+                        }
+                        None => (
+                            "Road Corridor (6.5 m)".to_owned(),
+                            "OSD Stormwater Pond".to_owned(),
+                            "rebar-dot civil-dot-water",
+                        ),
+                    };
+                    rsx! {
+                        div { class: "rebar-legend-hud civil-legend-hud",
+                            div { class: "fea-legend-title",
+                                span { "Civil Site 3D" }
+                                span { class: "tabular-nums", "aecr-civil 0.12" }
+                            }
+                            div { class: "civil-legend-bar" }
+                            div { class: "fea-legend-ticks tabular-nums",
+                                span { "-1.6 m" }
+                                span { "+0.0 m" }
+                                span { "+3.2 m" }
+                            }
+                            div { class: "rebar-legend-row",
+                                span { class: "rebar-dot civil-dot-road" }
+                                span { class: "rebar-legend-text tabular-nums", "{road_lbl}" }
+                            }
+                            div { class: "rebar-legend-row",
+                                span { class: "{pipe_dot_cls}" }
+                                span { class: "rebar-legend-text tabular-nums", "{pipe_lbl}" }
+                            }
+                        }
                     }
                 }
             } else if show_electrical {

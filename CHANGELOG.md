@@ -7,6 +7,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `civil`: wire live `aecr-civil` `CorridorEngine`, `GradingEngine`, and gravity `PipeNetwork` solvers into `CivilView` HUD and Inspector KPIs (corridor stations/cut-fill/pavement volume, pad daylighting, Manning capacity, velocity, cover, and HGL pass/fail).
+- `sheet`: render deterministic scalloped red `SheetPrimitive::RevisionCloud` (`REV 01 · C-204 BEAM-COLUMN JOINT`) with delta `1` callout and linked revision table row atop the ISO A3 `S-101` title block.
+- `timeliner`: add `Play / Pause` toggle button in the scrubber bar, `D30`/`D60`/`D90` vertical gridlines in the Gantt track, and `MYR` Y-axis unit label on the 5D S-Curve.
+
+### Changed
+
+- `schedule`: right-align editable `WIDTH (MM)` and `DEPTH (MM)` numeric values to match `LENGTH (M)` and raise selected-row input border contrast in Dark and Light themes.
+
 ## [0.11.0] - 2026-12-07
 
 ### Added

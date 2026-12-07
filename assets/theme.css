@@ -2993,12 +2993,6 @@
   border: 1px solid #d97706;
 }
 
-.mep-legend-hud,
-.civil-legend-hud,
-.elec-legend-hud {
-  width: 224px;
-}
-
 .rebar-legend-hud {
   position: absolute;
   right: 12px;
@@ -3013,6 +3007,15 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
+}
+
+.mep-legend-hud,
+.elec-legend-hud {
+  width: 224px;
+}
+
+.civil-legend-hud {
+  width: 246px;
 }
 
 .rebar-legend-row {
@@ -3426,15 +3429,51 @@
   font-size: 11.5px;
 }
 
+.schedule-num-wrap {
+  position: relative;
+  display: inline-block;
+  width: 78px;
+  margin-left: auto;
+}
+
 .schedule-num-input {
-  min-width: 64px;
-  max-width: 82px;
+  width: 100%;
+  min-width: 68px;
+  max-width: 86px;
   text-align: right;
+  padding-right: 8px;
   font-family: var(--font-mono);
+}
+
+.schedule-num-input-masked {
+  color: transparent;
+}
+
+.schedule-num-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 8px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-primary);
+  pointer-events: none;
 }
 
 .schedule-row-selected {
   background-color: var(--accent-soft);
+}
+
+.schedule-row-selected .schedule-cell-input {
+  border-color: rgba(148, 163, 184, 0.58);
+  background-color: rgba(15, 23, 42, 0.62);
+}
+
+[data-theme="light"] .schedule-row-selected .schedule-cell-input {
+  border-color: rgba(37, 99, 235, 0.48);
+  background-color: #ffffff;
 }
 
 /* 4D/5D Interactive TimeLiner Workspace */
@@ -3659,11 +3698,26 @@
   overflow: hidden;
 }
 
+.gantt-gridline {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background-color: rgba(148, 163, 184, 0.22);
+  pointer-events: none;
+  z-index: 1;
+}
+
+[data-theme="light"] .gantt-gridline {
+  background-color: rgba(51, 65, 85, 0.16);
+}
+
 .gantt-bar {
   position: absolute;
   top: 2px;
   bottom: 2px;
   border-radius: 2px;
+  z-index: 2;
 }
 
 .gantt-bar-done {
@@ -3713,6 +3767,19 @@
   display: block;
 }
 
+.scurve-y-unit {
+  position: absolute;
+  left: 6px;
+  top: 1px;
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  opacity: 0.85;
+  pointer-events: none;
+}
+
 .scurve-y-label {
   position: absolute;
   left: 2px;
@@ -3733,6 +3800,15 @@
   font-size: 9.5px;
   color: var(--text-muted);
   pointer-events: none;
+}
+
+.timeliner-play-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  font-size: 11px;
+  font-weight: 600;
 }
 
 .scurve-callout-pill {

@@ -106,6 +106,7 @@ dependencies = [
  "aecr",
  "aecr-ai",
  "aecr-arch",
+ "aecr-civil",
  "aecr-cost",
  "aecr-draw",
  "aecr-pig",

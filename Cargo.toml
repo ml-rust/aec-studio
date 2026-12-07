@@ -20,6 +20,7 @@ path = "src/bin/aec-studio-screenshots.rs"
 aecr = { version = "0.12", features = ["wgpu", "store"] }
 aecr-ai = "0.12"
 aecr-arch = "0.12"
+aecr-civil = "0.12"
 aecr-cost = "0.12"
 aecr-draw = "0.12"
 aecr-pig = { version = "0.12", default-features = false, features = ["store"] }

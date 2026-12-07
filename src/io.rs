@@ -20,8 +20,9 @@ use aecr_draw::dossier::{
 };
 use aecr_draw::{
     BatchPublishReport, DimensionChain, DimensionTick, DrawingLayer, DrawingScale, DrawingSheet,
-    EvaluatedSheet, HatchPattern, PaperOrientation, PaperSize, RevisionEntry, SheetFormat,
-    SheetIssueRecord, SheetViewport, TitleBlockSpec, publish_sheet_set_with_model,
+    EvaluatedSheet, HatchPattern, PaperOrientation, PaperSize, RevisionCloudMetadata,
+    RevisionEntry, SheetFormat, SheetIssueRecord, SheetPrimitive, SheetViewport, TitleBlockSpec,
+    publish_sheet_set_with_model,
 };
 use aecr_pig::store::{InFlightDraft, PigStore, StartupRecoveryReport};
 use aecr_pig::{ActorId, NodePayload, VerificationState};
@@ -557,7 +558,18 @@ fn rebuild_plan_sheet(
 ) -> Result<EvaluatedSheet, AppError> {
     let graph = state.bus.graph();
     let (brep, solids) = build_brep_from_state(state);
-    let evaluated = sheet.rebuild(&brep, &solids, Some(graph))?;
+    let mut evaluated = sheet.rebuild(&brep, &solids, Some(graph))?;
+    // Live BIM revision cloud around C-204 beam-column joint (Grid 4 / Grid A corner on S-101).
+    evaluated.primitives.push(SheetPrimitive::RevisionCloud {
+        polygon: vec![[274.0, 99.0], [298.0, 99.0], [298.0, 121.0], [274.0, 121.0]],
+        arc_radius_mm: 3.0,
+        layer: DrawingLayer::AnnoText,
+        metadata: RevisionCloudMetadata {
+            revision_id: "REV 01".to_owned(),
+            date: sheet.title_block.date_iso.clone(),
+            description: "C-204 BEAM-COLUMN JOINT".to_owned(),
+        },
+    });
     Ok(evaluated)
 }
 

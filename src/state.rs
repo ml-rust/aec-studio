@@ -41,6 +41,7 @@ use crate::ai_bridge::AiLogEntry;
 use crate::ai_client::AiEndpointConfig;
 use crate::authoring::{AuthoringSession, AuthoringTool};
 use crate::cde::{CdeSession, PromotionDecision};
+use crate::civil_detail::{CivilSiteSummary, meridian_civil_site};
 use crate::error::AppError;
 use crate::shortcuts::ShortcutAction;
 
@@ -552,10 +553,14 @@ pub struct AppState {
     pub timeliner: TimeLinerSchedule,
     /// Active 4D TimeLiner simulation day (`0.0..=project_duration_days`).
     pub timeliner_day: f64,
+    /// Whether the 4D TimeLiner playback transport is currently playing.
+    pub timeliner_playing: bool,
     /// Solved Critical Path Method (CPM) metrics for [`Self::timeliner`].
     pub timeliner_cpm: Option<CpmScheduleResult>,
     /// Sampled 5D cumulative planned cash-flow S-curve points for [`Self::timeliner`].
     pub timeliner_scurve: Vec<SCurvePoint>,
+    /// Live `aecr-civil` corridor sweep, pad grading, and gravity stormwater pipe network summary.
+    pub civil_summary: Option<CivilSiteSummary>,
     /// Chronological log of Sovereign AI MCP tool invocations and results.
     pub ai_log: Vec<AiLogEntry>,
     /// Active Sovereign AI (`blazr` / OpenAI-compatible) endpoint configuration.
@@ -1210,8 +1215,10 @@ impl AppState {
             selected_clash_id: None,
             timeliner: TimeLinerSchedule::new("Construction Program"),
             timeliner_day: 54.0,
+            timeliner_playing: false,
             timeliner_cpm: None,
             timeliner_scurve: Vec::new(),
+            civil_summary: meridian_civil_site().ok().map(|s| s.summary()),
             ai_log: Vec::new(),
             ai_endpoint: AiEndpointConfig::default(),
             rate_book,
@@ -2329,6 +2336,35 @@ impl AppState {
     pub fn step_timeliner_day(&mut self, delta: f64) {
         let next = self.timeliner_day + delta;
         self.set_timeliner_day(next);
+    }
+
+    /// Sets [`Self::timeliner_playing`] playback state and updates the status readout.
+    pub fn set_timeliner_playing(&mut self, playing: bool) {
+        if self.timeliner_playing != playing {
+            self.timeliner_playing = playing;
+            let state_lbl = if playing { "Playing" } else { "Paused" };
+            self.status_message = format!(
+                "4D TimeLiner: {state_lbl} at Day {:.0} / {:.0}",
+                self.timeliner_day,
+                self.timeliner_total_days(),
+            );
+        }
+    }
+
+    /// Toggles 4D TimeLiner playback between Playing and Paused.
+    pub fn toggle_timeliner_playing(&mut self) {
+        let next = !self.timeliner_playing;
+        self.set_timeliner_playing(next);
+    }
+
+    /// Refreshes [`Self::civil_summary`] from the live `aecr-civil` corridor, grading, and
+    /// gravity stormwater pipe network solver.
+    pub fn refresh_civil_site(&mut self) -> Result<&CivilSiteSummary, AppError> {
+        let summary = meridian_civil_site()?.summary();
+        self.civil_summary = Some(summary);
+        self.civil_summary
+            .as_ref()
+            .ok_or_else(|| AppError::InvalidInput("civil site summary unavailable".to_owned()))
     }
 
     /// Selects clash `clash_id`, highlights any matching host PIG element, and focuses the camera
@@ -5418,6 +5454,98 @@ mod tests {
         assert!((state.timeliner_day - 120.0).abs() < 1e-6);
         state.set_timeliner_day(-10.0);
         assert!(state.timeliner_day.abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn civil_corridor_and_pipe_network_compute_live_metrics_via_aecr_civil() -> Result<(), AppError>
+    {
+        let mut state = AppState::with_demo_scene()?;
+        let summary = state.refresh_civil_site()?.clone();
+
+        assert!(
+            summary.corridor_stations >= 20,
+            "expected multi-station corridor sweep, got {}",
+            summary.corridor_stations
+        );
+        assert!(
+            summary.corridor_length_m > 40.0,
+            "expected >40 m corridor length, got {}",
+            summary.corridor_length_m
+        );
+        assert!(
+            summary.corridor_pavement_m3 > 50.0,
+            "expected positive pavement volume from CorridorEngine, got {}",
+            summary.corridor_pavement_m3
+        );
+        assert!(
+            summary.corridor_cut_m3.is_finite()
+                && summary.corridor_fill_m3.is_finite()
+                && (summary.corridor_cut_m3 + summary.corridor_fill_m3) > 0.0,
+            "expected live corridor earthwork volumes"
+        );
+        assert!(
+            summary.grading_daylight_vertices >= 12,
+            "expected GradingEngine daylight polyline vertices, got {}",
+            summary.grading_daylight_vertices
+        );
+        assert_eq!(summary.pipe_count, 3);
+        assert!(summary.pipe_total_length_m > 25.0);
+        assert!(
+            summary.pipe_max_capacity_ls > 150.0,
+            "expected realistic Manning full-pipe capacity in L/s, got {}",
+            summary.pipe_max_capacity_ls
+        );
+        assert!(
+            summary.pipe_min_velocity_ms >= 0.6 && summary.pipe_max_velocity_ms <= 3.0,
+            "expected self-cleansing velocity in [0.6, 3.0] m/s, got {}..{}",
+            summary.pipe_min_velocity_ms,
+            summary.pipe_max_velocity_ms
+        );
+        assert!(
+            summary.pipe_min_cover_m >= 0.9,
+            "expected minimum pipe cover >= 0.90 m, got {}",
+            summary.pipe_min_cover_m
+        );
+        assert!(
+            summary.pipe_passes_all_checks && summary.pipe_violation_count == 0,
+            "expected gravity stormwater PipeNetwork to pass all HGL/Manning checks, violations={}",
+            summary.pipe_violation_count
+        );
+
+        let sheet = state.evaluate_plan_sheet()?;
+        let has_rev_cloud = sheet.primitives.iter().any(|p| {
+            matches!(
+                p,
+                aecr_draw::SheetPrimitive::RevisionCloud { metadata, .. }
+                    if metadata.revision_id == "REV 01"
+                        && metadata.description.contains("C-204")
+            )
+        });
+        assert!(
+            has_rev_cloud,
+            "expected S-101 EvaluatedSheet to contain REV 01 C-204 RevisionCloud"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn timeliner_play_pause_toggle_updates_state() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        assert!(!state.timeliner_playing);
+
+        state.toggle_timeliner_playing();
+        assert!(state.timeliner_playing);
+        assert!(state.status_message.contains("Playing"));
+
+        state.toggle_timeliner_playing();
+        assert!(!state.timeliner_playing);
+        assert!(state.status_message.contains("Paused"));
+
+        state.set_timeliner_playing(true);
+        assert!(state.timeliner_playing);
+        state.set_timeliner_playing(false);
+        assert!(!state.timeliner_playing);
         Ok(())
     }
 }

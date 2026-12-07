@@ -1,11 +1,15 @@
-//! Civil site TIN terrain, curved road corridor, earthworks, and OSD stormwater detention via `aecr::civil`.
+//! Civil site TIN terrain, curved road corridor, site grading, gravity pipe network,
+//! earthworks, and OSD stormwater detention via `aecr-civil`.
 
 use std::f64::consts::FRAC_PI_2;
 use std::sync::OnceLock;
 
-use aecr::civil::{
-    Alignment3D, CatchmentSpec, EarthworkSummary, GradingPad, GreenAmptSoilSpec, HorizontalElement,
-    IdfCurve, OsdEvaluationResult, OsdPondSpec, TinSurface, TurnSign, VerticalElement,
+use aecr_civil::{
+    Alignment3D, AlignmentSample, Assembly, CatchmentSpec, CorridorEngine, CorridorResult,
+    CorridorSpec, EarthworkSummary, FeatureLine3D, GradingEngine, GradingPad, GradingResult,
+    GradingSide, GradingSpec, GradingTarget, GravityPipe, GreenAmptSoilSpec, HorizontalElement,
+    IdfCurve, Manhole, OsdEvaluationResult, OsdPondSpec, PipeCheckRule, PipeNetwork,
+    PipeNetworkReport, Subassembly, SuperelevationSchedule, TinSurface, TurnSign, VerticalElement,
     compute_cut_fill_tin, evaluate_detention_pond,
 };
 
@@ -67,7 +71,46 @@ pub struct CivilContourSegment {
     pub is_major: bool,
 }
 
-/// Complete computed Civil Site, Earthworks, Road Corridor, and OSD Drainage model.
+/// Compact live solver KPI summary for `AppState` and Civil View HUD/Inspector readouts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CivilSiteSummary {
+    /// Number of swept cross-section stations along the road corridor.
+    pub corridor_stations: usize,
+    /// Swept road corridor length in meters.
+    pub corridor_length_m: f64,
+    /// Corridor excavation (cut) volume via average end-area method (`m³`).
+    pub corridor_cut_m3: f64,
+    /// Corridor embankment (fill) volume via average end-area method (`m³`).
+    pub corridor_fill_m3: f64,
+    /// Corridor structural pavement and sidewalk layer volume (`m³`).
+    pub corridor_pavement_m3: f64,
+    /// Building pad grading excavation (cut) volume (`m³`).
+    pub grading_cut_m3: f64,
+    /// Building pad grading embankment (fill) volume (`m³`).
+    pub grading_fill_m3: f64,
+    /// Number of 3D daylight polyline vertices generated around the graded pad.
+    pub grading_daylight_vertices: usize,
+    /// Number of gravity stormwater pipes evaluated by `PipeNetwork::analyze`.
+    pub pipe_count: usize,
+    /// Total gravity stormwater pipe network length in meters.
+    pub pipe_total_length_m: f64,
+    /// Maximum full-pipe Manning gravity capacity across the network (`L/s`).
+    pub pipe_max_capacity_ls: f64,
+    /// Minimum design flow velocity across the network (`m/s`).
+    pub pipe_min_velocity_ms: f64,
+    /// Maximum design flow velocity across the network (`m/s`).
+    pub pipe_max_velocity_ms: f64,
+    /// Minimum soil cover depth above pipe crown across the network (`m`).
+    pub pipe_min_cover_m: f64,
+    /// Maximum Hydraulic Grade Line (HGL) elevation across the network (`m`).
+    pub pipe_max_hgl_m: f64,
+    /// `true` when all pipes pass Manning capacity, velocity, slope, cover, and HGL checks.
+    pub pipe_passes_all_checks: bool,
+    /// Total count of hydraulic or geometric rule violations.
+    pub pipe_violation_count: usize,
+}
+
+/// Complete computed Civil Site, Corridor, Grading, Pipe Network, and OSD Drainage model.
 #[derive(Debug, Clone)]
 pub struct CivilSiteReport {
     /// Survey existing TIN before site grading.
@@ -76,6 +119,14 @@ pub struct CivilSiteReport {
     pub proposed_tin: TinSurface,
     /// Continuous 3D road centerline alignment (`Alignment3D`).
     pub road_alignment: Alignment3D,
+    /// Live `CorridorEngine` road assembly sweep with stations, daylighting, and volumes.
+    pub corridor_result: CorridorResult,
+    /// Live `GradingEngine` building pad feature-line grading to existing TIN surface.
+    pub pad_grading: GradingResult,
+    /// Gravity stormwater pipe network draining the pad and road frontage to the OSD basin.
+    pub pipe_network: PipeNetwork,
+    /// Live `PipeNetwork::analyze` Manning hydraulics, cover depth, and HGL compliance report.
+    pub pipe_report: PipeNetworkReport,
     /// Exact TIN-to-TIN earthworks cut, fill, and net balance.
     pub earthworks: EarthworkSummary,
     /// Coupled `hydr` 100-year ARI OSD detention pond simulation result.
@@ -96,6 +147,55 @@ pub struct CivilSiteReport {
     pub triangles: Vec<CivilTriangle>,
     /// Extracted `0.5 m` terrain contour segments.
     pub contours: Vec<CivilContourSegment>,
+}
+
+impl CivilSiteReport {
+    /// Extracts the compact live KPI [`CivilSiteSummary`] from the solved `aecr-civil` results.
+    #[must_use]
+    pub fn summary(&self) -> CivilSiteSummary {
+        let mut max_cap_m3s = 0.0_f64;
+        let mut min_vel = f64::INFINITY;
+        let mut max_vel = 0.0_f64;
+        let mut min_cover = f64::INFINITY;
+        let mut max_hgl = f64::NEG_INFINITY;
+
+        for pipe in &self.pipe_report.pipe_results {
+            max_cap_m3s = max_cap_m3s.max(pipe.full_capacity_m3s);
+            min_vel = min_vel.min(pipe.velocity_ms);
+            max_vel = max_vel.max(pipe.velocity_ms);
+            min_cover = min_cover.min(pipe.min_cover_m);
+            max_hgl = max_hgl.max(pipe.upstream_hgl_m).max(pipe.downstream_hgl_m);
+        }
+        if !min_vel.is_finite() {
+            min_vel = 0.0;
+        }
+        if !min_cover.is_finite() {
+            min_cover = 0.0;
+        }
+        if !max_hgl.is_finite() {
+            max_hgl = 0.0;
+        }
+
+        CivilSiteSummary {
+            corridor_stations: self.corridor_result.sections.len(),
+            corridor_length_m: self.corridor_result.total_length_m,
+            corridor_cut_m3: self.corridor_result.cut_volume_m3,
+            corridor_fill_m3: self.corridor_result.fill_volume_m3,
+            corridor_pavement_m3: self.corridor_result.pavement_volume_m3,
+            grading_cut_m3: self.pad_grading.earthwork.cut_m3,
+            grading_fill_m3: self.pad_grading.earthwork.fill_m3,
+            grading_daylight_vertices: self.pad_grading.daylight_polyline.len(),
+            pipe_count: self.pipe_report.pipe_results.len(),
+            pipe_total_length_m: self.pipe_report.total_length_m,
+            pipe_max_capacity_ls: max_cap_m3s * 1_000.0,
+            pipe_min_velocity_ms: min_vel,
+            pipe_max_velocity_ms: max_vel,
+            pipe_min_cover_m: min_cover,
+            pipe_max_hgl_m: max_hgl,
+            pipe_passes_all_checks: self.pipe_report.passes_all_checks,
+            pipe_violation_count: self.pipe_report.violations.len(),
+        }
+    }
 }
 
 /// Builds the engineered Civil Site TIN, curved asphalt road corridor, and MSMA/HDS-5 OSD
@@ -128,8 +228,32 @@ pub fn build_meridian_civil_site() -> Result<CivilSiteReport, AppError> {
     // 3. Exact polyhedral TIN-to-TIN earthworks integration.
     let earthworks = compute_cut_fill_tin(&existing_tin, &proposed_tin)?;
 
-    // 4. Horizontal & vertical road corridor alignment curving cleanly along y ≈ -9.2 m.
+    // 4. Horizontal & vertical road corridor alignment + live CorridorEngine assembly sweep.
     let road_alignment = build_access_road_alignment()?;
+    let corridor_result = sweep_access_road_corridor(&road_alignment, &existing_tin)?;
+
+    // 4b. Live GradingEngine feature-line grading around the Meridian building pad.
+    let pad_feature_line = FeatureLine3D::new(
+        vec![
+            [-1.8, -2.0, PAD_ELEVATION_M],
+            [19.8, -2.0, PAD_ELEVATION_M],
+            [19.8, 13.8, PAD_ELEVATION_M],
+            [-1.8, 13.8, PAD_ELEVATION_M],
+        ],
+        true,
+    )?;
+    let pad_grading_spec = GradingSpec {
+        target: GradingTarget::ToSurface,
+        cut_slope_h_to_v: 2.0,
+        fill_slope_h_to_v: 2.0,
+        daylight_interval_m: 3.0,
+        side: GradingSide::Outward,
+    };
+    let pad_grading =
+        GradingEngine::grade_to_surface(&pad_feature_line, &pad_grading_spec, &existing_tin)?;
+
+    // 4c. Live gravity stormwater PipeNetwork Manning capacity, velocity, cover & HGL analysis.
+    let (pipe_network, pipe_report) = build_and_analyze_stormwater_pipes()?;
 
     // 5. Coupled 100-year ARI stormwater detention routing via hydr.
     let soil = GreenAmptSoilSpec {
@@ -175,6 +299,10 @@ pub fn build_meridian_civil_site() -> Result<CivilSiteReport, AppError> {
         proposed_tin,
         road_length_m: road_alignment.total_length_m(),
         road_alignment,
+        corridor_result,
+        pad_grading,
+        pipe_network,
+        pipe_report,
         earthworks,
         osd_eval,
         osd_capacity_m3,
@@ -310,6 +438,121 @@ fn build_access_road_alignment() -> Result<Alignment3D, AppError> {
     Ok(alignment)
 }
 
+fn sweep_access_road_corridor(
+    alignment: &Alignment3D,
+    existing_tin: &TinSurface,
+) -> Result<CorridorResult, AppError> {
+    let half_road = ROAD_WIDTH_M * 0.5;
+    let side_chain = vec![
+        Subassembly::Lane {
+            width_m: half_road,
+            default_slope: -0.02,
+            pavement_depth_m: 0.25,
+            superelevate: false,
+        },
+        Subassembly::CurbAndGutter {
+            gutter_width_m: 0.30,
+            gutter_slope: -0.04,
+            curb_height_m: 0.15,
+            curb_width_m: 0.20,
+        },
+        Subassembly::DaylightSlope {
+            cut_slope_h_to_v: 2.0,
+            fill_slope_h_to_v: 2.0,
+            max_width_m: 6.0,
+        },
+    ];
+    let assembly = Assembly {
+        name: "MeridianAccessRoad6.5m".to_owned(),
+        left: side_chain.clone(),
+        right: side_chain,
+    };
+    let spec = CorridorSpec {
+        assembly,
+        station_interval_m: 2.0,
+        start_chainage_m: None,
+        end_chainage_m: None,
+        superelevation: SuperelevationSchedule::default(),
+    };
+    Ok(CorridorEngine::sweep_alignment3d(
+        alignment,
+        &spec,
+        Some(existing_tin),
+    )?)
+}
+
+fn build_and_analyze_stormwater_pipes() -> Result<(PipeNetwork, PipeNetworkReport), AppError> {
+    let manholes = vec![
+        Manhole {
+            id: "SW-MH1".to_owned(),
+            x: 0.0,
+            y: -5.0,
+            rim_elevation_m: 0.00,
+            invert_elevation_m: -1.35,
+            diameter_m: 1.20,
+        },
+        Manhole {
+            id: "SW-MH2".to_owned(),
+            x: 12.0,
+            y: -5.0,
+            rim_elevation_m: 0.00,
+            invert_elevation_m: -1.50,
+            diameter_m: 1.20,
+        },
+        Manhole {
+            id: "SW-MH3".to_owned(),
+            x: 22.0,
+            y: -3.0,
+            rim_elevation_m: 0.00,
+            invert_elevation_m: -1.65,
+            diameter_m: 1.20,
+        },
+        Manhole {
+            id: "SW-OUT".to_owned(),
+            x: 24.8,
+            y: 1.0,
+            rim_elevation_m: 0.00,
+            invert_elevation_m: -1.75,
+            diameter_m: 1.20,
+        },
+    ];
+    let pipes = vec![
+        GravityPipe {
+            id: "SW-P1".to_owned(),
+            from_manhole: "SW-MH1".to_owned(),
+            to_manhole: "SW-MH2".to_owned(),
+            diameter_m: 0.375,
+            manning_n: 0.013,
+            upstream_invert_m: -1.35,
+            downstream_invert_m: -1.50,
+            design_flow_m3s: 0.045,
+        },
+        GravityPipe {
+            id: "SW-P2".to_owned(),
+            from_manhole: "SW-MH2".to_owned(),
+            to_manhole: "SW-MH3".to_owned(),
+            diameter_m: 0.375,
+            manning_n: 0.013,
+            upstream_invert_m: -1.50,
+            downstream_invert_m: -1.65,
+            design_flow_m3s: 0.085,
+        },
+        GravityPipe {
+            id: "SW-P3".to_owned(),
+            from_manhole: "SW-MH3".to_owned(),
+            to_manhole: "SW-OUT".to_owned(),
+            diameter_m: 0.375,
+            manning_n: 0.013,
+            upstream_invert_m: -1.65,
+            downstream_invert_m: -1.75,
+            design_flow_m3s: 0.115,
+        },
+    ];
+    let network = PipeNetwork::new(manholes, pipes)?;
+    let report = network.analyze(&PipeCheckRule::default(), Some(-1.45))?;
+    Ok((network, report))
+}
+
 fn trapezoidal_stage_volume(stage_area: &[(f64, f64)]) -> f64 {
     stage_area
         .windows(2)
@@ -373,14 +616,13 @@ fn append_road_corridor_mesh(
     for pair in stations.windows(2) {
         let (s0, st0, r0) = pair[0];
         let (_, st1, r1) = pair[1];
-        let pt_at =
-            |st: aecr::civil::AlignmentSample, r: [f64; 2], off: f64, dz: f64| -> [f32; 3] {
-                [
-                    (st.east_m + r[0] * off) as f32,
-                    (st.north_m + r[1] * off) as f32,
-                    (st.elev_m + dz) as f32,
-                ]
-            };
+        let pt_at = |st: AlignmentSample, r: [f64; 2], off: f64, dz: f64| -> [f32; 3] {
+            [
+                (st.east_m + r[0] * off) as f32,
+                (st.north_m + r[1] * off) as f32,
+                (st.elev_m + dz) as f32,
+            ]
+        };
 
         // 2% roadway crown: centerline +0.04 m higher than gutter edges.
         let z_crown = 0.04_f64;

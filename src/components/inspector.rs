@@ -1064,15 +1064,17 @@ fn render_civil_telemetry_panel() -> Element {
             div { class: "empty-hint", "Civil site telemetry unavailable." }
         };
     };
-    let (badge_cls, badge_lbl) = if site.osd_eval.compliant {
+    let summary = site.summary();
+    let all_pass = site.osd_eval.compliant && summary.pipe_passes_all_checks;
+    let (badge_cls, badge_lbl) = if all_pass {
         ("pill-badge badge-success", "PASS")
     } else {
         ("pill-badge badge-danger", "FAIL")
     };
-    let code_status = if site.osd_eval.compliant {
-        "MSMA / HDS-5 PASS"
+    let code_status = if all_pass {
+        "MSMA / HGL PASS"
     } else {
-        "MSMA / HDS-5 FAIL"
+        "MSMA / HGL FAIL"
     };
     let tri_count = site.proposed_tin.triangles.len();
     let pad_elev = format!("{PAD_ELEVATION_M:+.2} m");
@@ -1093,14 +1095,41 @@ fn render_civil_telemetry_panel() -> Element {
     );
     let q100_runoff = format!("{:.1} L/s", site.q_100_peak_runoff_ls);
     let q100_detained = format!("{:.1} L/s", site.q_100_detained_ls);
-    let road_spec = format!("{ROAD_WIDTH_M:.1} m × {:.1} m", site.road_length_m);
+    let road_spec = format!(
+        "{ROAD_WIDTH_M:.1} m × {:.1} m ({} stn)",
+        summary.corridor_length_m, summary.corridor_stations
+    );
+    let corr_vols = format!(
+        "Cut {:.1} · Fill {:.1} · Pave {:.1} m³",
+        summary.corridor_cut_m3, summary.corridor_fill_m3, summary.corridor_pavement_m3
+    );
+    let grade_spec = format!(
+        "{} daylight pts · Cut {:.1} / Fill {:.1} m³",
+        summary.grading_daylight_vertices, summary.grading_cut_m3, summary.grading_fill_m3
+    );
+    let (pipe_badge_cls, pipe_badge_lbl) = if summary.pipe_passes_all_checks {
+        ("pill-badge badge-success", "HGL PASS")
+    } else {
+        ("pill-badge badge-danger", "HGL FAIL")
+    };
+    let pipe_spec = format!(
+        "{}×Ø375 · {:.1} m · {:.0} L/s",
+        summary.pipe_count, summary.pipe_total_length_m, summary.pipe_max_capacity_ls
+    );
+    let pipe_hydraulics = format!(
+        "v {:.2}–{:.2} m/s · Cover ≥ {:.2} m · HGL {:+.2} m",
+        summary.pipe_min_velocity_ms,
+        summary.pipe_max_velocity_ms,
+        summary.pipe_min_cover_m,
+        summary.pipe_max_hgl_m
+    );
     let elev_range = format!("{:+.2} m .. {:+.2} m", site.min_elev_m, site.max_elev_m);
 
     rsx! {
         div { class: "section-subtitle", "Civil Site & Drainage Telemetry" }
         div { class: "dc-ratio-banner",
             div { class: "dc-ratio-main",
-                span { class: "field-label", "MSMA / HDS-5 Attenuation" }
+                span { class: "field-label", "MSMA / HDS-5 & Pipe HGL" }
                 span { class: "dc-ratio-value tabular-nums", "{code_status}" }
             }
             span { class: "{badge_cls}", "{badge_lbl}" }
@@ -1123,18 +1152,39 @@ fn render_civil_telemetry_panel() -> Element {
             span { class: "field-label", "Q_100 Detained" }
             span { class: "field-value-mono tabular-nums", "{q100_detained}" }
         }
-        div { class: "section-subtitle", "Corridor & Basin Design" }
+        div { class: "section-subtitle", "Corridor, Grading & Pipe Network" }
         div { class: "rebar-schedule-card",
             div { class: "rebar-marks-list",
                 div { class: "rebar-mark-row",
                     div { class: "rebar-mark-top",
                         div { class: "rebar-mark-id",
                             span { class: "rebar-dot civil-dot-road" }
-                            span { class: "pill-badge badge-muted", "ROAD" }
+                            span { class: "pill-badge badge-muted", "CORR" }
                             span { class: "field-value-mono tabular-nums", "{road_spec}" }
                         }
                     }
-                    div { class: "rebar-mark-sub", "Asphalt 2% crown · concrete curbs · South frontage" }
+                    div { class: "rebar-mark-sub tabular-nums", "{corr_vols}" }
+                }
+                div { class: "rebar-mark-row",
+                    div { class: "rebar-mark-top",
+                        div { class: "rebar-mark-id",
+                            span { class: "rebar-dot civil-dot-water" }
+                            span { class: "pill-badge badge-muted", "PIPE" }
+                            span { class: "field-value-mono tabular-nums", "{pipe_spec}" }
+                        }
+                        span { class: "{pipe_badge_cls}", "{pipe_badge_lbl}" }
+                    }
+                    div { class: "rebar-mark-sub tabular-nums", "{pipe_hydraulics}" }
+                }
+                div { class: "rebar-mark-row",
+                    div { class: "rebar-mark-top",
+                        div { class: "rebar-mark-id",
+                            span { class: "rebar-dot civil-dot-road" }
+                            span { class: "pill-badge badge-muted", "GRADE" }
+                            span { class: "field-value-mono tabular-nums", "Pad {pad_elev} (2H:1V)" }
+                        }
+                    }
+                    div { class: "rebar-mark-sub tabular-nums", "{grade_spec}" }
                 }
                 div { class: "rebar-mark-row",
                     div { class: "rebar-mark-top",
