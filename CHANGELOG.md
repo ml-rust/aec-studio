@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-07
+
 ### Added
 
 - `axp`: embed `axp-core 0.1`, `axp-proto 0.1`, and `axp-transport 0.1` in-process (`src/axp/`) registering 12 BIM/engineering capabilities (`InProcessProvider::builder("aec")`, `ctx.dry_run`, `expected_revision`, `undo_token`, `emit_artifact` for >8 KB BOQ CSV, and `request_approval`), 5 live `HostStateStore` `state://` URIs, 6 thin LLM meta-tools (`find_tools`, `inspect_tools`, `read_state`, `run_tool`, `approve_job`, `read_artifact`), child session delegation, and loopback AXP + MCP router (`127.0.0.1` with bootstrap token and workspace root policy).
@@ -188,7 +190,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `authoring`: add click-to-draw tool session (`Select`, `Wall`, `Column`, `Beam`, `Measure`, `Move`, etc.) with precision `SnapEngine` snaps, `PinRegistry`, parametric starter families, Rhino-style command bar, and `Cmd+K` palette.
 - `deliverables`: add ISO A3 `S-101` framing plan export (`PDF/A-2b`, `DXF`, `SVG`), virtualized 5D BOQ with BS 8666:2020 Bar Bending Schedule reconciliation, split 3D Clash Coordination with BCF 3.0 export, ISO 19650 CDE push/pull, `DRAFT_WAL` crash recovery, and 13-tool live open-session MCP server.
 
-[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/ml-rust/aec-studio/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/ml-rust/aec-studio/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/ml-rust/aec-studio/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/ml-rust/aec-studio/compare/v0.11.0...v0.12.0
