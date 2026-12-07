@@ -289,8 +289,22 @@
 }
 
 .btn:disabled {
-  opacity: 0.42;
+  opacity: 0.58;
   cursor: default;
+}
+
+.btn-active:disabled {
+  opacity: 1;
+  background-color: rgba(59, 130, 246, 0.24);
+  border-color: rgba(59, 130, 246, 0.38);
+  color: #cbd5e1;
+  cursor: default;
+}
+
+[data-theme="light"] .btn-active:disabled {
+  background-color: rgba(37, 99, 235, 0.14);
+  border-color: rgba(37, 99, 235, 0.26);
+  color: #334155;
 }
 
 .btn-active {
@@ -803,6 +817,23 @@
 
 .elec-schedule-card .rebar-mark-sub {
   font-size: 10.5px;
+  color: #9fb0c7;
+}
+
+[data-theme="light"] .elec-schedule-card .rebar-mark-sub {
+  color: var(--text-muted);
+}
+
+.section-subtitle-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.section-subtitle-row .section-subtitle {
+  margin: 0;
 }
 
 .num-input,
@@ -929,6 +960,11 @@
 
 .kpi-value-accent {
   color: var(--accent);
+}
+
+.kpi-value-mono {
+  font-family: var(--font-mono);
+  font-size: 16px;
 }
 
 .kpi-value-success {
@@ -1110,6 +1146,21 @@
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
+}
+
+.diff-card-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.diff-card-title-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .cde-blockers {
@@ -4084,6 +4135,12 @@
   gap: 1px;
   padding: 6px 9px;
   color: #ffffff;
+  cursor: grab;
+  user-select: none;
+}
+
+.vscript-node-header:active {
+  cursor: grabbing;
 }
 
 .vscript-hdr-input {
@@ -4168,6 +4225,33 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.vscript-inline-input {
+  width: 92px;
+  min-width: 0;
+  height: 22px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  font-weight: 500;
+  text-align: right;
+  outline: none;
+}
+
+.vscript-inline-input:focus {
+  border-color: var(--accent);
+}
+
+.vscript-inline-formula {
+  width: 112px;
+  font-family: var(--font-mono);
+  text-align: left;
 }
 
 .vscript-node-footer {

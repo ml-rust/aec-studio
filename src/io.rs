@@ -20,9 +20,9 @@ use aecr_draw::dossier::{
 };
 use aecr_draw::{
     BatchPublishReport, DimensionChain, DimensionTick, DrawingLayer, DrawingScale, DrawingSheet,
-    EvaluatedSheet, HatchPattern, PaperOrientation, PaperSize, RevisionCloudMetadata,
+    DxfVersion, EvaluatedSheet, HatchPattern, PaperOrientation, PaperSize, RevisionCloudMetadata,
     RevisionEntry, SheetFormat, SheetIssueRecord, SheetPrimitive, SheetViewport, TitleBlockSpec,
-    publish_sheet_set_with_model,
+    publish_sheet_set_with_model, to_dxf, to_pdf, to_svg,
 };
 use aecr_pig::store::{InFlightDraft, PigStore, StartupRecoveryReport};
 use aecr_pig::{ActorId, NodePayload, VerificationState};
@@ -650,6 +650,46 @@ pub fn compile_plan_sheet_bytes(
         return Ok(apply_bundled_svg_fonts(&svg).into_bytes());
     }
     Ok(bytes)
+}
+
+/// Supported civil Plan-and-Profile production sheet export formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CivilSheetExportFormat {
+    /// Deterministic Scalable Vector Graphics (SVG) with bundled `Inter` typography.
+    Svg,
+    /// Pure-Rust vector PDF document.
+    Pdf,
+    /// Pure-ASCII AutoCAD DXF Release 2018 (`AC1032`).
+    DxfR2018,
+}
+
+/// Compiles the live Civil Plan-and-Profile production sheet (`C-101`) into raw bytes for the
+/// requested [`CivilSheetExportFormat`].
+pub fn compile_civil_plan_profile_bytes(
+    state: &AppState,
+    format: CivilSheetExportFormat,
+) -> Result<Vec<u8>, AppError> {
+    let sheet = state.evaluate_civil_plan_profile_sheet()?;
+    match format {
+        CivilSheetExportFormat::Svg => {
+            let svg = to_svg(&sheet)?;
+            Ok(apply_bundled_svg_fonts(&svg).into_bytes())
+        }
+        CivilSheetExportFormat::Pdf => Ok(to_pdf(&sheet)?),
+        CivilSheetExportFormat::DxfR2018 => Ok(to_dxf(&sheet, DxfVersion::R2018)?.into_bytes()),
+    }
+}
+
+/// Exports the live Civil Plan-and-Profile production sheet (`C-101`) to `path` in the requested
+/// [`CivilSheetExportFormat`], returning the number of bytes written.
+pub fn export_civil_sheet_file(
+    state: &AppState,
+    path: &Path,
+    format: CivilSheetExportFormat,
+) -> Result<usize, AppError> {
+    let bytes = compile_civil_plan_profile_bytes(state, format)?;
+    std::fs::write(path, &bytes)?;
+    Ok(bytes.len())
 }
 
 /// Compiles a 2D plan drawing sheet from `state.bus.graph()` via `aecr-draw` and writes the

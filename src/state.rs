@@ -227,6 +227,8 @@ pub enum StudioView {
     Model3D,
     /// Live 2D architectural plan sheet generated from the active PIG graph via `aecr-draw`.
     PlanSheet2D,
+    /// Live Civil Plan-and-Profile production sheet (`C-101`) built from `aecr-civil` via `aecr-draw`.
+    CivilSheet,
     /// Full-canvas 5D Bill of Quantities takeoff with KPI summary cards and tabular breakdown.
     CostBoq5D,
     /// Live two-way editable element schedule synchronized with the PIG graph and 3D/2D views.
@@ -249,9 +251,10 @@ pub enum StudioView {
 
 impl StudioView {
     /// All supported studio views in canonical navigation order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Model3D,
         Self::PlanSheet2D,
+        Self::CivilSheet,
         Self::CostBoq5D,
         Self::Schedule,
         Self::CodeAudit,
@@ -269,6 +272,7 @@ impl StudioView {
         match self {
             Self::Model3D => "3D Model",
             Self::PlanSheet2D => "2D Plan Sheet",
+            Self::CivilSheet => "Civil P&P Sheet",
             Self::CostBoq5D => "5D Cost BOQ",
             Self::Schedule => "Element Schedule",
             Self::CodeAudit => "Code Audit",
@@ -287,6 +291,7 @@ impl StudioView {
         match self {
             Self::Model3D => "model-3d",
             Self::PlanSheet2D => "plan-2d",
+            Self::CivilSheet => "civil-sheet",
             Self::CostBoq5D => "cost-boq",
             Self::Schedule => "schedule",
             Self::CodeAudit => "code-audit",
@@ -1880,6 +1885,107 @@ impl AppState {
         self.set_family_length_param(param_key, current_m + delta_m);
     }
 
+    /// Clones the currently active family type via [`FamilyCatalog::clone_type`], optionally
+    /// evaluates a parametric formula (for example `"height_m * 0.5"` or `"width_m * 1.25"`) via
+    /// [`FamilyCatalog::evaluate_type_formulas`], and activates the newly created type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::InvalidInput`] if `new_name` is empty, the active family/type does not
+    /// exist, or `aecr-pig` rejects the cloned type or formula.
+    pub fn clone_active_family_type(
+        &mut self,
+        new_name: &str,
+        width_formula: Option<&str>,
+    ) -> Result<(String, BTreeMap<String, f64>), AppError> {
+        let trimmed_name = new_name.trim();
+        if trimmed_name.is_empty() {
+            return Err(AppError::InvalidInput(
+                "new family type name cannot be empty".to_owned(),
+            ));
+        }
+
+        let family_id = self.active_family_id.clone();
+        let (source_type_id, new_type_id, target_param) = {
+            let Some(def) = self.family_catalog.family(&family_id) else {
+                return Err(AppError::InvalidInput(format!(
+                    "active family '{family_id}' not found"
+                )));
+            };
+            let resolved_source = if def.types.contains_key(&self.active_family_type_id) {
+                self.active_family_type_id.clone()
+            } else if let Some(first) = def.types.keys().next() {
+                first.clone()
+            } else {
+                return Err(AppError::InvalidInput(format!(
+                    "active family '{family_id}' has no types to clone"
+                )));
+            };
+
+            let mut base_slug: String = trimmed_name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            while base_slug.contains("--") {
+                base_slug = base_slug.replace("--", "-");
+            }
+            let base_slug = base_slug.trim_matches('-').to_owned();
+            let base_slug = if base_slug.is_empty() {
+                format!("{resolved_source}-copy")
+            } else {
+                base_slug
+            };
+            let mut candidate = base_slug.clone();
+            let mut suffix = 2_usize;
+            while def.types.contains_key(&candidate) {
+                candidate = format!("{base_slug}-{suffix}");
+                suffix += 1;
+            }
+
+            let target_param = if def.param_spec("width_m").is_some() {
+                "width_m"
+            } else if def.param_spec("length_m").is_some() {
+                "length_m"
+            } else {
+                "width_m"
+            };
+
+            (resolved_source, candidate, target_param)
+        };
+
+        let overrides = self.family_param_overrides.clone();
+        self.family_catalog
+            .clone_type(
+                &family_id,
+                &source_type_id,
+                &new_type_id,
+                trimmed_name,
+                overrides,
+            )
+            .map_err(|err| AppError::InvalidInput(format!("clone family type error: {err}")))?;
+
+        let mut formulas = BTreeMap::new();
+        if let Some(expr) = width_formula.map(str::trim).filter(|s| !s.is_empty()) {
+            formulas.insert(target_param.to_owned(), expr.to_owned());
+        }
+        let evaluated = self
+            .family_catalog
+            .evaluate_type_formulas(&family_id, &new_type_id, &formulas)
+            .map_err(|err| AppError::InvalidInput(format!("family formula error: {err}")))?;
+
+        self.active_family_type_id = new_type_id.clone();
+        self.family_param_overrides.clear();
+        self.status_message = format!("Cloned family type '{trimmed_name}' ({new_type_id})");
+        self.bump_overlay_revision_pub();
+        Ok((new_type_id, evaluated))
+    }
+
     /// Steps [`Self::placement_offset_mm`] by `delta_mm` millimeters.
     pub fn adjust_placement_offset_mm(&mut self, delta_mm: i32) {
         let next = self
@@ -2609,6 +2715,109 @@ impl AppState {
         Ok(created_ids)
     }
 
+    /// Updates a numeric [`ScriptNodeKind::ConstantNumber`] node in [`Self::script_graph`] and
+    /// triggers immediate [`ScriptEngine::evaluate`] recomputation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::InvalidInput`] if `val` is non-finite, `node_id` is not a numeric
+    /// constant node, or DAG re-evaluation fails.
+    pub fn update_script_node_number(
+        &mut self,
+        node_id: &str,
+        val: f64,
+    ) -> Result<ScriptEvalResult, AppError> {
+        if !val.is_finite() {
+            return Err(AppError::InvalidInput(format!(
+                "script numeric value for '{node_id}' must be finite"
+            )));
+        }
+        let Some(node) = self.script_graph.nodes.iter_mut().find(|n| n.id == node_id) else {
+            return Err(AppError::InvalidInput(format!(
+                "visual script node '{node_id}' not found"
+            )));
+        };
+        match &mut node.kind {
+            ScriptNodeKind::ConstantNumber(num) => *num = val,
+            _ => {
+                return Err(AppError::InvalidInput(format!(
+                    "visual script node '{node_id}' is not a ConstantNumber node"
+                )));
+            }
+        }
+        match self.evaluate_visual_script() {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                self.script_eval = None;
+                self.status_message = format!("Visual Script error: {err}");
+                Err(err)
+            }
+        }
+    }
+
+    /// Updates a [`ScriptNodeKind::Formula`] expression in [`Self::script_graph`] and triggers
+    /// immediate [`ScriptEngine::evaluate`] recomputation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::InvalidInput`] if `node_id` is not a formula node or DAG evaluation fails.
+    pub fn update_script_node_formula(
+        &mut self,
+        node_id: &str,
+        expr: impl Into<String>,
+    ) -> Result<ScriptEvalResult, AppError> {
+        let next_expr = expr.into();
+        let Some(node) = self.script_graph.nodes.iter_mut().find(|n| n.id == node_id) else {
+            return Err(AppError::InvalidInput(format!(
+                "visual script node '{node_id}' not found"
+            )));
+        };
+        match &mut node.kind {
+            ScriptNodeKind::Formula { expr: current } => *current = next_expr,
+            _ => {
+                return Err(AppError::InvalidInput(format!(
+                    "visual script node '{node_id}' is not a Formula node"
+                )));
+            }
+        }
+        match self.evaluate_visual_script() {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                self.script_eval = None;
+                self.status_message = format!("Visual Script formula error: {err}");
+                Err(err)
+            }
+        }
+    }
+
+    /// Moves visual script node `node_id` to `(x, y)` in logical `840 x 560` canvas coordinates,
+    /// clamping inside the stage bounds so Bezier wires and cards stay legible.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::InvalidInput`] if `x` or `y` is non-finite or `node_id` is not found.
+    pub fn move_script_node(
+        &mut self,
+        node_id: &str,
+        x: f64,
+        y: f64,
+    ) -> Result<[f64; 2], AppError> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(AppError::InvalidInput(format!(
+                "script node position for '{node_id}' must be finite"
+            )));
+        }
+        let Some(node) = self.script_graph.nodes.iter_mut().find(|n| n.id == node_id) else {
+            return Err(AppError::InvalidInput(format!(
+                "visual script node '{node_id}' not found"
+            )));
+        };
+        let clamped = [x.clamp(8.0, 660.0), y.clamp(8.0, 440.0)];
+        node.position_xy = clamped;
+        self.bump_overlay_revision();
+        Ok(clamped)
+    }
+
     /// Selects clash `clash_id`, highlights any matching host PIG element, and focuses the camera
     /// on the 3D intersection point.
     pub fn select_and_focus_clash(&mut self, clash_id: &str) -> Result<(), AppError> {
@@ -2698,6 +2907,12 @@ impl AppState {
     /// Evaluates the 2D architectural plan sheet primitives from `self.bus.graph()` via `aecr-draw`.
     pub fn evaluate_plan_sheet(&self) -> Result<EvaluatedSheet, AppError> {
         crate::io::evaluate_plan_sheet(self)
+    }
+
+    /// Evaluates the live Civil Plan-and-Profile production sheet (`C-101`) from `aecr-civil`
+    /// alignment and corridor profile data via [`aecr_draw::build_plan_profile_sheet`].
+    pub fn evaluate_civil_plan_profile_sheet(&self) -> Result<EvaluatedSheet, AppError> {
+        crate::civil_detail::build_meridian_plan_profile_sheet(self.bus.graph().revision().get())
     }
 
     /// Generates a live 2D architectural plan SVG string from `self.bus.graph()` via `aecr-draw`.
@@ -5005,7 +5220,7 @@ fn default_parametric_bay_script() -> ScriptGraph {
             id: "bay_span".to_owned(),
             label: "Bay Span Input".to_owned(),
             kind: ScriptNodeKind::ConstantNumber(6.0),
-            position_xy: [36.0, 96.0],
+            position_xy: [20.0, 206.0],
         })
         .add_node(ScriptNode {
             id: "clear_height".to_owned(),
@@ -5013,7 +5228,7 @@ fn default_parametric_bay_script() -> ScriptGraph {
             kind: ScriptNodeKind::Formula {
                 expr: "span * 0.6".to_owned(),
             },
-            position_xy: [286.0, 272.0],
+            position_xy: [230.0, 326.0],
         })
         .add_node(ScriptNode {
             id: "point_grid".to_owned(),
@@ -5025,7 +5240,7 @@ fn default_parametric_bay_script() -> ScriptGraph {
                 dy_m: 6.0,
                 z_m: 0.0,
             },
-            position_xy: [286.0, 62.0],
+            position_xy: [230.0, 62.0],
         })
         .add_node(ScriptNode {
             id: "column_array".to_owned(),
@@ -5036,7 +5251,7 @@ fn default_parametric_bay_script() -> ScriptGraph {
                 height_m: 3.6,
                 category: "CanopyColumn".to_owned(),
             },
-            position_xy: [558.0, 56.0],
+            position_xy: [444.0, 54.0],
         })
         .add_node(ScriptNode {
             id: "beam_span".to_owned(),
@@ -5046,13 +5261,13 @@ fn default_parametric_bay_script() -> ScriptGraph {
                 depth_m: 0.50,
                 category: "CanopyBeam".to_owned(),
             },
-            position_xy: [558.0, 268.0],
+            position_xy: [444.0, 316.0],
         })
         .add_node(ScriptNode {
             id: "collect_bay".to_owned(),
             label: "Collect Bay Elements".to_owned(),
             kind: ScriptNodeKind::Collect,
-            position_xy: [824.0, 162.0],
+            position_xy: [654.0, 190.0],
         })
         .add_edge(ScriptEdge {
             from_node: "bay_span".to_owned(),
@@ -6116,6 +6331,99 @@ mod tests {
         assert_eq!(state.primary_selected(), Some(NodeId(14)));
         assert_eq!(state.hovered_id, None);
         assert_eq!(state.authoring.active_tool, AuthoringTool::Select);
+        Ok(())
+    }
+
+    #[test]
+    fn civil_plan_profile_sheet_builds_live_primitives_from_aecr_draw() -> Result<(), AppError> {
+        let state = AppState::with_demo_scene()?;
+        let sheet = state.evaluate_civil_plan_profile_sheet()?;
+        assert!((sheet.width_mm - 420.0).abs() < 1e-6);
+        assert!((sheet.height_mm - 297.0).abs() < 1e-6);
+        assert_eq!(sheet.title_block.drawing_no, "C-101");
+        assert!(sheet.primitives.len() > 40);
+
+        let has_plan_title = sheet.primitives.iter().any(|p| {
+            matches!(
+                p,
+                aecr_draw::SheetPrimitive::Text { content, .. } if content.contains("PLAN VIEW")
+            )
+        });
+        let has_profile_title = sheet.primitives.iter().any(|p| {
+            matches!(
+                p,
+                aecr_draw::SheetPrimitive::Text { content, .. } if content.contains("PROFILE")
+            )
+        });
+        assert!(has_plan_title, "expected PLAN VIEW header primitive");
+        assert!(has_profile_title, "expected PROFILE header primitive");
+
+        let svg = crate::io::compile_civil_plan_profile_bytes(
+            &state,
+            crate::io::CivilSheetExportFormat::Svg,
+        )?;
+        let pdf = crate::io::compile_civil_plan_profile_bytes(
+            &state,
+            crate::io::CivilSheetExportFormat::Pdf,
+        )?;
+        let dxf = crate::io::compile_civil_plan_profile_bytes(
+            &state,
+            crate::io::CivilSheetExportFormat::DxfR2018,
+        )?;
+        assert!(String::from_utf8_lossy(&svg).contains("<svg"));
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert!(String::from_utf8_lossy(&dxf).contains("AC1032"));
+        Ok(())
+    }
+
+    #[test]
+    fn visual_script_parameter_edit_recomputes_dag_and_node_position() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let res1 = state.update_script_node_number("bay_span", 8.0)?;
+        let h1 = res1
+            .outputs
+            .get("clear_height")
+            .ok_or_else(|| AppError::InvalidInput("missing clear_height output".to_owned()))?;
+        assert_eq!(*h1, aecr::script::ScriptValue::Number(4.8));
+
+        let res2 = state.update_script_node_formula("clear_height", "span * 0.5 + 1.0")?;
+        let h2 = res2
+            .outputs
+            .get("clear_height")
+            .ok_or_else(|| AppError::InvalidInput("missing clear_height output".to_owned()))?;
+        assert_eq!(*h2, aecr::script::ScriptValue::Number(5.0));
+
+        let moved = state.move_script_node("bay_span", 112.0, 184.0)?;
+        assert_eq!(moved, [112.0, 184.0]);
+        let node = state
+            .script_graph
+            .nodes
+            .iter()
+            .find(|n| n.id == "bay_span")
+            .ok_or_else(|| AppError::InvalidInput("missing bay_span node".to_owned()))?;
+        assert_eq!(node.position_xy, [112.0, 184.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn clone_active_family_type_evaluates_formulas_via_aecr_pig() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        state.select_library_family("door-single-flush", "900x2100");
+        let (new_type_id, evaluated) =
+            state.clone_active_family_type("Wide Access 1200", Some("height_m * 0.5 + 0.15"))?;
+        assert_eq!(state.active_family_type_id, new_type_id);
+        let width = evaluated
+            .get("width_m")
+            .copied()
+            .ok_or_else(|| AppError::InvalidInput("missing evaluated width_m".to_owned()))?;
+        assert!((width - 1.20).abs() < 1e-6, "expected 1.20 m, got {width}");
+
+        let effective = state.effective_active_family_params();
+        let eff_w = effective
+            .get("width_m")
+            .and_then(aecr_pig::FamilyParamValue::as_length_m)
+            .ok_or_else(|| AppError::InvalidInput("missing effective width_m".to_owned()))?;
+        assert!((eff_w - 1.20).abs() < 1e-6);
         Ok(())
     }
 }

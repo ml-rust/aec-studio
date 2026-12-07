@@ -522,6 +522,7 @@ fn parse_studio_view(raw: &str) -> Option<StudioView> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "3d" | "model-3d" => Some(StudioView::Model3D),
         "2d" | "plan-2d" => Some(StudioView::PlanSheet2D),
+        "civil-sheet" | "civil-pp" | "plan-profile" => Some(StudioView::CivilSheet),
         "boq" | "cost-boq" => Some(StudioView::CostBoq5D),
         "schedule" | "element-schedule" => Some(StudioView::Schedule),
         "audit" | "code-audit" => Some(StudioView::CodeAudit),

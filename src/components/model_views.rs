@@ -25,9 +25,10 @@ use crate::components::icons::{IconPlay, IconRedo, IconUndo};
 use crate::components::viewport::Viewport;
 use crate::dxf_underlay::DxfUnderlay;
 use crate::io::{
-    SheetExportFormat, compile_pavilion_bbs, export_bbs_csv, export_bcf3_file, export_boq_csv,
-    export_boq_xlsx, export_dossier_pdf, export_saf_file, export_sheet_file, export_sld_svg_file,
-    export_with_dialog_status, pavilion_duct_summary,
+    CivilSheetExportFormat, SheetExportFormat, compile_pavilion_bbs, export_bbs_csv,
+    export_bcf3_file, export_boq_csv, export_boq_xlsx, export_civil_sheet_file, export_dossier_pdf,
+    export_saf_file, export_sheet_file, export_sld_svg_file, export_with_dialog_status,
+    pavilion_duct_summary,
 };
 use crate::state::{AppState, ScheduleField, StudioView, ThemeMode, resolve_active_plan_level};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -391,6 +392,139 @@ pub fn PlanSheet2DView() -> Element {
                         }
                     } else {
                         div { class: "empty-hint", "No 2D plan geometry available." }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Full-canvas Civil Plan-and-Profile production sheet view (`C-101`) rendered live via
+/// `aecr_draw::build_plan_profile_sheet` from `aecr-civil` alignment and corridor data.
+#[component]
+pub fn CivilSheetView() -> Element {
+    let state = use_context::<Signal<AppState>>();
+
+    let (evaluated_sheet, rev, corridor_len_m, station_count, cut_m3, fill_m3) = {
+        let app = state.read();
+        let summary = crate::civil_detail::meridian_civil_site()
+            .ok()
+            .map(crate::civil_detail::CivilSiteReport::summary);
+        (
+            app.evaluate_civil_plan_profile_sheet().ok(),
+            app.bus.graph().revision().get(),
+            summary.as_ref().map_or(50.0, |s| s.corridor_length_m),
+            summary.as_ref().map_or(0, |s| s.corridor_stations),
+            summary.as_ref().map_or(0.0, |s| s.corridor_cut_m3),
+            summary.as_ref().map_or(0.0, |s| s.corridor_fill_m3),
+        )
+    };
+
+    let run_export = move |format: CivilSheetExportFormat,
+                           ext: &'static str,
+                           filter_label: &'static str,
+                           label: &'static str| {
+        let default_name = format!("aecr_civil_c101.{ext}");
+        export_with_dialog(
+            state,
+            &default_name,
+            filter_label,
+            &[ext],
+            label,
+            label,
+            |app, path| export_civil_sheet_file(app, path, format),
+        );
+    };
+
+    rsx! {
+        div { class: "studio-view-canvas",
+            div { class: "view-header-bar",
+                div { class: "view-title-block",
+                    h2 { class: "view-title", "Civil Plan & Profile Sheet" }
+                    span { class: "view-subtitle tabular-nums",
+                        "Sheet C-101 · Access Road CL-01 · {corridor_len_m:.1} m · {station_count} stations · Cut {cut_m3:.1} m³ / Fill {fill_m3:.1} m³ · Rev R{rev}"
+                    }
+                }
+                div { class: "view-actions",
+                    button {
+                        class: "btn",
+                        onclick: move |_| {
+                            run_export(CivilSheetExportFormat::Pdf, "pdf", "PDF Document", "PDF")
+                        },
+                        "Export PDF"
+                    }
+                    button {
+                        class: "btn",
+                        onclick: move |_| {
+                            run_export(
+                                CivilSheetExportFormat::DxfR2018,
+                                "dxf",
+                                "AutoCAD DXF R2018",
+                                "DXF R2018",
+                            )
+                        },
+                        "Export DXF R2018"
+                    }
+                    button {
+                        class: "btn btn-active",
+                        onclick: move |_| {
+                            run_export(CivilSheetExportFormat::Svg, "svg", "SVG Drawing", "SVG")
+                        },
+                        "Export SVG"
+                    }
+                }
+            }
+
+            div { class: "studio-card plan-sheet-frame",
+                div { class: "plan-sheet-meta",
+                    span { class: "pill-badge badge-accent", "C-101" }
+                    span { class: "field-value-mono", "ACCESS ROAD PLAN & PROFILE" }
+                    span { class: "field-label", "ISO A3 Landscape · H 1:200 · V 10x · EG/PG Profile + 4-Row Data Band" }
+                }
+                div { class: "plan-svg-stage",
+                    if let Some(sheet) = evaluated_sheet {
+                        {
+                            let w = sheet.width_mm;
+                            let h = sheet.height_mm;
+                            let view_box = format!("0 0 {w:.2} {h:.2}");
+                            let mut vector_prims = Vec::new();
+                            let mut text_prims = Vec::new();
+                            for prim in sheet.primitives {
+                                if matches!(prim, SheetPrimitive::Text { .. }) {
+                                    text_prims.push(prim);
+                                } else {
+                                    vector_prims.push(prim);
+                                }
+                            }
+                            rsx! {
+                                div { class: "sheet-canvas-wrap",
+                                    svg {
+                                        class: "sheet-svg",
+                                        width: "900",
+                                        height: "636",
+                                        view_box: "{view_box}",
+                                        fill: "none",
+                                        rect {
+                                            x: "0",
+                                            y: "0",
+                                            width: "{w:.2}",
+                                            height: "{h:.2}",
+                                            fill: "#ffffff",
+                                            stroke: "#cbd5e1",
+                                            stroke_width: "0.4",
+                                        }
+                                        for (idx, prim) in vector_prims.into_iter().enumerate() {
+                                            {render_sheet_primitive(idx, prim, h)}
+                                        }
+                                    }
+                                    for (idx, prim) in text_prims.into_iter().enumerate() {
+                                        {render_civil_sheet_text_overlay(idx, prim, w, h)}
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        div { class: "empty-hint", "No civil plan-and-profile geometry available." }
                     }
                 }
             }
@@ -1814,6 +1948,46 @@ fn render_sheet_text_overlay(
     rsx! {
         span {
             key: "txt-{idx}",
+            class: "sheet-text-label",
+            style: "{inline_style}",
+            "{content}"
+        }
+    }
+}
+
+fn render_civil_sheet_text_overlay(
+    idx: usize,
+    prim: SheetPrimitive,
+    sheet_width_mm: f64,
+    sheet_height_mm: f64,
+) -> Element {
+    let SheetPrimitive::Text {
+        pos,
+        height_mm,
+        content,
+        layer,
+        align,
+    } = prim
+    else {
+        return rsx! {};
+    };
+    let style = layer.style();
+    let hex = rgb_hex(style.rgb);
+    let left_pct = (pos[0] / sheet_width_mm) * 100.0;
+    let top_pct = ((sheet_height_mm - pos[1]) / sheet_height_mm) * 100.0;
+    let px_per_mm = 636.0 / sheet_height_mm;
+    let font_px = (height_mm * px_per_mm * 1.05).clamp(6.8, 15.0);
+    let translate_x = match align {
+        TextAlign::Left => "0%",
+        TextAlign::Center => "-50%",
+        TextAlign::Right => "-100%",
+    };
+    let inline_style = format!(
+        "left: {left_pct:.3}%; top: {top_pct:.3}%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: {font_px:.1}px; color: {hex}; transform: translate({translate_x}, -72%);"
+    );
+    rsx! {
+        span {
+            key: "ctxt-{idx}",
             class: "sheet-text-label",
             style: "{inline_style}",
             "{content}"
@@ -3662,7 +3836,7 @@ pub fn ScheduleView() -> Element {
                 }
                 div { class: "kpi-card",
                     span { class: "kpi-label", "Merkle Root" }
-                    span { class: "kpi-value kpi-value-accent tabular-nums", "{root_hash_short}" }
+                    span { class: "kpi-value kpi-value-accent kpi-value-mono tabular-nums", "{root_hash_short}" }
                     span { class: "kpi-meta", "Deterministic graph hash" }
                 }
             }
@@ -4365,18 +4539,28 @@ pub fn TimeLinerView() -> Element {
     }
 }
 
+#[derive(Clone, PartialEq)]
+enum VisualNodeEditable {
+    None,
+    Number(f64),
+    Formula(String),
+}
+
 struct VisualNodeCardVm {
     id: String,
     label: String,
     category_tag: &'static str,
     header_class: &'static str,
     accent_hex: &'static str,
+    raw_x: f64,
+    raw_y: f64,
     x: f64,
     y: f64,
     w: f64,
     h: f64,
     inputs: Vec<&'static str>,
     params: Vec<(String, String)>,
+    editable: VisualNodeEditable,
     output_summary: String,
 }
 
@@ -4580,6 +4764,9 @@ fn script_node_meta(kind: &ScriptNodeKind) -> ScriptNodeMeta {
 pub fn VisualScriptView() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let mut dragging = use_signal(|| Option::<(String, f64, f64, f64, f64)>::None);
+    let mut num_draft = use_signal(|| Option::<(String, String)>::None);
+    let mut formula_draft = use_signal(|| Option::<(String, String)>::None);
 
     let (
         node_count,
@@ -4609,18 +4796,31 @@ pub fn VisualScriptView() -> Element {
 
         for (idx, node) in graph.nodes.iter().enumerate() {
             let meta = script_node_meta(&node.kind);
-            let (x, y, w, h) = match node.id.as_str() {
-                "bay_span" => (20.0, 206.0, 174.0, 114.0),
-                "point_grid" => (230.0, 62.0, 178.0, 152.0),
-                "clear_height" => (230.0, 326.0, 178.0, 126.0),
-                "column_array" => (444.0, 54.0, 178.0, 160.0),
-                "beam_span" => (444.0, 316.0, 178.0, 146.0),
-                "collect_bay" => (654.0, 190.0, 168.0, 134.0),
-                _ => {
-                    let col = (idx % 4) as f64;
-                    let row = (idx / 4) as f64;
-                    (24.0 + col * 204.0, 48.0 + row * 190.0, 174.0, 136.0)
+            let (w, h) = match node.id.as_str() {
+                "bay_span" => (174.0, 114.0),
+                "point_grid" => (178.0, 152.0),
+                "clear_height" => (178.0, 126.0),
+                "column_array" => (178.0, 160.0),
+                "beam_span" => (178.0, 146.0),
+                "collect_bay" => (168.0, 134.0),
+                _ => (174.0, 136.0),
+            };
+            let (x, y) = if node.position_xy[0].is_finite()
+                && node.position_xy[1].is_finite()
+                && (node.position_xy[0] > 0.0 || node.position_xy[1] > 0.0)
+            {
+                (node.position_xy[0], node.position_xy[1])
+            } else {
+                let col = (idx % 4) as f64;
+                let row = (idx / 4) as f64;
+                (24.0 + col * 204.0, 48.0 + row * 190.0)
+            };
+            let (editable, params) = match &node.kind {
+                ScriptNodeKind::ConstantNumber(v) => (VisualNodeEditable::Number(*v), Vec::new()),
+                ScriptNodeKind::Formula { expr } => {
+                    (VisualNodeEditable::Formula(expr.clone()), Vec::new())
                 }
+                _ => (VisualNodeEditable::None, meta.params),
             };
             let out_summary = eval
                 .and_then(|res| res.outputs.get(&node.id))
@@ -4643,12 +4843,15 @@ pub fn VisualScriptView() -> Element {
                 category_tag: meta.category_tag,
                 header_class: meta.header_class,
                 accent_hex: meta.accent_hex,
+                raw_x: x,
+                raw_y: y,
                 x: x / canvas_w * 100.0,
                 y: y / canvas_h * 100.0,
                 w: w / canvas_w * 100.0,
                 h: h / canvas_h * 100.0,
                 inputs: meta.inputs,
-                params: meta.params,
+                params,
+                editable,
                 output_summary: out_summary,
             });
         }
@@ -4789,7 +4992,7 @@ pub fn VisualScriptView() -> Element {
                 }
                 div { class: "vscript-topbar-actions",
                     button {
-                        class: "btn-secondary vscript-action-btn",
+                        class: "btn-sm vscript-action-btn",
                         onclick: move |_| {
                             let mut app = state.write();
                             if let Err(err) = app.evaluate_visual_script() {
@@ -4801,7 +5004,7 @@ pub fn VisualScriptView() -> Element {
                         span { "Evaluate" }
                     }
                     button {
-                        class: "btn-primary vscript-action-btn",
+                        class: "btn-sm btn-active vscript-action-btn",
                         onclick: move |_| {
                             let mut app = state.write();
                             if let Err(err) = app.apply_visual_script_to_model() {
@@ -4839,7 +5042,27 @@ pub fn VisualScriptView() -> Element {
                         }
                     }
 
-                    div { class: "vscript-stage",
+                    div {
+                        class: "vscript-stage",
+                        onmousemove: move |evt| {
+                            let active_drag = dragging.read().clone();
+                            if let Some((nid, sx, sy, ox, oy)) = active_drag {
+                                let c = evt.client_coordinates();
+                                let _ = state
+                                    .write()
+                                    .move_script_node(&nid, ox + (c.x - sx), oy + (c.y - sy));
+                            }
+                        },
+                        onmouseup: move |_| {
+                            if dragging.read().is_some() {
+                                dragging.set(None);
+                            }
+                        },
+                        onmouseleave: move |_| {
+                            if dragging.read().is_some() {
+                                dragging.set(None);
+                            }
+                        },
                         // SVG Grid + Cubic Bezier Wires Layer (`840 x 560` logical space).
                         svg {
                             class: "vscript-svg-layer",
@@ -4914,12 +5137,28 @@ pub fn VisualScriptView() -> Element {
                                     card.x, card.y, card.w, card.h
                                 );
                                 let out_dot_style = format!("background: {};", card.accent_hex);
+                                let drag_id = card.id.clone();
+                                let drag_x = card.raw_x;
+                                let drag_y = card.raw_y;
+                                let edit_id = card.id.clone();
+                                let editable = card.editable;
                                 rsx! {
                                     div {
                                         key: "{card.id}",
                                         class: "vscript-node",
                                         style: "{card_style}",
-                                        div { class: "vscript-node-header {card.header_class}",
+                                        div {
+                                            class: "vscript-node-header {card.header_class}",
+                                            onmousedown: move |evt| {
+                                                let c = evt.client_coordinates();
+                                                dragging.set(Some((
+                                                    drag_id.clone(),
+                                                    c.x,
+                                                    c.y,
+                                                    drag_x,
+                                                    drag_y,
+                                                )));
+                                            },
                                             span { class: "vscript-node-cat", "{card.category_tag}" }
                                             span { class: "vscript-node-title", "{card.label}" }
                                         }
@@ -4930,6 +5169,82 @@ pub fn VisualScriptView() -> Element {
                                                         span { class: "vscript-port-chip", "▸ {port}" }
                                                     }
                                                 }
+                                            }
+                                            match editable {
+                                                VisualNodeEditable::Number(val) => {
+                                                    let display_val = num_draft
+                                                        .read()
+                                                        .as_ref()
+                                                        .filter(|(id, _)| id == &edit_id)
+                                                        .map_or_else(
+                                                            || format!("{val:.2}"),
+                                                            |(_, txt)| txt.clone(),
+                                                        );
+                                                    let nid_in = edit_id.clone();
+                                                    let nid_blur = edit_id.clone();
+                                                    rsx! {
+                                                        div { class: "vscript-param-row",
+                                                            span { class: "vscript-param-key", "value" }
+                                                            input {
+                                                                class: "vscript-inline-input tabular-nums",
+                                                                r#type: "text",
+                                                                value: "{display_val}",
+                                                                onfocusin: move |_| state.write().set_text_input_focused(true),
+                                                                onfocusout: move |_| {
+                                                                    state.write().set_text_input_focused(false);
+                                                                    if num_draft.read().as_ref().is_some_and(|(id, _)| id == &nid_blur) {
+                                                                        num_draft.set(None);
+                                                                    }
+                                                                },
+                                                                oninput: move |evt| {
+                                                                    let raw = evt.value();
+                                                                    num_draft.set(Some((nid_in.clone(), raw.clone())));
+                                                                    if let Ok(parsed) = raw.trim().parse::<f64>()
+                                                                        && parsed.is_finite()
+                                                                    {
+                                                                        let mut app = state.write();
+                                                                        let _ = app.update_script_node_number(&nid_in, parsed);
+                                                                        sync_bridge(&bridge.read(), &app);
+                                                                    }
+                                                                },
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                VisualNodeEditable::Formula(expr) => {
+                                                    let display_expr = formula_draft
+                                                        .read()
+                                                        .as_ref()
+                                                        .filter(|(id, _)| id == &edit_id)
+                                                        .map_or(expr, |(_, txt)| txt.clone());
+                                                    let nid_in = edit_id.clone();
+                                                    let nid_blur = edit_id.clone();
+                                                    rsx! {
+                                                        div { class: "vscript-param-row",
+                                                            span { class: "vscript-param-key", "expr" }
+                                                            input {
+                                                                class: "vscript-inline-input vscript-inline-formula",
+                                                                r#type: "text",
+                                                                value: "{display_expr}",
+                                                                onfocusin: move |_| state.write().set_text_input_focused(true),
+                                                                onfocusout: move |_| {
+                                                                    state.write().set_text_input_focused(false);
+                                                                    if formula_draft.read().as_ref().is_some_and(|(id, _)| id == &nid_blur) {
+                                                                        formula_draft.set(None);
+                                                                    }
+                                                                },
+                                                                oninput: move |evt| {
+                                                                    let raw = evt.value();
+                                                                    formula_draft.set(Some((nid_in.clone(), raw.clone())));
+                                                                    let mut app = state.write();
+                                                                    let _ = app.update_script_node_formula(&nid_in, raw);
+                                                                    sync_bridge(&bridge.read(), &app);
+                                                                },
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                VisualNodeEditable::None => rsx! {},
                                             }
                                             for (k, v) in card.params {
                                                 div { class: "vscript-param-row",

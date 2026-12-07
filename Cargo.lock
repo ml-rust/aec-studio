@@ -141,9 +141,9 @@ dependencies = [
 
 [[package]]
 name = "aecr"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "154e9762255efa67899f5381b50f8261e5479df25460706b3ba8e9dd3a964857"
+checksum = "5a415dcad7509e6b02d5b5190112934f6ca6149a9ae89d3ef16bf153658090b0"
 dependencies = [
  "aecr-ai",
  "aecr-arch",
@@ -164,13 +164,14 @@ dependencies = [
  "serde_json",
  "sonic-rs",
  "thiserror 2.0.21",
+ "zerompk",
 ]
 
 [[package]]
 name = "aecr-ai"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a47f42fd29000c31cedad99cf209180627f4595d60996bc826c51a8c742f873b"
+checksum = "f11613ddc739c14d3f9100f07b269d0f2a36ecedb6f8c2b5b17d9381a6798239"
 dependencies = [
  "aecr-codes",
  "aecr-cost",
@@ -183,9 +184,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-arch"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e56671438b342124f29c2bca80f7fe9a3b96fa417aa8ba5e2e78c52ecd6a6fd2"
+checksum = "58194034a95d8696e4d681c938a19a9c3d75fca356c2669e40377368a97b3d1a"
 dependencies = [
  "aecr-codes",
  "aecr-cost",
@@ -198,9 +199,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-civil"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4bea9d8576231a4d4bfc7115987ceee082cda68cc9c04d30084674df819e2b"
+checksum = "3e0c04c16618b709bc9e98dd5776065f7737a591eca0c6796aa16349daf7c493"
 dependencies = [
  "aecr-cost",
  "aecr-pig",
@@ -215,9 +216,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-codes"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3554f21dd18d21964cdc3d7eca17d9d57aae5375f96714dd6fb2af1f3e0fa88"
+checksum = "03c3fe6c75d5c47068dd0b88acb30ae98667353318d1d6e1c3285e8f555200ae"
 dependencies = [
  "aecr-pig",
  "serde",
@@ -227,9 +228,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-cost"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcca2c0490e4c13cf05e11e37d0e248184fa52bd41f5d4b6a6060bb4523cba4d"
+checksum = "33016cad41520a540e2761362e0e362e6d51200cb56b56523b7a5feefa25a567"
 dependencies = [
  "aecr-pig",
  "serde",
@@ -239,9 +240,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-draw"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35668c48b4bc0d2179ec375f8f23723fa7b0ef7cbc5c933d2d9b7614d7326eff"
+checksum = "56576eda7308dd52d442548231fa7ef3252768ef13447efeea6366cfde6b9288"
 dependencies = [
  "aecr-arch",
  "aecr-pig",
@@ -253,9 +254,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-pig"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89c8f0cda87de37a5e72975e19785b4e46fbd1ee84fa205f0060184e1dfdfbb2"
+checksum = "00da4aaeef4b6eca135ba1dbc25f49290a9d1bf4ac342b0005eb5c229bf614f5"
 dependencies = [
  "cadr",
  "electr",
@@ -274,9 +275,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-sync"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fc018f359ca313e0ffec72f046fdd85f03be5434ef7a62ca3687683338f3f13"
+checksum = "56709cbffb083b575b25d8e075555d2c456f83bf3a7a068566566151d989ca02"
 dependencies = [
  "aecr-pig",
  "axum",
@@ -289,9 +290,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-view"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17f685e97c9003702f3d7a6a8c816ec835b62013a008fe29c5c6d825b0c28f38"
+checksum = "0eb8ba13b07eea7732c44383c596590d8ce3a256e662eb00999fdbdca43b4644"
 dependencies = [
  "aecr-ai",
  "aecr-pig",
@@ -938,33 +939,36 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cadr"
-version = "0.3.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbd68e37f2aa7752bac8584ca9f96a20c942d7b5758cd2201e2cc93ee89aa1c6"
+checksum = "7a0a3967c1ffee5ade79edb52f346c3d7d2ef441da164077a42b55a87bd896ec"
 dependencies = [
  "cadr-brep",
  "cadr-constraints",
  "cadr-hlr",
+ "cadr-mesh",
  "cadr-nurbs",
  "cadr-predicates",
+ "cadr-subd",
 ]
 
 [[package]]
 name = "cadr-brep"
-version = "0.3.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41db90d58015f855911572014e6435583f62989efe6555f6b318754c517c47d8"
+checksum = "0e3ff9f055d5c12b2e45101f773b7ea0994c33f08db79d681eb464c691f973cf"
 dependencies = [
  "cadr-nurbs",
  "cadr-predicates",
+ "rayon",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "cadr-constraints"
-version = "0.3.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2adb044121cd92049474fc1b71cd729db52e5b2edd6fd24125a658457e6968f"
+checksum = "f9d976700ecaa34723ba01722cc436d6fd3068d5ad572ac95ba00726606187c2"
 dependencies = [
  "numr",
  "thiserror 2.0.21",
@@ -972,20 +976,33 @@ dependencies = [
 
 [[package]]
 name = "cadr-hlr"
-version = "0.3.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9ac276619aab45a4b23071633661fe088dfbb58cd85743adb5eec8d0985c798"
+checksum = "4e2775f741f79adef94bc11733b564674222cfaa7cad85de262d321728d056e2"
 dependencies = [
  "cadr-brep",
+ "cadr-nurbs",
+ "cadr-predicates",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cadr-mesh"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8afac40f27b458317edcc0d5bac7d4ebc5b3aad55996fe8eef994b970bffc94e"
+dependencies = [
+ "cadr-brep",
+ "cadr-nurbs",
  "cadr-predicates",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "cadr-nurbs"
-version = "0.3.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0732727d957727ea893df6813904bd68f1885f8d144ca03a1703d117b3dbce5"
+checksum = "2c988c47c5fc2f47c0894ee161a8eb997f169cd3cba71ae57acd155f4abc6389"
 dependencies = [
  "numr",
  "thiserror 2.0.21",
@@ -993,10 +1010,21 @@ dependencies = [
 
 [[package]]
 name = "cadr-predicates"
-version = "0.3.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b1be416e626a777a7f96a48c163db5708ef85c94e108bbea82449493f5ea4e1"
+checksum = "53f4ae33c63fa8ab97bb08ff6dabfc098c0eb05e0335c4a40591f2cb7442f461"
 dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cadr-subd"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a67bb90d128c672f02b937301c3758ea52c363ad5e1c60948fc3578ac5597c8"
+dependencies = [
+ "cadr-brep",
+ "cadr-nurbs",
  "thiserror 2.0.21",
 ]
 
@@ -2584,9 +2612,9 @@ dependencies = [
 
 [[package]]
 name = "hydr"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bcf489526a54fe2a5668c7b32a9b031555662aa329a16e9771f0a51ebe7b757"
+checksum = "d6baba7da24fcefa7f03f99f410b49ac6b4792ba8793cd93936037ba2443b1e4"
 dependencies = [
  "hydr-channel",
  "hydr-core",
@@ -2603,9 +2631,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-channel"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41528759790d20b2e13cc7aac401bc95fd833b97a473fa613ff793059b502866"
+checksum = "5efe8440b2c74309c298a316b70143335e5a54526ae837cb2662f96ac66bb83a"
 dependencies = [
  "hydr-core",
  "numr",
@@ -2614,9 +2642,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-core"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64d8f04ef4bf1462ea49e60dc3ce442cc9641dee91ab18d9666e48865a01c742"
+checksum = "a69f37e85f880a86bf78aeb42f06d3ad328f4fa9c437372fe1a07f558784be93"
 dependencies = [
  "numr",
  "solvr",
@@ -2624,9 +2652,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-coupling"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92861a4b4d6d0d6e61bd9b9743cd62fecee2868f284b78707303fcb2a7717547"
+checksum = "f4f273dcfb09e9553e566e1cad649fa77b1248449dda07eaec7ab286cf0921ac"
 dependencies = [
  "hydr-channel",
  "hydr-core",
@@ -2642,9 +2670,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-drainage"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37ef7721ed2483120425d8c8d8f07f457aafa2ddf6233e45fdd4c188f2a64590"
+checksum = "98d2ee6073bcd99367bbe0fec0b9a9f913b64270fdfc1fd95a997a07be6c9351"
 dependencies = [
  "hydr-core",
  "sha2",
@@ -2652,9 +2680,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-runoff"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a12bc868cf1c21a828ef3cece3a546c9655ebb73b6684b74c14537896ea83bd"
+checksum = "714b23df408319874b6ae1e0cad711fc9283eeceb65c884aa103655067999a5c"
 dependencies = [
  "hydr-core",
  "hydr-soil",
@@ -2664,9 +2692,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-soil"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "325833c418a3bffc3bd5c950804ceb3c548665eb71ddc75606cc67ac110bbcbd"
+checksum = "59842f35e614010640562ffa88b296800c8fcc2b3cdf57a9f7afa91a0ea32c8b"
 dependencies = [
  "hydr-core",
  "numr",
@@ -2675,9 +2703,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-solver"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c31de70bed8bf122d4e878ca6e93f66df2267e229009e4f678a18f5b86bcdd8f"
+checksum = "cb17115f90c38f1ec8c205d918246bc1e9e7ae3c29691b2ae40446aca80a64c1"
 dependencies = [
  "hydr-core",
  "hydr-soil",
@@ -2688,9 +2716,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-storage"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6840ac64a6802e61a438968268562216d1a97b9a13664986ee2ac6e2c701075a"
+checksum = "bd538f01a6189b85ab2e49ae81f985b2ba8064e34f56b81f4fd70dba4f4a7553"
 dependencies = [
  "hydr-core",
  "numr",
@@ -2699,9 +2727,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-structures"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a92260ed0fa4ba53df74db41d27007cca6a5e1cf691d0d1aba5baf5bb96c01d7"
+checksum = "9c78c644cc3da2509978d51b8b7975f3d5713c5cac287792158f1303c5211471"
 dependencies = [
  "hydr-core",
  "numr",

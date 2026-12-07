@@ -180,6 +180,14 @@ pub fn Sidebar() -> Element {
                                     span { "S-101 Framing Plan" }
                                 }
                             }
+                            button {
+                                class: nav_item_class(active_view == StudioView::CivilSheet),
+                                onclick: move |_| select_view(StudioView::CivilSheet),
+                                span { class: "nav-item-main",
+                                    IconLayers {}
+                                    span { "Civil P&P Sheet" }
+                                }
+                            }
                         }
 
                         div { class: "rail-section",

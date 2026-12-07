@@ -189,18 +189,25 @@ pub fn AiPanel() -> Element {
                             _ => "N/A".to_owned(),
                         };
                         let diff_summary = format!(
-                            "+{} / ~{} / -{} nodes · Cost delta: {} · Status: {:?}",
+                            "+{} / ~{} / -{} nodes · Cost delta: {}",
                             group.added_nodes.len(),
                             group.modified_nodes.len(),
                             group.removed_nodes.len(),
-                            cost_label,
-                            group.status
+                            cost_label
                         );
+                        let (status_badge_cls, status_text) = match group.status {
+                            DiffReviewStatus::Pending => ("pill-badge badge-warning", "Pending"),
+                            DiffReviewStatus::Accepted => ("pill-badge badge-success", "Accepted"),
+                            DiffReviewStatus::Rejected => ("pill-badge badge-danger", "Rejected"),
+                        };
                         rsx! {
                             div { key: "{gid}", class: "diff-card",
-                                div {
-                                    strong { "#{gid} {group.label}" }
-                                    div { class: "inspector-field-label", "{diff_summary}" }
+                                div { class: "diff-card-meta",
+                                    div { class: "diff-card-title-row",
+                                        strong { "#{gid} {group.label}" }
+                                        span { class: "{status_badge_cls}", "{status_text}" }
+                                    }
+                                    div { class: "inspector-field-label tabular-nums", "{diff_summary}" }
                                 }
                                 div { class: "toolbar-group",
                                     button {

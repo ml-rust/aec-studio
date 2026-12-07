@@ -162,6 +162,14 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         action: PaletteAction::Navigate(StudioView::PlanSheet2D),
     },
     PaletteEntry {
+        id: "nav-civil-sheet",
+        category: PaletteCategory::Navigation,
+        label: "Open Civil Plan & Profile Sheet",
+        shortcut: None,
+        icon: PaletteIcon::Layers,
+        action: PaletteAction::Navigate(StudioView::CivilSheet),
+    },
+    PaletteEntry {
         id: "nav-5d-boq",
         category: PaletteCategory::Navigation,
         label: "5D Cost BOQ",
@@ -846,7 +854,12 @@ mod tests {
 
     #[test]
     fn palette_entries_cover_all_commands() {
-        assert_eq!(PALETTE_ENTRIES.len(), 44);
+        assert_eq!(PALETTE_ENTRIES.len(), 45);
+        assert!(
+            PALETTE_ENTRIES
+                .iter()
+                .any(|e| e.label == "Open Civil Plan & Profile Sheet")
+        );
         assert!(
             PALETTE_ENTRIES
                 .iter()

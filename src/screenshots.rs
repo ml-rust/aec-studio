@@ -106,11 +106,11 @@ impl ScreenshotSpec {
     }
 }
 
-/// Returns the two-part 21-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
-/// themes at `1440 x 900` (`42 PNGs` total).
+/// Returns the two-part 22-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
+/// themes at `1440 x 900` (`44 PNGs` total).
 #[must_use]
 pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
-    let mut shots = Vec::with_capacity(42);
+    let mut shots = Vec::with_capacity(44);
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
         // Part 1 (Hero — 6 shots)
         let mut beam = ScreenshotSpec::new(
@@ -353,6 +353,17 @@ pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
         visual_script.browser_tab = BrowserTab::Views;
         visual_script.selected_name = None;
         shots.push(visual_script);
+
+        let mut civil_sheet = ScreenshotSpec::new(
+            "studio-civil-sheet",
+            StudioView::CivilSheet,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        civil_sheet.browser_tab = BrowserTab::Views;
+        civil_sheet.selected_name = None;
+        shots.push(civil_sheet);
     }
     shots
 }
@@ -509,18 +520,19 @@ mod tests {
     #[test]
     fn default_studio_shots_covers_eighteen_views_in_both_themes() {
         let shots = default_studio_shots();
-        assert_eq!(shots.len(), 42);
+        assert_eq!(shots.len(), 44);
         let dark_count = shots.iter().filter(|s| s.theme == ThemeMode::Dark).count();
         let light_count = shots.iter().filter(|s| s.theme == ThemeMode::Light).count();
-        assert_eq!(dark_count, 21);
-        assert_eq!(light_count, 21);
+        assert_eq!(dark_count, 22);
+        assert_eq!(light_count, 22);
 
         let dark_slugs: HashSet<&str> = shots
             .iter()
             .filter(|s| s.theme == ThemeMode::Dark)
             .map(|s| s.slug)
             .collect();
-        assert_eq!(dark_slugs.len(), 21);
+        assert_eq!(dark_slugs.len(), 22);
+        assert!(dark_slugs.contains("studio-civil-sheet"));
         assert!(dark_slugs.contains("studio-authoring-beam"));
         assert!(dark_slugs.contains("studio-fea-results"));
         assert!(dark_slugs.contains("studio-2d-sheet"));

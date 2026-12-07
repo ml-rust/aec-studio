@@ -211,7 +211,26 @@ pub fn Inspector() -> Element {
                     }
 
                     div { class: "inspector-scroll",
-                        div { class: "section-subtitle", "Family Type" }
+                        div { class: "section-subtitle-row",
+                            span { class: "section-subtitle", "Family Type" }
+                            button {
+                                class: "lib-type-pill",
+                                title: "Clone active family type with parametric formulas",
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    let next_idx = app
+                                        .family_catalog
+                                        .family(&app.active_family_id)
+                                        .map_or(1, |f| f.types.len() + 1);
+                                    let new_name = format!("Custom Type {next_idx}");
+                                    if let Err(err) = app.clone_active_family_type(&new_name, None) {
+                                        app.status_message = format!("Clone error: {err}");
+                                    }
+                                    sync_bridge(&bridge.read(), &app);
+                                },
+                                "+ Clone Type"
+                            }
+                        }
                         div { class: "inspector-type-pills",
                             for (tid, tname) in types_list {
                                 {

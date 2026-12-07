@@ -12,6 +12,10 @@ use aecr_civil::{
     PipeNetworkReport, Subassembly, SuperelevationSchedule, TinSurface, TurnSign, VerticalElement,
     compute_cut_fill_tin, evaluate_detention_pond,
 };
+use aecr_draw::{
+    DrawingScale, EvaluatedSheet, PaperOrientation, PaperSize, PlanProfileInput,
+    PlanProfileSheetSpec, ProfileSample, TitleBlockSpec, build_plan_profile_sheet,
+};
 
 use crate::error::AppError;
 
@@ -28,6 +32,75 @@ pub fn meridian_civil_site() -> Result<&'static CivilSiteReport, AppError> {
         .get_or_init(|| build_meridian_civil_site().map_err(|err| err.to_string()))
         .as_ref()
         .map_err(|msg| AppError::InvalidInput(msg.clone()))
+}
+
+/// Builds a live ISO A3 Landscape Civil Plan-and-Profile production sheet (`C-101`)
+/// directly from a solved [`CivilSiteReport`] via [`aecr_draw::build_plan_profile_sheet`].
+pub fn build_plan_profile_sheet_from_report(
+    report: &CivilSiteReport,
+    rev: u64,
+) -> Result<EvaluatedSheet, AppError> {
+    let mut samples = Vec::with_capacity(report.corridor_result.sections.len());
+    let mut left_corridor_edge = Vec::with_capacity(report.corridor_result.sections.len());
+    let mut right_corridor_edge = Vec::with_capacity(report.corridor_result.sections.len());
+
+    for section in &report.corridor_result.sections {
+        let east_m = section.centerline[0];
+        let north_m = section.centerline[1];
+        let proposed_elev_m = section.centerline[2];
+        let existing_elev_m = report
+            .existing_tin
+            .sample_elevation(east_m, north_m)
+            .unwrap_or(proposed_elev_m);
+        samples.push(ProfileSample {
+            chainage_m: section.chainage_m,
+            east_m,
+            north_m,
+            existing_elev_m,
+            proposed_elev_m,
+        });
+        if let Some(first) = section.points_3d.first() {
+            left_corridor_edge.push([first[0], first[1]]);
+        }
+        if let Some(last) = section.points_3d.last() {
+            right_corridor_edge.push([last[0], last[1]]);
+        }
+    }
+
+    let input = PlanProfileInput {
+        alignment_name: "MERIDIAN ACCESS ROAD CL-01".to_owned(),
+        samples,
+        left_corridor_edge,
+        right_corridor_edge,
+    };
+    let spec = PlanProfileSheetSpec {
+        paper: PaperSize::IsoA3,
+        orientation: PaperOrientation::Landscape,
+        horizontal_scale: DrawingScale::scale_1_200(),
+        vertical_exaggeration: 10.0,
+        station_tick_interval_m: 10.0,
+        elevation_grid_interval_m: 0.25,
+        title_block: TitleBlockSpec {
+            project_title: "MERIDIAN OFFICE".to_owned(),
+            drawing_title: "ACCESS ROAD PLAN & PROFILE".to_owned(),
+            drawing_no: "C-101".to_owned(),
+            revision: format!("R{rev}"),
+            authority: "AECR".to_owned(),
+            designer_name: "AEC STUDIO".to_owned(),
+            designer_reg_no: "ISO-19650".to_owned(),
+            date_iso: "2026-12-07".to_owned(),
+            client_name: "MERIDIAN HOLDINGS".to_owned(),
+            sheet_index: "1 OF 1".to_owned(),
+        },
+    };
+    Ok(build_plan_profile_sheet(&spec, &input)?)
+}
+
+/// Builds the live Civil Plan-and-Profile production sheet (`C-101`) from the cached
+/// `Meridian Office` civil corridor and alignment data.
+pub fn build_meridian_plan_profile_sheet(rev: u64) -> Result<EvaluatedSheet, AppError> {
+    let report = meridian_civil_site()?;
+    build_plan_profile_sheet_from_report(report, rev)
 }
 
 /// Shaded surface category for a 3D civil mesh triangle or quad.

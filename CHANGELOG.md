@@ -9,11 +9,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `civil`: add live Civil Plan-and-Profile production sheet view (`StudioView::CivilSheet`, `studio-civil-sheet.png`, `44` PNGs total) powered by `aecr_draw::build_plan_profile_sheet` with upper Plan view, lower `10x` EG/PG Profile + 4-row data band, and `Export PDF` / `Export DXF R2018` / `Export SVG`.
+- `script`: add interactive inline parameter/formula editing (`bay_span`, `clear_height`) with live topological re-evaluation and smooth node header dragging in `VisualScriptView`.
+- `families`: add `+ Clone Type` action in Family Library Inspector backed by `aecr_pig::FamilyCatalog::{clone_type, evaluate_type_formulas}`.
 - `authoring`: wire all 28 `AuthoringTool` variants (`Copy`, `Rotate`, `Mirror`, `Array`, `Align`, `Offset`, `Trim`, `Split`, `Pin`/`Unpin`, structural/datum/load tools) through `aecr_pig::modify` in single undoable transactions with zero no-ops.
 - `underlay`: add pure-Rust 2D DXF tracing underlay (`LINE`, `LWPOLYLINE`, `CIRCLE`, `ARC`, `$INSUNITS` auto-detection, per-layer visibility) rendered behind live `PigGraph` geometry in `PlanViewportPane`.
 
 ### Changed
 
+- `deps`: upgrade workspace engine dependencies to `aecr 0.14` (`hydr 0.5.0`, `CheckKind::Hydraulics2d`, LandXML/LAS/SurfaceDAG, `ElementSpec` migration, Tier 1 algebraic checks, BCF PNG snapshots, multi-format `.aecr-cache` federation) and `cadr 0.5.1`.
 - `typography`: unify UI chrome, inspector values, badges, callouts, schedule cells, and status bar readouts on bundled `Inter` (`400`/`500`) with `tabular-nums`, reducing `var(--font-mono)` from `83` to `5` code/JSON/hash/log surfaces, eliminating all `62` synthetic `600`/`700` weights, and calming pill borders and tracking.
 - `performance`: split monolithic `Signal<AppState>` hot paths into fine-grained `Signal<CameraSignalState>` and `Signal<SelectionSignalState>` so 60fps viewport orbit, pan, zoom, walk/fly, and hover skip sidebar/schedule/inspector DOM diffs.
 
