@@ -18,6 +18,152 @@ get_failing_verifications, query_cost_rate, query_code_thresholds). Propose geom
 changes exclusively via propose_commands, propose_rehost_orphan, or propose_conflict_resolution \
 so every edit stages safely into the Spatial Diff review session.";
 
+const AXP_SYSTEM_PROMPT: &str = "You are AECR Studio's AI Assistant operating over AXP 0.1. \
+Discover capabilities on demand with find_tools and inspect_tools, read live model context with \
+read_state, execute domain capabilities via run_tool (prefer dry_run=true before mutating), \
+resolve destructive approval prompts with approve_job, and page large outputs with read_artifact.";
+
+/// Returns the 6 thin OpenAI-format AXP 0.1 meta-tool definitions (`find_tools`, `inspect_tools`,
+/// `read_state`, `run_tool`, `approve_job`, `read_artifact`) to keep LLM prompts free of domain
+/// schema bloat.
+#[must_use]
+pub fn axp_meta_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "find_tools",
+                "description": "Discover session-visible AXP capabilities by keyword query and optional namespace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Optional keyword filter." },
+                        "namespace": { "type": "string", "description": "Optional namespace filter (e.g. \"aec\")." },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "inspect_tools",
+                "description": "Fetch full signatures, JSON Schemas, and safety annotations for named capabilities.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "names": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "minItems": 1
+                        }
+                    },
+                    "required": ["names"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_state",
+                "description": "Read one or more live HostStateStore JSON snapshots by state:// URI.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "uris": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "minItems": 1
+                        }
+                    },
+                    "required": ["uris"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "run_tool",
+                "description": "Invoke a named AXP capability with optional dry_run preview and expected_revision guard.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "params": { "type": "object" },
+                        "dry_run": { "type": "boolean" },
+                        "expected_revision": { "type": "string" },
+                        "wait_ms": { "type": "integer", "minimum": 0, "maximum": 60000 }
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "approve_job",
+                "description": "Resolve a pending approval prompt on a paused AXP job.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string" },
+                        "approval_id": { "type": "string" },
+                        "decision": { "type": "string", "enum": ["approve", "deny"] },
+                        "input": { "type": "object" }
+                    },
+                    "required": ["job_id", "approval_id", "decision"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_artifact",
+                "description": "Read a byte range from a content-addressed AXP artifact.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "artifact_id": { "type": "string" },
+                        "start_byte": { "type": "integer", "minimum": 0 },
+                        "end_byte": { "type": "integer", "minimum": 1 }
+                    },
+                    "required": ["artifact_id"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+    ]
+}
+
+/// Builds an OpenAI-compatible `/v1/chat/completions` request body exposing ONLY the 6 thin
+/// AXP 0.1 meta-tools (`find_tools`, `inspect_tools`, `read_state`, `run_tool`, `approve_job`,
+/// `read_artifact`).
+#[must_use]
+pub fn build_axp_chat_request(prompt: &str, config: &AiEndpointConfig) -> Value {
+    json!({
+        "model": config.model,
+        "temperature": config.temperature,
+        "max_tokens": config.max_tokens,
+        "messages": [
+            {
+                "role": "system",
+                "content": AXP_SYSTEM_PROMPT,
+            },
+            {
+                "role": "user",
+                "content": prompt,
+            }
+        ],
+        "tools": axp_meta_tool_definitions(),
+        "tool_choice": "auto",
+    })
+}
+
 /// Endpoint and generation configuration for a Sovereign AI (`blazr` / OpenAI-compatible) server.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AiEndpointConfig {
@@ -310,11 +456,39 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::{
-        AiEndpointConfig, apply_ai_outcome, build_chat_request, parse_chat_tool_calls,
-        send_ai_prompt,
+        AiEndpointConfig, apply_ai_outcome, axp_meta_tool_definitions, build_axp_chat_request,
+        build_chat_request, parse_chat_tool_calls, send_ai_prompt,
     };
     use crate::error::AppError;
     use crate::state::{AppState, DockTab};
+
+    #[test]
+    fn builds_axp_six_meta_tool_definitions_without_domain_bloat() {
+        let defs = axp_meta_tool_definitions();
+        assert_eq!(defs.len(), 6);
+        let names: Vec<&str> = defs
+            .iter()
+            .filter_map(|d| d.get("function")?.get("name")?.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "find_tools",
+                "inspect_tools",
+                "read_state",
+                "run_tool",
+                "approve_job",
+                "read_artifact",
+            ]
+        );
+        let req = build_axp_chat_request("Inspect column C-204", &AiEndpointConfig::default());
+        assert_eq!(
+            req.get("tools")
+                .and_then(Value::as_array)
+                .map(std::vec::Vec::len),
+            Some(6)
+        );
+    }
 
     #[test]
     fn builds_openai_request_with_all_mcp_tools() -> Result<(), AppError> {

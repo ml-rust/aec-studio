@@ -3501,7 +3501,7 @@ pub fn CodeAuditView() -> Element {
     }
 }
 
-/// Split studio view pairing the live 3D diff viewport with the Sovereign AI review card.
+/// Split studio view pairing the live 3D diff viewport with the AXP AI Assistant card.
 #[component]
 pub fn AiDiffView() -> Element {
     rsx! {
@@ -3512,8 +3512,14 @@ pub fn AiDiffView() -> Element {
             div { class: "split-right",
                 section { class: "studio-card full-height-card",
                     div { class: "card-header",
-                        span { class: "card-title", "AI Spatial Diff & MCP Tools" }
-                        span { class: "pill-badge badge-accent", "Non-Mutating Sandbox" }
+                        div { class: "ai-header-title-group",
+                            span { class: "ai-header-title", "AI Assistant" }
+                            span { class: "ai-protocol-chip", "AXP 0.1 · 6 Meta-Tools" }
+                        }
+                        div { class: "ai-live-status",
+                            span { class: "status-dot dot-success" }
+                            span { class: "ai-live-status-text", "Connected" }
+                        }
                     }
                     div { class: "card-scroll",
                         AiPanel {}

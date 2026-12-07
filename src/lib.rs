@@ -5,6 +5,7 @@
 pub mod ai_bridge;
 pub mod ai_client;
 pub mod authoring;
+pub mod axp;
 pub mod cde;
 pub mod civil_detail;
 pub mod command_bar;
@@ -30,12 +31,13 @@ pub use ai_bridge::{
     AiLogEntry, list_mcp_tools, run_ai_boq_summary, run_ai_tool_call, run_ai_tool_json,
 };
 pub use ai_client::{
-    AiCompletionOutcome, AiEndpointConfig, apply_ai_outcome, build_chat_request,
-    parse_chat_tool_calls, send_ai_prompt,
+    AiCompletionOutcome, AiEndpointConfig, apply_ai_outcome, axp_meta_tool_definitions,
+    build_axp_chat_request, build_chat_request, parse_chat_tool_calls, send_ai_prompt,
 };
 pub use authoring::{
     AuthoringSession, AuthoringTool, DEFAULT_AUTHORING_SNAP_TOLERANCE_M, ray_intersect_z_plane,
 };
+pub use axp::{AecAxpHost, build_loopback_axp_router};
 pub use cde::{CdeSession, PromotionDecision};
 pub use command_bar::{ParsedCommand, execute_command_line, parse_command_line};
 pub use components::{RootApp, StudioRoot, StudioRootProps};

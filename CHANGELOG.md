@@ -7,6 +7,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `axp`: embed `axp-core 0.1`, `axp-proto 0.1`, and `axp-transport 0.1` in-process (`src/axp/`) registering 12 BIM/engineering capabilities (`InProcessProvider::builder("aec")`, `ctx.dry_run`, `expected_revision`, `undo_token`, `emit_artifact` for >8 KB BOQ CSV, and `request_approval`), 5 live `HostStateStore` `state://` URIs, 6 thin LLM meta-tools (`find_tools`, `inspect_tools`, `read_state`, `run_tool`, `approve_job`, `read_artifact`), child session delegation, and loopback AXP + MCP router (`127.0.0.1` with bootstrap token and workspace root policy).
+
+### Changed
+
+- `ai-ui`: replace the raw JSON tool box in `AiPanel` / `AiDiffView` with an AXP 0.1 `AI Assistant` featuring live `state://` context chips, conversational thread with monospace AXP tool trace chips, `Dry-Run Verified` Spatial Diff proposal cards, quick engineering prompt chips, clean chat composer, and a collapsed-by-default `AXP Inspector (12 tools · 5 states)`.
+
 ## [0.14.0] - 2026-12-07
 
 ### Added
