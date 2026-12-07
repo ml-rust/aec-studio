@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-07
+
 ### Added
 
 - `script`: add interactive Visual Scripting Studio (`StudioView::VisualScript`, `studio-visual-script.png`) powered by `aecr::script` with SVG node-graph canvas, cubic Bezier wires, Kahn topological execution inspector, `.aecr-script.json` preview, and atomic undoable `Apply to Model` emission.
@@ -150,7 +152,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `authoring`: add click-to-draw tool session (`Select`, `Wall`, `Column`, `Beam`, `Measure`, `Move`, etc.) with precision `SnapEngine` snaps, `PinRegistry`, parametric starter families, Rhino-style command bar, and `Cmd+K` palette.
 - `deliverables`: add ISO A3 `S-101` framing plan export (`PDF/A-2b`, `DXF`, `SVG`), virtualized 5D BOQ with BS 8666:2020 Bar Bending Schedule reconciliation, split 3D Clash Coordination with BCF 3.0 export, ISO 19650 CDE push/pull, `DRAFT_WAL` crash recovery, and 13-tool live open-session MCP server.
 
-[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/ml-rust/aec-studio/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/ml-rust/aec-studio/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/ml-rust/aec-studio/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/ml-rust/aec-studio/compare/v0.8.0...v0.9.0
