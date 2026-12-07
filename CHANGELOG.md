@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-07
+
 ### Added
 
 - `civil`: add live Civil Plan-and-Profile production sheet view (`StudioView::CivilSheet`, `studio-civil-sheet.png`, `44` PNGs total) powered by `aecr_draw::build_plan_profile_sheet` with upper Plan view, lower `10x` EG/PG Profile + 4-row data band, and `Export PDF` / `Export DXF R2018` / `Export SVG`.
@@ -166,7 +168,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `authoring`: add click-to-draw tool session (`Select`, `Wall`, `Column`, `Beam`, `Measure`, `Move`, etc.) with precision `SnapEngine` snaps, `PinRegistry`, parametric starter families, Rhino-style command bar, and `Cmd+K` palette.
 - `deliverables`: add ISO A3 `S-101` framing plan export (`PDF/A-2b`, `DXF`, `SVG`), virtualized 5D BOQ with BS 8666:2020 Bar Bending Schedule reconciliation, split 3D Clash Coordination with BCF 3.0 export, ISO 19650 CDE push/pull, `DRAFT_WAL` crash recovery, and 13-tool live open-session MCP server.
 
-[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/ml-rust/aec-studio/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/ml-rust/aec-studio/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/ml-rust/aec-studio/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/ml-rust/aec-studio/compare/v0.9.0...v0.10.0
