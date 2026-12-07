@@ -27,7 +27,7 @@ use crate::dxf_underlay::DxfUnderlay;
 use crate::io::{
     SheetExportFormat, compile_pavilion_bbs, export_bbs_csv, export_bcf3_file, export_boq_csv,
     export_boq_xlsx, export_dossier_pdf, export_saf_file, export_sheet_file, export_sld_svg_file,
-    export_with_dialog_status, is_sheet_mono_text, pavilion_duct_summary,
+    export_with_dialog_status, pavilion_duct_summary,
 };
 use crate::state::{AppState, ScheduleField, StudioView, ThemeMode, resolve_active_plan_level};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -318,22 +318,22 @@ pub fn PlanSheet2DView() -> Element {
                                     // Crisp Section A-A target labels, North Arrow label & structural member tags
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 16.190%; top: 49.158%; font-family: \"JetBrains Mono\", monospace; font-size: 8.5px; font-weight: 600; color: #0f172a; transform: translate(-50%, -50%);",
+                                        style: "left: 16.190%; top: 49.158%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 8.5px; font-weight: 500; color: #0f172a; transform: translate(-50%, -50%);",
                                         "A"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 75.714%; top: 49.158%; font-family: \"JetBrains Mono\", monospace; font-size: 8.5px; font-weight: 600; color: #0f172a; transform: translate(-50%, -50%);",
+                                        style: "left: 75.714%; top: 49.158%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 8.5px; font-weight: 500; color: #0f172a; transform: translate(-50%, -50%);",
                                         "A"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 75.714%; top: 51.55%; font-family: \"Inter\", sans-serif; font-size: 6.8px; font-weight: 600; color: #0f172a; transform: translate(-50%, -50%);",
+                                        style: "left: 75.714%; top: 51.55%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 6.8px; font-weight: 500; color: #0f172a; transform: translate(-50%, -50%);",
                                         "A–A"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 89.05%; top: 18.2%; font-family: \"Inter\", sans-serif; font-size: 9.5px; font-weight: 600; color: #0f172a; transform: translate(-50%, -50%);",
+                                        style: "left: 89.05%; top: 18.2%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 9.5px; font-weight: 500; color: #0f172a; transform: translate(-50%, -50%);",
                                         "N"
                                     }
                                     span { class: "sheet-member-tag", style: "left: 27.6%; top: 61.1%;", "C-201" }
@@ -348,42 +348,42 @@ pub fn PlanSheet2DView() -> Element {
                                     // Revision cloud callout & linked Title Block Revision Table labels
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 73.81%; top: 60.05%; font-family: \"JetBrains Mono\", monospace; font-size: 7.2px; font-weight: 700; color: #dc2626; transform: translate(-50%, -50%);",
+                                        style: "left: 73.81%; top: 60.05%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 7.2px; font-weight: 500; color: #dc2626; transform: translate(-50%, -50%);",
                                         "1"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 75.4%; top: 59.95%; font-family: \"JetBrains Mono\", monospace; font-size: 7.2px; font-weight: 700; color: #dc2626; transform: translate(0, -50%);",
+                                        style: "left: 75.4%; top: 59.95%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 7.2px; font-weight: 500; color: #dc2626; transform: translate(0, -50%);",
                                         "REV 01 · C-204 BEAM-COLUMN JOINT"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 70.1%; top: 72.15%; font-family: \"Inter\", sans-serif; font-size: 6.8px; font-weight: 700; color: #334155; transform: translate(0, -50%);",
+                                        style: "left: 70.1%; top: 72.15%; font-family: \"Inter\", sans-serif; font-size: 6.8px; font-weight: 500; color: #334155; transform: translate(0, -50%);",
                                         "REV"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 74.8%; top: 72.15%; font-family: \"Inter\", sans-serif; font-size: 6.8px; font-weight: 700; color: #334155; transform: translate(0, -50%);",
+                                        style: "left: 74.8%; top: 72.15%; font-family: \"Inter\", sans-serif; font-size: 6.8px; font-weight: 500; color: #334155; transform: translate(0, -50%);",
                                         "DATE"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 81.1%; top: 72.15%; font-family: \"Inter\", sans-serif; font-size: 6.8px; font-weight: 700; color: #334155; transform: translate(0, -50%);",
+                                        style: "left: 81.1%; top: 72.15%; font-family: \"Inter\", sans-serif; font-size: 6.8px; font-weight: 500; color: #334155; transform: translate(0, -50%);",
                                         "REVISION DESCRIPTION"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 71.75%; top: 74.85%; font-family: \"JetBrains Mono\", monospace; font-size: 7.0px; font-weight: 700; color: #dc2626; transform: translate(0, -50%);",
+                                        style: "left: 71.75%; top: 74.85%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 7.0px; font-weight: 500; color: #dc2626; transform: translate(0, -50%);",
                                         "01"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 74.8%; top: 74.85%; font-family: \"JetBrains Mono\", monospace; font-size: 6.8px; font-weight: 600; color: #0f172a; transform: translate(0, -50%);",
+                                        style: "left: 74.8%; top: 74.85%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 6.8px; font-weight: 500; color: #0f172a; transform: translate(0, -50%);",
                                         "2026-12-06"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 81.1%; top: 74.85%; font-family: \"JetBrains Mono\", monospace; font-size: 6.8px; font-weight: 700; color: #dc2626; transform: translate(0, -50%);",
+                                        style: "left: 81.1%; top: 74.85%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 6.8px; font-weight: 500; color: #dc2626; transform: translate(0, -50%);",
                                         "C-204 BEAM-COLUMN JOINT"
                                     }
                                 }
@@ -1797,11 +1797,7 @@ fn render_sheet_text_overlay(
     let top_pct = ((sheet_height_mm - adjusted_y_mm) / sheet_height_mm) * 100.0;
     let px_per_mm = 636.0 / sheet_height_mm;
     let font_px = (height_mm * px_per_mm * 1.05).clamp(7.5, 16.0);
-    let font_family = if is_sheet_mono_text(layer, &content) {
-        "\"JetBrains Mono\", monospace"
-    } else {
-        "\"Inter\", sans-serif"
-    };
+    let font_family = "\"Inter\", sans-serif";
     let transform = if is_west_dim {
         "translate(-50%, -50%) rotate(-90deg)".to_owned()
     } else {
@@ -1813,7 +1809,7 @@ fn render_sheet_text_overlay(
         format!("translate({translate_x}, -72%)")
     };
     let inline_style = format!(
-        "left: {left_pct:.3}%; top: {top_pct:.3}%; font-family: {font_family}; font-size: {font_px:.1}px; color: {hex}; transform: {transform};"
+        "left: {left_pct:.3}%; top: {top_pct:.3}%; font-family: {font_family}; font-variant-numeric: tabular-nums; font-size: {font_px:.1}px; color: {hex}; transform: {transform};"
     );
     rsx! {
         span {
@@ -2956,7 +2952,7 @@ pub fn CommandLogView() -> Element {
                                             td { "{rec.actor.as_str()}" }
                                             td { class: "num-col tabular-nums", "{rec.commands.len()}" }
                                             td { class: "num-col tabular-nums", "{rec.affected_nodes.len()}" }
-                                            td { class: "field-value-mono tabular-nums", "{short_hash}" }
+                                            td { class: "merkle-hash tabular-nums", "{short_hash}" }
                                         }
                                     }
                                 }
@@ -3846,7 +3842,7 @@ pub fn ScheduleView() -> Element {
                                                 }
                                             }
                                             td { class: "num-col tabular-nums", "{row.length_m:.2}" }
-                                            td { class: "field-value-mono tabular-nums", "{row.short_hash}" }
+                                            td { class: "merkle-hash tabular-nums", "{row.short_hash}" }
                                         }
                                     }
                                 }

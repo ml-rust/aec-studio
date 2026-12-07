@@ -14,6 +14,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `typography`: unify UI chrome, inspector values, badges, callouts, schedule cells, and status bar readouts on bundled `Inter` (`400`/`500`) with `tabular-nums`, reducing `var(--font-mono)` from `83` to `5` code/JSON/hash/log surfaces, eliminating all `62` synthetic `600`/`700` weights, and calming pill borders and tracking.
 - `performance`: split monolithic `Signal<AppState>` hot paths into fine-grained `Signal<CameraSignalState>` and `Signal<SelectionSignalState>` so 60fps viewport orbit, pan, zoom, walk/fly, and hover skip sidebar/schedule/inspector DOM diffs.
 
 ## [0.12.0] - 2026-12-07

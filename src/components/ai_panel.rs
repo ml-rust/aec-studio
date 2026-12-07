@@ -99,7 +99,7 @@ pub fn AiPanel() -> Element {
             }
 
             div { class: "ai-toolbar",
-                span { class: "badge badge-selected", "LIVE MCP: {tool_count} TOOLS" }
+                span { class: "badge badge-selected", "Live MCP: {tool_count} Tools" }
                 button {
                     class: "btn",
                     onclick: move |_| {
@@ -151,7 +151,7 @@ pub fn AiPanel() -> Element {
             div { class: "ai-json-row",
                 div { class: "ai-input-wrap",
                     input {
-                        class: "command-input",
+                        class: "command-input mcp-json-input",
                         r#type: "text",
                         placeholder: JSON_PLACEHOLDER,
                         value: "{json_input}",
@@ -160,7 +160,7 @@ pub fn AiPanel() -> Element {
                         oninput: move |evt| json_input.set(evt.value()),
                     }
                     if json_empty {
-                        span { class: "ai-input-placeholder", "{JSON_PLACEHOLDER}" }
+                        span { class: "ai-input-placeholder mcp-json-placeholder", "{JSON_PLACEHOLDER}" }
                     }
                 }
                 button {
