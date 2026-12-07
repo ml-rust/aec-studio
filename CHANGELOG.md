@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-07
+
 ### Added
 
 - `views`: add live bidirectional orthographic mode switcher (`Plan | Section A–A | North Elev | Callout`) in `PlanViewportPane` driven directly by `PigGraph` with synchronized 3D selection highlights and `Cmd+K` commands.
@@ -14,6 +16,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `deps`: upgrade workspace engine dependencies to `aecr 0.15` (2D PDF vector QTO, detached CMS/PKCS#7 PDF/A-2b signing, `cadr 0.5.1` constraint-sketch parametric family modeler, directional 3x3 PCF shadow-map and SSAO shading passes).
 - `ui`: align dark-mode `Evaluate` button in `VisualScriptView` to dark secondary surface tokens and promote `Export PDF` as primary CTA on `CivilSheetView`.
 
 ## [0.13.0] - 2026-12-07
@@ -177,7 +180,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `authoring`: add click-to-draw tool session (`Select`, `Wall`, `Column`, `Beam`, `Measure`, `Move`, etc.) with precision `SnapEngine` snaps, `PinRegistry`, parametric starter families, Rhino-style command bar, and `Cmd+K` palette.
 - `deliverables`: add ISO A3 `S-101` framing plan export (`PDF/A-2b`, `DXF`, `SVG`), virtualized 5D BOQ with BS 8666:2020 Bar Bending Schedule reconciliation, split 3D Clash Coordination with BCF 3.0 export, ISO 19650 CDE push/pull, `DRAFT_WAL` crash recovery, and 13-tool live open-session MCP server.
 
-[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/ml-rust/aec-studio/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/ml-rust/aec-studio/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/ml-rust/aec-studio/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/ml-rust/aec-studio/compare/v0.10.0...v0.11.0
