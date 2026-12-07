@@ -28,7 +28,7 @@ use crate::io::{
     export_with_dialog_status, is_sheet_mono_text, pavilion_duct_summary,
 };
 use crate::state::{AppState, ThemeMode, resolve_active_plan_level};
-use crate::viewport_bridge::{SharedViewportBridge, bridge_painted_size, sync_bridge};
+use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 use crate::virtual_table::{VirtualRowBuffer, VirtualTableWindow, compute_virtual_slice};
 
 const BOQ_ROW_HEIGHT_PX: f64 = 32.0;
@@ -2292,10 +2292,8 @@ pub fn ClashCoordView() -> Element {
         active_clash,
         active_clash_label,
         active_clash_badge_cls,
-        active_clash_reticle_cls,
         active_clash_callout_cls,
         active_clash_callout,
-        reticle_pct,
         graph_snapshot,
     ) = {
         let app = state.read();
@@ -2313,63 +2311,35 @@ pub fn ClashCoordView() -> Element {
             }
         }
         let focused = app.active_clash().cloned();
-        let (vp_w, vp_h) = bridge_painted_size(&bridge.read()).unwrap_or((616_u32, 233_u32));
-        let origin_shift = app.effective_origin_shift_m();
-        let (badge_lbl, badge_cls, reticle_cls, callout_cls, callout_txt, reticle) =
-            if let Some(ref rec) = focused {
-                let status_upper = match rec.status {
-                    ClashStatus::Active => "ACTIVE",
-                    ClashStatus::Reviewed => "REVIEWED",
-                    ClashStatus::Approved => "APPROVED",
-                    ClashStatus::Resolved => "RESOLVED",
-                };
-                let (b_cls, r_cls, c_cls) = match rec.status {
-                    ClashStatus::Active => {
-                        ("badge-danger", "clash-reticle-box", "clash-callout-pill")
-                    }
-                    ClashStatus::Reviewed => (
-                        "badge-warning",
-                        "clash-reticle-box reticle-reviewed",
-                        "clash-callout-pill callout-reviewed",
-                    ),
-                    ClashStatus::Approved => (
-                        "badge-accent",
-                        "clash-reticle-box reticle-approved",
-                        "clash-callout-pill callout-approved",
-                    ),
-                    ClashStatus::Resolved => (
-                        "badge-success",
-                        "clash-reticle-box reticle-resolved",
-                        "clash-callout-pill callout-resolved",
-                    ),
-                };
-                let grid_lvl = format_grid_level_in_graph(app.bus.graph(), rec.clash_point);
-                let clearance = format_clash_clearance(rec.kind);
-                let proj = project_clash_reticle_pct(
-                    &app.camera,
-                    origin_shift,
-                    rec.clash_point,
-                    vp_w,
-                    vp_h,
-                );
-                (
-                    format!("{} {status_upper}", rec.id),
-                    b_cls,
-                    r_cls,
-                    c_cls,
-                    format!("{} · {grid_lvl} · {clearance}", rec.id),
-                    proj,
-                )
-            } else {
-                (
-                    "0 ACTIVE".to_owned(),
-                    "badge-success",
-                    "clash-reticle-box",
-                    "clash-callout-pill",
-                    String::new(),
-                    None,
-                )
+        let (badge_lbl, badge_cls, callout_cls, callout_txt) = if let Some(ref rec) = focused {
+            let status_upper = match rec.status {
+                ClashStatus::Active => "ACTIVE",
+                ClashStatus::Reviewed => "REVIEWED",
+                ClashStatus::Approved => "APPROVED",
+                ClashStatus::Resolved => "RESOLVED",
             };
+            let (b_cls, c_cls) = match rec.status {
+                ClashStatus::Active => ("badge-danger", "clash-callout-pill"),
+                ClashStatus::Reviewed => ("badge-warning", "clash-callout-pill callout-reviewed"),
+                ClashStatus::Approved => ("badge-accent", "clash-callout-pill callout-approved"),
+                ClashStatus::Resolved => ("badge-success", "clash-callout-pill callout-resolved"),
+            };
+            let grid_lvl = format_grid_level_in_graph(app.bus.graph(), rec.clash_point);
+            let clearance = format_clash_clearance(rec.kind);
+            (
+                format!("{} {status_upper}", rec.id),
+                b_cls,
+                c_cls,
+                format!("{} · {grid_lvl} · {clearance}", rec.id),
+            )
+        } else {
+            (
+                "0 ACTIVE".to_owned(),
+                "badge-success",
+                "clash-callout-pill",
+                String::new(),
+            )
+        };
         let grid_levels: Vec<String> = all
             .iter()
             .map(|c| format_grid_level_in_graph(app.bus.graph(), c.clash_point))
@@ -2384,10 +2354,8 @@ pub fn ClashCoordView() -> Element {
             focused,
             badge_lbl,
             badge_cls,
-            reticle_cls,
             callout_cls,
             callout_txt,
-            reticle,
             grid_levels,
         )
     };
@@ -2465,15 +2433,17 @@ pub fn ClashCoordView() -> Element {
                     }
                     div { class: "clash-vp-stage",
                         Viewport { compact: true }
-                        if let Some((ret_left, ret_top)) = reticle_pct {
-                            div {
-                                class: "{active_clash_reticle_cls}",
-                                style: "left: {ret_left:.2}%; top: {ret_top:.2}%;",
-                            }
-                        }
                         if !active_clash_callout.is_empty() {
                             div { class: "{active_clash_callout_cls} tabular-nums",
                                 "{active_clash_callout}"
+                            }
+                        }
+                        if active_clash.is_some() {
+                            div { class: "clash-pair-legend",
+                                span { class: "clash-pair-dot clash-pair-a" }
+                                span { "Element A" }
+                                span { class: "clash-pair-dot clash-pair-b" }
+                                span { "Element B" }
                             }
                         }
                     }
@@ -3093,6 +3063,7 @@ fn format_clash_clearance(kind: ClashKind) -> String {
     }
 }
 
+#[allow(dead_code)]
 fn project_clash_reticle_pct(
     camera: &OrbitCamera,
     origin_shift_m: [f64; 3],

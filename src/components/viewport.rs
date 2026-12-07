@@ -14,7 +14,7 @@ use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
 use dioxus_native::prelude::*;
 
 use crate::authoring::AuthoringTool;
-use crate::state::{AppState, ThemeMode};
+use crate::state::{AppState, AppearanceProfile, NavigationMode, ThemeMode};
 use crate::thermal_detail::meridian_thermal_envelope;
 use crate::viewport_bridge::{
     AecrViewportWidget, SharedViewportBridge, bridge_size, hit_test_section_handle,
@@ -64,6 +64,9 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         section_enabled,
         section_box,
         camera,
+        navigation_mode,
+        appearance_profile,
+        measure,
         theme,
         viewport_size,
     ) = {
@@ -82,6 +85,9 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
             app.section_enabled,
             app.section_box,
             app.camera,
+            app.navigation_mode,
+            app.appearance_profile,
+            app.measure,
             app.theme,
             app.viewport_size,
         )
@@ -133,6 +139,27 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         )
     } else {
         (None, String::new(), "Endpoint")
+    };
+
+    let measure_proj = if !compact && measure.active {
+        if let (Some(p0), Some(p1)) = (measure.start_m, measure.end_m) {
+            project_world_segment(&camera, vp_wf, vp_hf, p0, p1)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let measure_readout = if measure.active {
+        measure.format_readout().or_else(|| {
+            if measure.start_m.is_some() {
+                Some("Measure: click end point".to_owned())
+            } else {
+                Some("Measure: click start point".to_owned())
+            }
+        })
+    } else {
+        None
     };
 
     let datum_overlay = if !compact {
@@ -262,7 +289,13 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
 
                     let mut app = state.write();
                     let res = match current_drag.kind {
-                        DragKind::Orbit => app.orbit_by(dx, dy),
+                        DragKind::Orbit => {
+                            if app.navigation_mode == NavigationMode::Orbit {
+                                app.orbit_by(dx, dy)
+                            } else {
+                                app.step_camera_walk_fly(0.0, 0.0, 0.0, -dx * 0.006, dy * 0.006)
+                            }
+                        }
                         DragKind::Pan => app.pan_by(dx, dy),
                         DragKind::SectionHandle(axis) => {
                             let (w, h) = bridge_size(&bridge.read()).unwrap_or(app.viewport_size);
@@ -296,7 +329,11 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                         if let Some((w, h)) = bridge_size(&bridge.read()) {
                             app.set_viewport_size(w, h);
                         }
-                        if app.authoring.active_tool == AuthoringTool::Select {
+                        if app.measure.active {
+                            if let Err(err) = app.pick_measure_at(coords.x, coords.y) {
+                                app.status_message = format!("Measure error: {err}");
+                            }
+                        } else if app.authoring.active_tool == AuthoringTool::Select {
                             if let Err(err) = app.pick_at(coords.x, coords.y) {
                                 app.status_message = format!("Pick error: {err}");
                             }
@@ -453,6 +490,94 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                     }
                 }
 
+                // Interactive 3D point-to-point measure dimension line + endpoint ticks + floating pill
+                if !compact && measure.active {
+                    {
+                        let vb = format!("0 0 {vp_wf:.1} {vp_hf:.1}");
+                        rsx! {
+                            div { class: "viewport-measure-overlay",
+                                if let Some((x0, y0, x1, y1)) = measure_proj {
+                                    {
+                                        let dx = x1 - x0;
+                                        let dy = y1 - y0;
+                                        let len = dx.hypot(dy).max(1.0);
+                                        let nx = (-dy / len) * 7.5;
+                                        let ny = (dx / len) * 7.5;
+                                        let mid_x = 0.5 * (x0 + x1);
+                                        let mid_y = 0.5 * (y0 + y1);
+                                        let pill_left =
+                                            (((mid_x - 130.0) / vp_wf) * 100.0).clamp(2.0, 62.0);
+                                        let pill_top =
+                                            (((mid_y - 34.0) / vp_hf) * 100.0).clamp(12.0, 86.0);
+                                        let pill_style =
+                                            format!("left: {pill_left:.2}%; top: {pill_top:.2}%;");
+                                        let readout_text = measure_readout.clone().unwrap_or_default();
+                                        rsx! {
+                                            svg {
+                                                class: "measure-svg",
+                                                width: "{vp_w}",
+                                                height: "{vp_h}",
+                                                view_box: "{vb}",
+                                                fill: "none",
+                                                line {
+                                                    x1: "{x0:.1}",
+                                                    y1: "{y0:.1}",
+                                                    x2: "{x1:.1}",
+                                                    y2: "{y1:.1}",
+                                                    stroke: "#f59e0b",
+                                                    stroke_width: "2.2",
+                                                }
+                                                line {
+                                                    x1: "{x0 - nx:.1}",
+                                                    y1: "{y0 - ny:.1}",
+                                                    x2: "{x0 + nx:.1}",
+                                                    y2: "{y0 + ny:.1}",
+                                                    stroke: "#f59e0b",
+                                                    stroke_width: "2.2",
+                                                }
+                                                line {
+                                                    x1: "{x1 - nx:.1}",
+                                                    y1: "{y1 - ny:.1}",
+                                                    x2: "{x1 + nx:.1}",
+                                                    y2: "{y1 + ny:.1}",
+                                                    stroke: "#f59e0b",
+                                                    stroke_width: "2.2",
+                                                }
+                                                circle {
+                                                    cx: "{x0:.1}",
+                                                    cy: "{y0:.1}",
+                                                    r: "4.0",
+                                                    fill: "#f59e0b",
+                                                    stroke: "#0f172a",
+                                                    stroke_width: "1.4",
+                                                }
+                                                circle {
+                                                    cx: "{x1:.1}",
+                                                    cy: "{y1:.1}",
+                                                    r: "4.0",
+                                                    fill: "#f59e0b",
+                                                    stroke: "#0f172a",
+                                                    stroke_width: "1.4",
+                                                }
+                                            }
+                                            div {
+                                                class: "measure-readout-pill tabular-nums",
+                                                style: "{pill_style}",
+                                                "{readout_text}"
+                                            }
+                                        }
+                                    }
+                                } else if let Some(ref prompt_text) = measure_readout {
+                                    div {
+                                        class: "measure-readout-pill measure-readout-top tabular-nums",
+                                        "{prompt_text}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Interactive +X / +Y / +Z section-box drag handle axis tags
                 if !section_handles.is_empty() {
                     div { class: "viewport-section-handles",
@@ -478,6 +603,72 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // Compact top-left viewport navigation, appearance profiler, and measure HUD
+            if !compact {
+                div { class: "viewport-nav-hud",
+                    div { class: "vp-hud-seg",
+                        for mode in NavigationMode::ALL {
+                            button {
+                                key: "nav-{mode.label()}",
+                                class: if navigation_mode == mode {
+                                    "vp-hud-btn active"
+                                } else {
+                                    "vp-hud-btn"
+                                },
+                                title: match mode {
+                                    NavigationMode::Orbit => "Orbit Camera",
+                                    NavigationMode::Walk => "Walk Camera (WASD, eye locked +1.65 m)",
+                                    NavigationMode::Fly => "Fly Camera (WASD + Q/E)",
+                                },
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    app.set_navigation_mode(mode);
+                                    sync_bridge(&bridge.read(), &app);
+                                },
+                                "{mode.label()}"
+                            }
+                        }
+                    }
+                    div { class: "vp-hud-sep" }
+                    button {
+                        class: if appearance_profile != AppearanceProfile::Default {
+                            "vp-hud-btn active"
+                        } else {
+                            "vp-hud-btn"
+                        },
+                        title: "Cycle Appearance Profiler preset (Default / Discipline / Level / Role / Clash X-Ray)",
+                        onclick: move |_| {
+                            let next = match appearance_profile {
+                                AppearanceProfile::Default => AppearanceProfile::ByDiscipline,
+                                AppearanceProfile::ByDiscipline => AppearanceProfile::ByLevel,
+                                AppearanceProfile::ByLevel => AppearanceProfile::ByStructuralRole,
+                                AppearanceProfile::ByStructuralRole => AppearanceProfile::ClashXRay,
+                                AppearanceProfile::ClashXRay => AppearanceProfile::Default,
+                            };
+                            let mut app = state.write();
+                            app.set_appearance_profile(next);
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "Style: {appearance_profile.label()}"
+                    }
+                    div { class: "vp-hud-sep" }
+                    button {
+                        class: if measure.active {
+                            "vp-hud-btn active"
+                        } else {
+                            "vp-hud-btn"
+                        },
+                        title: "3D Point-to-Point Measure (M)",
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            app.toggle_measure_tool();
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "Measure"
                     }
                 }
             }

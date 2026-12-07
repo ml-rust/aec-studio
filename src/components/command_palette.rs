@@ -12,7 +12,7 @@ use crate::io::{
     export_bbs_csv, export_bcf3_file, export_boq_xlsx, export_dossier_pdf, export_saf_file,
     export_selected_rebar_ifc43, export_sld_svg_file, export_with_dialog_status,
 };
-use crate::state::{AppState, StudioView, ThemeMode};
+use crate::state::{AppState, AppearanceProfile, NavigationMode, StudioView, ThemeMode};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +72,9 @@ enum PaletteAction {
     Undo,
     Redo,
     FitView,
+    SetNavigationMode(NavigationMode),
+    SetAppearanceProfile(AppearanceProfile),
+    ToggleMeasure3D,
     ToggleSectionBox,
     ToggleTheme,
     RunTier2Physics,
@@ -214,6 +217,78 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         shortcut: Some("F"),
         icon: PaletteIcon::Compass,
         action: PaletteAction::FitView,
+    },
+    PaletteEntry {
+        id: "act-cam-orbit",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Switch to Orbit Camera",
+        shortcut: None,
+        icon: PaletteIcon::Compass,
+        action: PaletteAction::SetNavigationMode(NavigationMode::Orbit),
+    },
+    PaletteEntry {
+        id: "act-cam-walk",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Switch to Walk Camera",
+        shortcut: Some("WASD"),
+        icon: PaletteIcon::Compass,
+        action: PaletteAction::SetNavigationMode(NavigationMode::Walk),
+    },
+    PaletteEntry {
+        id: "act-cam-fly",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Switch to Fly Camera",
+        shortcut: Some("WASD+QE"),
+        icon: PaletteIcon::Compass,
+        action: PaletteAction::SetNavigationMode(NavigationMode::Fly),
+    },
+    PaletteEntry {
+        id: "act-measure-3d",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Measure 3D Distance",
+        shortcut: Some("M"),
+        icon: PaletteIcon::Compass,
+        action: PaletteAction::ToggleMeasure3D,
+    },
+    PaletteEntry {
+        id: "act-appear-default",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Appearance Profile: Default",
+        shortcut: None,
+        icon: PaletteIcon::Layers,
+        action: PaletteAction::SetAppearanceProfile(AppearanceProfile::Default),
+    },
+    PaletteEntry {
+        id: "act-appear-discipline",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Appearance Profile: By Discipline",
+        shortcut: None,
+        icon: PaletteIcon::Layers,
+        action: PaletteAction::SetAppearanceProfile(AppearanceProfile::ByDiscipline),
+    },
+    PaletteEntry {
+        id: "act-appear-level",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Appearance Profile: By Level",
+        shortcut: None,
+        icon: PaletteIcon::Layers,
+        action: PaletteAction::SetAppearanceProfile(AppearanceProfile::ByLevel),
+    },
+    PaletteEntry {
+        id: "act-appear-role",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Appearance Profile: By Structural Role",
+        shortcut: None,
+        icon: PaletteIcon::Layers,
+        action: PaletteAction::SetAppearanceProfile(AppearanceProfile::ByStructuralRole),
+    },
+    PaletteEntry {
+        id: "act-appear-clash-xray",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Appearance Profile: Clash X-Ray",
+        shortcut: None,
+        icon: PaletteIcon::Layers,
+        action: PaletteAction::SetAppearanceProfile(AppearanceProfile::ClashXRay),
     },
     PaletteEntry {
         id: "act-section-box",
@@ -542,6 +617,15 @@ fn execute_palette_action(app: &mut AppState, action: PaletteAction) {
                 app.status_message = format!("Fit camera error: {err}");
             }
         }
+        PaletteAction::SetNavigationMode(mode) => {
+            app.set_navigation_mode(mode);
+        }
+        PaletteAction::SetAppearanceProfile(profile) => {
+            app.set_appearance_profile(profile);
+        }
+        PaletteAction::ToggleMeasure3D => {
+            app.toggle_measure_tool();
+        }
         PaletteAction::ToggleSectionBox => {
             app.toggle_section_box();
         }
@@ -654,7 +738,27 @@ mod tests {
 
     #[test]
     fn palette_entries_cover_all_commands() {
-        assert_eq!(PALETTE_ENTRIES.len(), 25);
+        assert_eq!(PALETTE_ENTRIES.len(), 34);
+        assert!(
+            PALETTE_ENTRIES
+                .iter()
+                .any(|e| e.label == "Switch to Orbit Camera")
+        );
+        assert!(
+            PALETTE_ENTRIES
+                .iter()
+                .any(|e| e.label == "Switch to Walk Camera")
+        );
+        assert!(
+            PALETTE_ENTRIES
+                .iter()
+                .any(|e| e.label == "Switch to Fly Camera")
+        );
+        assert!(
+            PALETTE_ENTRIES
+                .iter()
+                .any(|e| e.label == "Measure 3D Distance")
+        );
     }
 
     #[test]

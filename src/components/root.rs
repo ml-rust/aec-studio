@@ -32,8 +32,8 @@ use crate::components::toolstrip::Toolstrip;
 use crate::components::viewport::Viewport;
 use crate::shortcuts::{KeyChord, match_shortcut_for_focus};
 use crate::state::{
-    AppState, BottomDrawerTab, BrowserTab, DraftRecoveryBanner, InspectorTab, StudioView,
-    ThemeMode, WorkspaceRole,
+    AppState, BottomDrawerTab, BrowserTab, DraftRecoveryBanner, InspectorTab, NavigationMode,
+    StudioView, ThemeMode, WorkspaceRole,
 };
 use crate::viewport_bridge::{SharedViewportBridge, new_shared_bridge, sync_bridge};
 
@@ -855,10 +855,41 @@ fn GlobalShortcutsHost() -> Element {
         WindowEvent::KeyboardInput {
             event: key_event, ..
         } => {
-            let text_focused = state.read().text_input_focused;
-            if key_event.state == ElementState::Pressed
-                && !key_event.repeat
-                && let Some(chord) = KeyChord::from_winit(key_event, *modifiers.read())
+            if key_event.state != ElementState::Pressed {
+                return;
+            }
+            let (text_focused, nav_mode) = {
+                let app = state.read();
+                (app.text_input_focused, app.navigation_mode)
+            };
+            let Some(chord) = KeyChord::from_winit(key_event, *modifiers.read()) else {
+                return;
+            };
+            if nav_mode != NavigationMode::Orbit
+                && !text_focused
+                && !chord.primary_mod
+                && !chord.alt
+            {
+                let step = if chord.shift { 1.5 } else { 0.5 };
+                let delta = match chord.key.as_str() {
+                    "w" => Some((step, 0.0, 0.0)),
+                    "s" => Some((-step, 0.0, 0.0)),
+                    "d" => Some((0.0, step, 0.0)),
+                    "a" => Some((0.0, -step, 0.0)),
+                    "e" => Some((0.0, 0.0, step)),
+                    "q" => Some((0.0, 0.0, -step)),
+                    _ => None,
+                };
+                if let Some((fwd, right, up)) = delta {
+                    let mut app = state.write();
+                    if let Err(err) = app.step_camera_walk_fly(fwd, right, up, 0.0, 0.0) {
+                        app.status_message = format!("Navigation error: {err}");
+                    }
+                    sync_bridge(&bridge.read(), &app);
+                    return;
+                }
+            }
+            if !key_event.repeat
                 && let Some(action) = match_shortcut_for_focus(&chord, text_focused)
             {
                 let mut app = state.write();

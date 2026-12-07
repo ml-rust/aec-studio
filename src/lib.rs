@@ -54,7 +54,10 @@ pub use io::{
 };
 pub use live_mcp::{handle_live_mcp_rpc, live_mcp_router, live_studio_mcp_tools};
 pub use shortcuts::{KeyChord, ShortcutAction, match_shortcut, match_shortcut_for_focus};
-pub use state::{AppState, DockTab, DraftRecoveryBanner, StudioView, ThemeMode, WorkspaceRole};
+pub use state::{
+    AppState, AppearanceProfile, AppearanceRule, DockTab, DraftRecoveryBanner, MeasureResult,
+    MeasureState, NavigationMode, StudioView, ThemeMode, WorkspaceRole,
+};
 pub use sync_http::{
     sync_health, sync_remote_borrow, sync_remote_pull, sync_remote_push, sync_remote_push_as,
     sync_remote_release,

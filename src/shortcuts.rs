@@ -21,6 +21,8 @@ pub enum ShortcutAction {
     SetRenderMode(RenderMode),
     /// Toggle the `Cmd+K` command palette modal (`Ctrl/Cmd+K`).
     ToggleCommandPalette,
+    /// Toggle the 3D point-to-point measure tool (`M`).
+    ToggleMeasure,
     /// Clear the active element selection or close the command palette (`Escape`).
     ClearSelection,
     /// Delete the currently selected PIG elements (`Delete` or `Backspace`).
@@ -117,6 +119,7 @@ pub fn match_shortcut(chord: &KeyChord) -> Option<ShortcutAction> {
         "f" => Some(ShortcutAction::FitView),
         "x" => Some(ShortcutAction::ToggleSectionBox),
         "p" => Some(ShortcutAction::ToggleProjection),
+        "m" => Some(ShortcutAction::ToggleMeasure),
         "1" => Some(ShortcutAction::SetRenderMode(RenderMode::PbrLite)),
         "2" => Some(ShortcutAction::SetRenderMode(RenderMode::Clay)),
         "3" => Some(ShortcutAction::SetRenderMode(RenderMode::Wireframe)),
@@ -242,7 +245,18 @@ mod tests {
             Some(ShortcutAction::SaveProjectAs)
         );
 
-        for key in ["backspace", "delete", "f", "x", "p", "1", "2", "3", "4"] {
+        for key in [
+            "backspace",
+            "delete",
+            "f",
+            "x",
+            "p",
+            "m",
+            "1",
+            "2",
+            "3",
+            "4",
+        ] {
             assert_eq!(
                 match_shortcut_for_focus(&KeyChord::new(false, false, false, key), true),
                 None,

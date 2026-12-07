@@ -7,6 +7,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `viewport`: add `Orbit | Walk | Fly` navigation modes (`WASD`/`Q`/`E` + look-around drag with eye-height lock at `level + 1.65 m` in `Walk` mode), `AppearanceProfile` per-instance RGBA overrides (`Default`, `ByDiscipline`, `ByLevel`, `ByStructuralRole`, `ClashXRay`) shared across CPU and GPU pipelines, and 3D point-to-point `Measure` tool (`M` shortcut, `ΔX`/`ΔY`/`ΔZ`/`L` readout).
+
+### Changed
+
+- `coordination`: upgrade Clash Inspection mode to dim non-clashing shells to `18%` opacity, highlight clashing Element A (red) and Element B (cyan), frame the active clash zone tightly, and project a 3D wireframe clash bounding box.
+
 ### Changed
 
 - `viewport`: replace static `PlanViewportPane` SVG with live `PigGraph` extraction (active level slice, grid axes, bay dimensions, column/beam/wall/slab/family footprints, and synchronized 2D/3D selection highlights).

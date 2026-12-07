@@ -320,6 +320,154 @@ pub struct DraftRecoveryBanner {
     pub summary: String,
 }
 
+/// Active 3D viewport camera navigation mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum NavigationMode {
+    /// CAD turntable orbit around a 3D pivot target.
+    #[default]
+    Orbit,
+    /// First-person horizontal walk locked to active level elevation plus `1.65 m` eye height.
+    Walk,
+    /// Free 3D flight along the full camera basis (`forward`, `right`, `up`).
+    Fly,
+}
+
+impl NavigationMode {
+    /// All available camera navigation modes in HUD switcher order.
+    pub const ALL: [Self; 3] = [Self::Orbit, Self::Walk, Self::Fly];
+
+    /// Short display label for viewport HUD pills and status messages.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Orbit => "Orbit",
+            Self::Walk => "Walk",
+            Self::Fly => "Fly",
+        }
+    }
+}
+
+/// Appearance Profiler color and opacity override preset for 3D elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AppearanceProfile {
+    /// Standard architectural material shading and mode defaults.
+    #[default]
+    Default,
+    /// Color-code elements by engineering discipline (Structure, Architecture, MEP, Electrical, Civil).
+    ByDiscipline,
+    /// Color-code elements by floor level elevation band.
+    ByLevel,
+    /// Color-code elements by structural member role (Column, Beam, Slab, Core Wall, Foundation).
+    ByStructuralRole,
+    /// Dim non-clashing structural/architectural shells to ~18% opacity while highlighting clashes.
+    ClashXRay,
+}
+
+impl AppearanceProfile {
+    /// All appearance profiler presets in HUD selector order.
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::ByDiscipline,
+        Self::ByLevel,
+        Self::ByStructuralRole,
+        Self::ClashXRay,
+    ];
+
+    /// Short display label for HUD selectors and command palette entries.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::ByDiscipline => "By Discipline",
+            Self::ByLevel => "By Level",
+            Self::ByStructuralRole => "By Role",
+            Self::ClashXRay => "Clash X-Ray",
+        }
+    }
+}
+
+/// Custom per-category RGBA override rule evaluated by the Appearance Profiler.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppearanceRule {
+    /// Case-insensitive category or element-name matcher (e.g. `"column"`, `"beam"`, `"slab"`).
+    pub match_category: String,
+    /// Linear RGBA override `[r, g, b, a]` in `0.0..=1.0`.
+    pub rgba: [f32; 4],
+}
+
+/// Exact 3D point-to-point distance breakdown in millimeters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeasureResult {
+    /// Signed X delta (`end.x - start.x`) in millimeters.
+    pub dx_mm: f64,
+    /// Signed Y delta (`end.y - start.y`) in millimeters.
+    pub dy_mm: f64,
+    /// Signed Z delta (`end.z - start.z`) in millimeters.
+    pub dz_mm: f64,
+    /// Euclidean 3D distance in millimeters.
+    pub dist_mm: f64,
+}
+
+/// Interactive 3D point-to-point measurement tool state.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MeasureState {
+    /// Whether the 3D point-to-point measure tool is currently active.
+    pub active: bool,
+    /// First picked 3D world point `[x, y, z]` in meters.
+    pub start_m: Option<[f64; 3]>,
+    /// Second picked 3D world point `[x, y, z]` in meters.
+    pub end_m: Option<[f64; 3]>,
+}
+
+impl MeasureState {
+    /// Computes the exact [`MeasureResult`] in millimeters when both endpoints are set.
+    #[must_use]
+    pub fn result(&self) -> Option<MeasureResult> {
+        let s = self.start_m?;
+        let e = self.end_m?;
+        let dx_mm = (e[0] - s[0]) * 1000.0;
+        let dy_mm = (e[1] - s[1]) * 1000.0;
+        let dz_mm = (e[2] - s[2]) * 1000.0;
+        let dist_mm = dx_mm.hypot(dy_mm).hypot(dz_mm);
+        Some(MeasureResult {
+            dx_mm,
+            dy_mm,
+            dz_mm,
+            dist_mm,
+        })
+    }
+
+    /// Formats a compact floating readout string (`L = 6,000 mm · ΔX 6,000 · ΔY 0 · ΔZ 0`).
+    #[must_use]
+    pub fn format_readout(&self) -> Option<String> {
+        let r = self.result()?;
+        Some(format!(
+            "L = {} mm · ΔX {} · ΔY {} · ΔZ {}",
+            format_mm_thousands(r.dist_mm.round() as i64),
+            format_mm_thousands(r.dx_mm.round() as i64),
+            format_mm_thousands(r.dy_mm.round() as i64),
+            format_mm_thousands(r.dz_mm.round() as i64),
+        ))
+    }
+}
+
+fn format_mm_thousands(value: i64) -> String {
+    let neg = value < 0;
+    let digits = value.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(neg));
+    if neg {
+        out.push('-');
+    }
+    let len = digits.len();
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Complete headless workbench state decoupled from display-server or GPU availability.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -375,6 +523,14 @@ pub struct AppState {
     pub boq: Option<BoqDocument>,
     /// Active Z-up CAD orbit camera.
     pub camera: OrbitCamera,
+    /// Active 3D viewport camera navigation mode (`Orbit`, `Walk`, `Fly`).
+    pub navigation_mode: NavigationMode,
+    /// Active Appearance Profiler color/opacity override preset.
+    pub appearance_profile: AppearanceProfile,
+    /// Custom per-category RGBA override rules evaluated by the Appearance Profiler.
+    pub appearance_rules: Vec<AppearanceRule>,
+    /// Interactive 3D point-to-point distance measurement state.
+    pub measure: MeasureState,
     /// Active viewport shading/overlay mode.
     pub render_mode: RenderMode,
     /// Six-plane axis-aligned section clipping box.
@@ -1006,6 +1162,10 @@ impl AppState {
             region,
             boq: None,
             camera,
+            navigation_mode: NavigationMode::Orbit,
+            appearance_profile: AppearanceProfile::Default,
+            appearance_rules: Vec::new(),
+            measure: MeasureState::default(),
             render_mode: RenderMode::PbrLite,
             section_box: SectionBox::unbounded(),
             section_enabled: false,
@@ -1087,6 +1247,25 @@ impl AppState {
             self.text_input_focused = false;
             if view == StudioView::AiDiff {
                 self.render_mode = RenderMode::DiffOverlay;
+            } else if view == StudioView::ClashCoord
+                && let Some(rec) = self.active_clash().cloned()
+            {
+                let target_dist = self.camera.distance.clamp(2.8, 4.2);
+                let next_proj = match self.camera.projection {
+                    ProjectionMode::Orthographic { half_height } => ProjectionMode::Orthographic {
+                        half_height: half_height.clamp(0.9, 2.2),
+                    },
+                    other => other,
+                };
+                if let Ok(focused) = OrbitCamera::new(
+                    rec.clash_point,
+                    self.camera.yaw_rad,
+                    self.camera.pitch_rad,
+                    target_dist,
+                    next_proj,
+                ) {
+                    self.camera = focused;
+                }
             }
             self.status_message = format!("View: {}", view.label());
             self.bump_scene_revision();
@@ -1806,10 +1985,10 @@ impl AppState {
             self.recompute_overlay_states();
         }
 
-        let target_dist = self.camera.distance.clamp(5.0, 9.0);
+        let target_dist = self.camera.distance.clamp(2.8, 4.2);
         let next_proj = match self.camera.projection {
             ProjectionMode::Orthographic { half_height } => ProjectionMode::Orthographic {
-                half_height: half_height.clamp(1.2, 4.0),
+                half_height: half_height.clamp(0.9, 2.2),
             },
             other => other,
         };
@@ -2516,6 +2695,144 @@ impl AppState {
         Ok(())
     }
 
+    /// Sets the active 3D viewport camera [`NavigationMode`].
+    pub fn set_navigation_mode(&mut self, mode: NavigationMode) {
+        self.navigation_mode = mode;
+        if mode == NavigationMode::Walk {
+            let _ = self.step_camera_walk_fly(0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        self.status_message = format!("Camera navigation: {}", mode.label());
+        self.bump_scene_revision();
+    }
+
+    /// Steps the camera in [`NavigationMode::Walk`] or [`NavigationMode::Fly`] mode.
+    ///
+    /// - In `Walk` mode: translates horizontally along the projected camera `forward`/`right`
+    ///   vectors while locking eye elevation to `active_level_z_m() + 1.65 m`.
+    /// - In `Fly` mode: translates freely in 3D along the full camera basis (`forward`, `right`, `up`).
+    pub fn step_camera_walk_fly(
+        &mut self,
+        forward: f64,
+        right: f64,
+        up: f64,
+        yaw_delta: f64,
+        pitch_delta: f64,
+    ) -> Result<(), AppError> {
+        let next_yaw = self.camera.yaw_rad + yaw_delta;
+        let next_pitch = (self.camera.pitch_rad + pitch_delta).clamp(-1.48, 1.48);
+        let dist = self.camera.distance.max(0.5);
+        let basis_cam = OrbitCamera::new(
+            [0.0, 0.0, 0.0],
+            next_yaw,
+            next_pitch,
+            1.0,
+            self.camera.projection,
+        )?;
+        let fwd = basis_cam.forward();
+        let right_vec = normalize3_f64_or(cross3_f64(fwd, [0.0, 0.0, 1.0]), [1.0, 0.0, 0.0]);
+        let up_vec = normalize3_f64_or(cross3_f64(right_vec, fwd), [0.0, 0.0, 1.0]);
+
+        let mut eye = self.camera.eye();
+        match self.navigation_mode {
+            NavigationMode::Walk => {
+                let fwd_xy = normalize3_f64_or([fwd[0], fwd[1], 0.0], [1.0, 0.0, 0.0]);
+                let right_xy =
+                    normalize3_f64_or([right_vec[0], right_vec[1], 0.0], [0.0, 1.0, 0.0]);
+                eye[0] += fwd_xy[0] * forward + right_xy[0] * right;
+                eye[1] += fwd_xy[1] * forward + right_xy[1] * right;
+                eye[2] = self.active_level_z_m() + 1.65;
+            }
+            NavigationMode::Fly | NavigationMode::Orbit => {
+                eye[0] += fwd[0] * forward + right_vec[0] * right + up_vec[0] * up;
+                eye[1] += fwd[1] * forward + right_vec[1] * right + up_vec[1] * up;
+                eye[2] += fwd[2] * forward + right_vec[2] * right + up_vec[2] * up;
+            }
+        }
+
+        let target = [
+            eye[0] + fwd[0] * dist,
+            eye[1] + fwd[1] * dist,
+            eye[2] + fwd[2] * dist,
+        ];
+        self.camera = OrbitCamera::new(target, next_yaw, next_pitch, dist, self.camera.projection)?;
+        self.bump_scene_revision();
+        Ok(())
+    }
+
+    /// Sets the active [`AppearanceProfile`] preset for per-element RGBA overrides.
+    pub fn set_appearance_profile(&mut self, profile: AppearanceProfile) {
+        self.appearance_profile = profile;
+        self.status_message = format!("Appearance profile: {}", profile.label());
+        self.bump_overlay_revision();
+    }
+
+    /// Replaces the custom [`AppearanceRule`] list for per-category RGBA overrides.
+    pub fn set_appearance_rules(&mut self, rules: Vec<AppearanceRule>) {
+        self.appearance_rules = rules;
+        self.status_message = format!("Appearance rules updated ({})", self.appearance_rules.len());
+        self.bump_overlay_revision();
+    }
+
+    /// Toggles the 3D point-to-point [`MeasureState`] tool on or off.
+    pub fn toggle_measure_tool(&mut self) {
+        self.set_measure_active(!self.measure.active);
+    }
+
+    /// Explicitly activates or deactivates the 3D point-to-point [`MeasureState`] tool.
+    pub fn set_measure_active(&mut self, active: bool) {
+        self.measure.active = active;
+        if !active {
+            self.measure.start_m = None;
+            self.measure.end_m = None;
+            self.status_message = "3D Measure tool closed".to_owned();
+        } else {
+            self.status_message = "Measure 3D: click start point".to_owned();
+        }
+        self.bump_overlay_revision();
+    }
+
+    /// Records a 3D world point in meters for the active [`MeasureState`] tool.
+    pub fn record_measure_point(&mut self, pt_m: [f64; 3]) -> Option<MeasureResult> {
+        if self.measure.start_m.is_none() || self.measure.end_m.is_some() {
+            self.measure.start_m = Some(pt_m);
+            self.measure.end_m = None;
+            self.status_message = format!(
+                "Measure start ({:.2}, {:.2}, {:.2}) m — click end point",
+                pt_m[0], pt_m[1], pt_m[2]
+            );
+            self.bump_overlay_revision();
+            return None;
+        }
+        self.measure.end_m = Some(pt_m);
+        let res = self.measure.result();
+        if let Some(readout) = self.measure.format_readout() {
+            self.status_message = format!("Measure: {readout}");
+        }
+        self.bump_overlay_revision();
+        res
+    }
+
+    /// Picks a 3D world point from viewport pixel `(x_px, y_px)` for the active [`MeasureState`] tool.
+    pub fn pick_measure_at(&mut self, x_px: f64, y_px: f64) -> Result<Option<[f64; 3]>, AppError> {
+        let (w, h) = self.viewport_size;
+        let wf = f64::from(w.max(1));
+        let hf = f64::from(h.max(1));
+        let active_section = self.section_enabled.then_some(&self.section_box);
+        let picked_pt = if let Some(hit) =
+            self.bvh
+                .pick_from_screen(&self.camera, x_px, y_px, wf, hf, active_section)?
+        {
+            Some(hit.hit_point)
+        } else {
+            let ray = self.camera.screen_to_world_ray(x_px, y_px, wf, hf)?;
+            crate::authoring::ray_intersect_z_plane(&ray, self.active_level_z_m())
+        };
+        if let Some(pt) = picked_pt {
+            let _ = self.record_measure_point(pt);
+        }
+        Ok(picked_pt)
+    }
+
     /// Sets the active viewport [`RenderMode`].
     pub fn set_render_mode(&mut self, mode: RenderMode) {
         self.render_mode = mode;
@@ -2666,11 +2983,14 @@ impl AppState {
             ShortcutAction::FitView => self.fit_view()?,
             ShortcutAction::ToggleSectionBox => self.toggle_section_box(),
             ShortcutAction::ToggleProjection => self.toggle_projection()?,
+            ShortcutAction::ToggleMeasure => self.toggle_measure_tool(),
             ShortcutAction::SetRenderMode(mode) => self.set_render_mode(mode),
             ShortcutAction::ToggleCommandPalette => self.toggle_command_palette(),
             ShortcutAction::ClearSelection => {
                 if self.command_palette_open {
                     self.set_command_palette_open(false);
+                } else if self.measure.active {
+                    self.set_measure_active(false);
                 } else if self.authoring.active_tool != AuthoringTool::Select
                     || self.authoring.pending_start.is_some()
                 {
@@ -3456,6 +3776,23 @@ fn apply_draft_payload_json(state: &mut AppState, payload_json: &str) -> Result<
     Ok(1)
 }
 
+fn cross3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize3_f64_or(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1e-9 && len.is_finite() {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        fallback
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use aecr_pig::{NodeId, NodePayload};
@@ -3937,7 +4274,71 @@ mod tests {
         state.select_and_focus_clash("CLASH-0002")?;
         assert_eq!(state.selected_clash_id.as_deref(), Some("CLASH-0002"));
         assert_eq!(state.camera.target, target_clash.clash_point);
-        assert!(state.camera.distance <= 9.0);
+        assert!(state.camera.distance <= 4.5);
+        Ok(())
+    }
+
+    #[test]
+    fn walk_mode_locks_eye_height_and_fly_mode_moves_in_z() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let level_z = state.active_level_z_m();
+
+        state.set_navigation_mode(super::NavigationMode::Walk);
+        let eye_before = state.camera.eye();
+        assert!((eye_before[2] - (level_z + 1.65)).abs() < 1e-6);
+
+        // Stepping forward, right, and attempting vertical movement in Walk mode stays locked at level + 1.65 m.
+        state.step_camera_walk_fly(2.0, 1.0, 4.0, 0.1, 0.05)?;
+        let eye_walk = state.camera.eye();
+        assert!(
+            (eye_walk[2] - (level_z + 1.65)).abs() < 1e-6,
+            "Walk mode must lock eye Z to level + 1.65 m, got {}",
+            eye_walk[2]
+        );
+        let horiz_delta = (eye_walk[0] - eye_before[0]).hypot(eye_walk[1] - eye_before[1]);
+        assert!(horiz_delta > 1.5, "Walk step must translate horizontally");
+
+        // Switching to Fly mode allows free Z translation along camera up/forward.
+        state.set_navigation_mode(super::NavigationMode::Fly);
+        let eye_fly_start = state.camera.eye();
+        state.step_camera_walk_fly(0.0, 0.0, 2.5, 0.0, 0.0)?;
+        let eye_fly_after = state.camera.eye();
+        assert!(
+            (eye_fly_after[2] - eye_fly_start[2]).abs() > 1.0,
+            "Fly mode must allow vertical Z movement"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn measure_state_computes_exact_deltas_distance_and_readout() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        state.toggle_measure_tool();
+        assert!(state.measure.active);
+        assert!(state.measure.result().is_none());
+
+        assert!(state.record_measure_point([0.0, 0.0, 0.0]).is_none());
+        let res = state
+            .record_measure_point([6.0, 0.0, 0.0])
+            .ok_or_else(|| AppError::InvalidInput("expected MeasureResult".to_owned()))?;
+        assert!((res.dx_mm - 6000.0).abs() < 1e-9);
+        assert!((res.dy_mm - 0.0).abs() < 1e-9);
+        assert!((res.dz_mm - 0.0).abs() < 1e-9);
+        assert!((res.dist_mm - 6000.0).abs() < 1e-9);
+        assert_eq!(
+            state.measure.format_readout().as_deref(),
+            Some("L = 6,000 mm · ΔX 6,000 · ΔY 0 · ΔZ 0")
+        );
+
+        // Verify 3D diagonal (3, 4, 12) m => 13,000 mm exact.
+        assert!(state.record_measure_point([1.0, 2.0, 3.0]).is_none());
+        let diag = state
+            .record_measure_point([4.0, 6.0, 15.0])
+            .ok_or_else(|| AppError::InvalidInput("expected diagonal MeasureResult".to_owned()))?;
+        assert!((diag.dx_mm - 3000.0).abs() < 1e-9);
+        assert!((diag.dy_mm - 4000.0).abs() < 1e-9);
+        assert!((diag.dz_mm - 12000.0).abs() < 1e-9);
+        assert!((diag.dist_mm - 13000.0).abs() < 1e-9);
         Ok(())
     }
 }

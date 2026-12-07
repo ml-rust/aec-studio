@@ -31,7 +31,7 @@ use crate::rebar_detail::{
     MemberRebarSchedule, build_member_rebar_schedule, cage_point_to_world,
     should_render_cage_for_node,
 };
-use crate::state::{AppState, ThemeMode};
+use crate::state::{AppState, AppearanceProfile, AppearanceRule, ThemeMode};
 use crate::thermal_detail::{
     ThermalOrientation, meridian_thermal_envelope, thermal_heat_gain_color,
 };
@@ -54,6 +54,15 @@ pub struct FamilyPlacementGhost {
     pub rotation_rad: f32,
 }
 
+/// Role of an element within the currently focused clash pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClashPairRole {
+    /// First interfering element in the active clash pair (highlighted solid crimson red).
+    ElementA,
+    /// Second interfering element in the active clash pair (highlighted solid vivid cyan).
+    ElementB,
+}
+
 /// Host-coordinate AABB summary geometry for a federated external linked element.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LinkedSummaryBox {
@@ -69,6 +78,8 @@ pub struct LinkedSummaryBox {
     pub aabb_max: [f64; 3],
     /// Whether this element participates in a tracked clash.
     pub participates_in_clash: bool,
+    /// Role in the currently focused clash pair, if any.
+    pub active_clash_role: Option<ClashPairRole>,
 }
 
 /// 3D clash intersection marker captured for live coordination rendering.
@@ -158,6 +169,16 @@ pub struct ViewportSnapshot {
     pub show_clash_markers: bool,
     /// Currently selected / focused clash record identifier.
     pub selected_clash_id: Option<String>,
+    /// Element A GUID of the currently focused clash, if any.
+    pub active_clash_guid_a: Option<ElementGuid>,
+    /// Element B GUID of the currently focused clash, if any.
+    pub active_clash_guid_b: Option<ElementGuid>,
+    /// World-space 3D bounding box `(min, max)` in meters around the active clash volume.
+    pub active_clash_volume: Option<([f64; 3], [f64; 3])>,
+    /// Active Appearance Profiler preset for per-element RGBA overrides.
+    pub appearance_profile: AppearanceProfile,
+    /// Custom per-category RGBA override rules evaluated by the Appearance Profiler.
+    pub appearance_rules: Vec<AppearanceRule>,
     /// Active external linked-model summary geometry transformed into host coordinates.
     pub linked_summary: Vec<LinkedSummaryBox>,
     /// Active 3D clash intersection markers from `clash_session`.
@@ -188,7 +209,8 @@ impl ViewportSnapshot {
     /// Captures a [`ViewportSnapshot`] from `state`.
     #[must_use]
     pub fn from_state(state: &AppState) -> Self {
-        let (linked_summary, clash_markers) = build_clash_snapshot_items(state);
+        let clash_items = build_clash_snapshot_items(state);
+        let active_clash = state.active_clash();
         Self {
             snapshot: state.bus.snapshot(),
             cadr_cache: state.cadr_cache.clone(),
@@ -207,9 +229,14 @@ impl ViewportSnapshot {
             show_electrical: state.show_electrical,
             show_thermal_envelope: state.show_thermal_envelope,
             show_clash_markers: state.shows_clash_markers(),
-            selected_clash_id: state.active_clash().map(|c| c.id.clone()),
-            linked_summary,
-            clash_markers,
+            selected_clash_id: active_clash.map(|c| c.id.clone()),
+            active_clash_guid_a: active_clash.map(|c| c.guid_a.clone()),
+            active_clash_guid_b: active_clash.map(|c| c.guid_b.clone()),
+            active_clash_volume: clash_items.active_clash_volume,
+            appearance_profile: state.appearance_profile,
+            appearance_rules: state.appearance_rules.clone(),
+            linked_summary: clash_items.linked_summary,
+            clash_markers: clash_items.clash_markers,
             theme: state.theme,
             active_tool: state.authoring.active_tool,
             pending_start: state.authoring.pending_start,
@@ -234,7 +261,13 @@ impl ViewportSnapshot {
     }
 }
 
-fn build_clash_snapshot_items(state: &AppState) -> (Vec<LinkedSummaryBox>, Vec<ClashMarker>) {
+struct ClashSnapshotItems {
+    linked_summary: Vec<LinkedSummaryBox>,
+    clash_markers: Vec<ClashMarker>,
+    active_clash_volume: Option<([f64; 3], [f64; 3])>,
+}
+
+fn build_clash_snapshot_items(state: &AppState) -> ClashSnapshotItems {
     let clashes = state.clash_session.clashes();
     let mut clashing_keys: BTreeSet<(&str, &ElementGuid)> = BTreeSet::new();
     for rec in clashes {
@@ -243,6 +276,11 @@ fn build_clash_snapshot_items(state: &AppState) -> (Vec<LinkedSummaryBox>, Vec<C
             clashing_keys.insert((rec.link_b.as_str(), &rec.guid_b));
         }
     }
+
+    let active_clash = state.active_clash();
+    let active_id = active_clash.map(|c| c.id.as_str());
+    let mut aabb_a: Option<([f64; 3], [f64; 3])> = None;
+    let mut aabb_b: Option<([f64; 3], [f64; 3])> = None;
 
     let bounds_empty = state.world_bounds.is_empty();
     let wb_min = state.world_bounds.min;
@@ -254,6 +292,17 @@ fn build_clash_snapshot_items(state: &AppState) -> (Vec<LinkedSummaryBox>, Vec<C
         }
         for elem in &link.elements {
             let participates = clashing_keys.contains(&(link.id.as_str(), &elem.guid));
+            let active_role = active_clash.and_then(|rec| {
+                if rec.link_a == link.id && rec.guid_a == elem.guid {
+                    aabb_a = Some((elem.aabb_min, elem.aabb_max));
+                    Some(ClashPairRole::ElementA)
+                } else if rec.link_b == link.id && rec.guid_b == elem.guid {
+                    aabb_b = Some((elem.aabb_min, elem.aabb_max));
+                    Some(ClashPairRole::ElementB)
+                } else {
+                    None
+                }
+            });
             let overlaps_host = bounds_empty
                 || (elem.aabb_max[0] >= wb_min[0] - 1.0
                     && elem.aabb_min[0] <= wb_max[0] + 1.0
@@ -261,7 +310,7 @@ fn build_clash_snapshot_items(state: &AppState) -> (Vec<LinkedSummaryBox>, Vec<C
                     && elem.aabb_min[1] <= wb_max[1] + 1.0
                     && elem.aabb_max[2] >= wb_min[2] - 1.0
                     && elem.aabb_min[2] <= wb_max[2] + 0.5);
-            if participates || overlaps_host {
+            if participates || active_role.is_some() || overlaps_host {
                 linked_summary.push(LinkedSummaryBox {
                     link_id: link.id.clone(),
                     guid: elem.guid.clone(),
@@ -269,12 +318,40 @@ fn build_clash_snapshot_items(state: &AppState) -> (Vec<LinkedSummaryBox>, Vec<C
                     aabb_min: elem.aabb_min,
                     aabb_max: elem.aabb_max,
                     participates_in_clash: participates,
+                    active_clash_role: active_role,
                 });
             }
         }
     }
 
-    let active_id = state.active_clash().map(|c| c.id.as_str());
+    let active_clash_volume = active_clash.map(|rec| {
+        let p = rec.clash_point;
+        let min_half = 0.34_f64;
+        if let (Some((amin, amax)), Some((bmin, bmax))) = (aabb_a, aabb_b) {
+            let mut vmin = [0.0_f64; 3];
+            let mut vmax = [0.0_f64; 3];
+            for axis in 0..3 {
+                let lo = amin[axis].max(bmin[axis]);
+                let hi = amax[axis].min(bmax[axis]);
+                if hi > lo + 0.05 {
+                    let mid = 0.5 * (lo + hi);
+                    let half = (0.5 * (hi - lo) + 0.12).max(min_half);
+                    vmin[axis] = mid - half;
+                    vmax[axis] = mid + half;
+                } else {
+                    vmin[axis] = p[axis] - min_half;
+                    vmax[axis] = p[axis] + min_half;
+                }
+            }
+            (vmin, vmax)
+        } else {
+            (
+                [p[0] - min_half, p[1] - min_half, p[2] - min_half],
+                [p[0] + min_half, p[1] + min_half, p[2] + min_half],
+            )
+        }
+    });
+
     let clash_markers = clashes
         .iter()
         .map(|rec| ClashMarker {
@@ -285,7 +362,11 @@ fn build_clash_snapshot_items(state: &AppState) -> (Vec<LinkedSummaryBox>, Vec<C
         })
         .collect();
 
-    (linked_summary, clash_markers)
+    ClashSnapshotItems {
+        linked_summary,
+        clash_markers,
+        active_clash_volume,
+    }
 }
 
 fn build_family_ghost_from_state(state: &AppState) -> Option<FamilyPlacementGhost> {
@@ -351,6 +432,8 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &AppState) {
             || guard.latest.show_thermal_envelope != state.show_thermal_envelope
             || guard.latest.show_clash_markers != state.shows_clash_markers()
             || guard.latest.selected_clash_id != state.selected_clash_id
+            || guard.latest.appearance_profile != state.appearance_profile
+            || guard.latest.appearance_rules != state.appearance_rules
             || guard.latest.section_enabled != state.section_enabled
             || guard.latest.section_box != state.section_box
             || guard.latest.analysis_overlay != state.analysis_overlay
@@ -529,16 +612,14 @@ impl CachedCpuScene {
         let mut instance_transforms = self.instance_transforms.clone();
         let mut instance_nodes = self.instance_nodes.clone();
 
-        let xray_active = snap.show_rebar_cages
-            || snap.show_mep_systems
-            || snap.show_electrical
-            || snap.show_clash_markers;
+        let default_xray_active =
+            snap.show_rebar_cages || snap.show_mep_systems || snap.show_electrical;
         let mut instance_colors: Vec<[f32; 4]> = self
             .instance_nodes
             .iter()
             .enumerate()
             .map(|(idx, node_id)| {
-                let rgb = self
+                let base_rgb = self
                     .instance_color_overrides
                     .get(idx)
                     .copied()
@@ -546,22 +627,12 @@ impl CachedCpuScene {
                     .unwrap_or_else(|| {
                         architectural_material_color(&snap.snapshot, *node_id, idx, snap.theme)
                     });
-                let alpha = if xray_active {
-                    match self
-                        .instance_xray_roles
-                        .get(idx)
-                        .copied()
-                        .unwrap_or(RebarXrayRole::Opaque)
-                    {
-                        role if !is_role_xray_for_mode(role, snap) => 1.0,
-                        RebarXrayRole::SuspendedSlab => 0.12,
-                        RebarXrayRole::FrameMember | RebarXrayRole::CoreWall => 0.22,
-                        RebarXrayRole::Opaque => 1.0,
-                    }
-                } else {
-                    1.0
-                };
-                [rgb[0], rgb[1], rgb[2], alpha]
+                let xray_role = self
+                    .instance_xray_roles
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(RebarXrayRole::Opaque);
+                resolve_instance_rgba(snap, *node_id, base_rgb, xray_role, default_xray_active)
             })
             .collect();
 
@@ -682,6 +753,200 @@ impl CachedCpuScene {
             origin_shift_m: self.origin_shift_m,
         }
     }
+}
+
+const CLASH_ELEMENT_A_RGB: [f32; 3] = [0.94, 0.16, 0.22];
+const CLASH_ELEMENT_B_RGB: [f32; 3] = [0.04, 0.78, 0.94];
+const CLASH_DIM_ALPHA: f32 = 0.18;
+
+fn node_category_tag(node: &aecr_pig::PigNode) -> &'static str {
+    if let NodePayload::CustomJson(val) = &node.payload
+        && let Some(cat) = val.get("category").and_then(serde_json::Value::as_str)
+    {
+        return match cat {
+            "roof" => "roof",
+            "stair" | "ramp" => "stair",
+            "furniture" => "furniture",
+            "site_landscape" => "site",
+            "foundation" => "foundation",
+            "mep" | "duct" | "pipe" => "mep",
+            "electrical" => "electrical",
+            _ => "family",
+        };
+    }
+    let lower = node.name.to_ascii_lowercase();
+    if matches!(node.payload, NodePayload::CylinderSolid { .. }) || lower.contains("column") {
+        "column"
+    } else if lower.contains("beam") {
+        "beam"
+    } else if lower.contains("slab") || lower.contains("floor") {
+        "slab"
+    } else if lower.contains("wall") || lower.contains("core") {
+        "wall"
+    } else if lower.contains("footing") || lower.contains("foundation") || lower.contains("pile") {
+        "foundation"
+    } else if lower.contains("door") || lower.contains("window") {
+        "opening"
+    } else {
+        "element"
+    }
+}
+
+fn node_elevation_z_m(node: &aecr_pig::PigNode) -> f64 {
+    match &node.payload {
+        NodePayload::BoxSolid { origin, .. } | NodePayload::CylinderSolid { origin, .. } => {
+            origin[2]
+        }
+        NodePayload::Level { elevation_m, .. } => *elevation_m,
+        NodePayload::CustomJson(val) => val
+            .get("origin")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|a| a.get(2))
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+fn resolve_instance_rgba(
+    snap: &ViewportSnapshot,
+    node_id: NodeId,
+    base_rgb: [f32; 3],
+    xray_role: RebarXrayRole,
+    default_xray_active: bool,
+) -> [f32; 4] {
+    let node_opt = snap.snapshot.nodes.get(&node_id);
+
+    // 1. Custom per-category AppearanceRule overrides take highest priority.
+    if !snap.appearance_rules.is_empty()
+        && let Some(node) = node_opt
+    {
+        let cat = node_category_tag(node);
+        let name_lower = node.name.to_ascii_lowercase();
+        for rule in &snap.appearance_rules {
+            let needle = rule.match_category.trim().to_ascii_lowercase();
+            if !needle.is_empty()
+                && (cat == needle || name_lower.contains(&needle) || needle == "*")
+            {
+                return [
+                    rule.rgba[0].clamp(0.0, 1.0),
+                    rule.rgba[1].clamp(0.0, 1.0),
+                    rule.rgba[2].clamp(0.0, 1.0),
+                    rule.rgba[3].clamp(0.0, 1.0),
+                ];
+            }
+        }
+    }
+
+    // 2. Clash inspection mode or ClashXRay profile: highlight active pair, dim shells to ~18%.
+    if snap.show_clash_markers || snap.appearance_profile == AppearanceProfile::ClashXRay {
+        if let Some(node) = node_opt {
+            if snap.active_clash_guid_a.as_ref() == Some(&node.guid) {
+                return [
+                    CLASH_ELEMENT_A_RGB[0],
+                    CLASH_ELEMENT_A_RGB[1],
+                    CLASH_ELEMENT_A_RGB[2],
+                    1.0,
+                ];
+            }
+            if snap.active_clash_guid_b.as_ref() == Some(&node.guid) {
+                return [
+                    CLASH_ELEMENT_B_RGB[0],
+                    CLASH_ELEMENT_B_RGB[1],
+                    CLASH_ELEMENT_B_RGB[2],
+                    1.0,
+                ];
+            }
+        }
+        return [base_rgb[0], base_rgb[1], base_rgb[2], CLASH_DIM_ALPHA];
+    }
+
+    // 3. AppearanceProfile presets.
+    match snap.appearance_profile {
+        AppearanceProfile::Default => {
+            let alpha = if default_xray_active {
+                match xray_role {
+                    role if !is_role_xray_for_mode(role, snap) => 1.0,
+                    RebarXrayRole::SuspendedSlab => 0.12,
+                    RebarXrayRole::FrameMember | RebarXrayRole::CoreWall => 0.22,
+                    RebarXrayRole::Opaque => 1.0,
+                }
+            } else {
+                1.0
+            };
+            [base_rgb[0], base_rgb[1], base_rgb[2], alpha]
+        }
+        AppearanceProfile::ByDiscipline => {
+            let cat = node_opt.map_or("element", node_category_tag);
+            let rgb = match cat {
+                "column" | "beam" | "slab" | "foundation" => [0.24, 0.52, 0.86],
+                "wall" | "roof" | "stair" | "opening" | "furniture" => [0.16, 0.68, 0.64],
+                "mep" => [0.08, 0.76, 0.88],
+                "electrical" => [0.94, 0.74, 0.16],
+                "site" => [0.36, 0.68, 0.34],
+                _ => [0.58, 0.64, 0.72],
+            };
+            [rgb[0], rgb[1], rgb[2], 1.0]
+        }
+        AppearanceProfile::ByLevel => {
+            let z = node_opt.map_or(0.0, node_elevation_z_m);
+            let rgb = if z < 1.8 {
+                [0.16, 0.72, 0.50]
+            } else if z < 5.4 {
+                [0.22, 0.58, 0.92]
+            } else if z < 9.0 {
+                [0.56, 0.42, 0.90]
+            } else {
+                [0.94, 0.62, 0.16]
+            };
+            [rgb[0], rgb[1], rgb[2], 1.0]
+        }
+        AppearanceProfile::ByStructuralRole => {
+            let cat = node_opt.map_or("element", node_category_tag);
+            let rgb = match cat {
+                "column" => [0.28, 0.38, 0.86],
+                "beam" => [0.94, 0.62, 0.14],
+                "slab" => [0.54, 0.64, 0.76],
+                "wall" => [0.84, 0.28, 0.30],
+                "foundation" => [0.64, 0.44, 0.28],
+                "roof" => [0.76, 0.38, 0.24],
+                _ => [0.60, 0.68, 0.76],
+            };
+            [rgb[0], rgb[1], rgb[2], 1.0]
+        }
+        AppearanceProfile::ClashXRay => [base_rgb[0], base_rgb[1], base_rgb[2], CLASH_DIM_ALPHA],
+    }
+}
+
+fn clash_volume_wireframe_edges(
+    vmin: [f64; 3],
+    vmax: [f64; 3],
+    origin_shift_m: [f64; 3],
+) -> [([f32; 3], [f32; 3]); 12] {
+    let lo = shift_point_f64(vmin, origin_shift_m);
+    let hi = shift_point_f64(vmax, origin_shift_m);
+    let c000 = [lo[0], lo[1], lo[2]];
+    let c100 = [hi[0], lo[1], lo[2]];
+    let c010 = [lo[0], hi[1], lo[2]];
+    let c110 = [hi[0], hi[1], lo[2]];
+    let c001 = [lo[0], lo[1], hi[2]];
+    let c101 = [hi[0], lo[1], hi[2]];
+    let c011 = [lo[0], hi[1], hi[2]];
+    let c111 = [hi[0], hi[1], hi[2]];
+    [
+        (c000, c100),
+        (c100, c110),
+        (c110, c010),
+        (c010, c000),
+        (c001, c101),
+        (c101, c111),
+        (c111, c011),
+        (c011, c001),
+        (c000, c001),
+        (c100, c101),
+        (c110, c111),
+        (c010, c011),
+    ]
 }
 
 /// Builds a [`UnifiedSceneMesh`] combining PIG solids, `CustomJson` families, rebar bars, and
@@ -1113,11 +1378,16 @@ fn append_clash_coord_unified(
     instance_colors: &mut Vec<[f32; 4]>,
 ) {
     for box_item in &snap.linked_summary {
-        let rgb = linked_discipline_color(&box_item.discipline);
-        let alpha = if box_item.participates_in_clash {
-            1.0
-        } else {
-            0.35
+        let (rgb, alpha) = match box_item.active_clash_role {
+            Some(ClashPairRole::ElementA) => (CLASH_ELEMENT_A_RGB, 1.0),
+            Some(ClashPairRole::ElementB) => (CLASH_ELEMENT_B_RGB, 1.0),
+            None if box_item.participates_in_clash => {
+                (linked_discipline_color(&box_item.discipline), 0.68)
+            }
+            None => (
+                linked_discipline_color(&box_item.discipline),
+                CLASH_DIM_ALPHA,
+            ),
         };
         let inst = push_overlay_instance(
             [rgb[0], rgb[1], rgb[2], alpha],
@@ -1143,6 +1413,37 @@ fn append_clash_coord_unified(
             vertex_instance,
         };
         buffers.push_box(o, size, inst);
+    }
+
+    if let Some((vmin, vmax)) = snap.active_clash_volume {
+        let wire_inst = push_overlay_instance(
+            [0.98, 0.24, 0.28, 1.0],
+            instance_transforms,
+            instance_nodes,
+            instance_colors,
+        );
+        let mut buffers = MeshBuffers {
+            positions,
+            normals,
+            indices: opaque_indices,
+            vertex_instance,
+        };
+        let bar_t = 0.028_f32;
+        for (a, b) in clash_volume_wireframe_edges(vmin, vmax, origin_shift_m) {
+            let min_p = [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])];
+            let max_p = [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
+            let o = [
+                min_p[0] - 0.5 * bar_t,
+                min_p[1] - 0.5 * bar_t,
+                min_p[2] - 0.5 * bar_t,
+            ];
+            let sz = [
+                (max_p[0] - min_p[0]).max(0.0) + bar_t,
+                (max_p[1] - min_p[1]).max(0.0) + bar_t,
+                (max_p[2] - min_p[2]).max(0.0) + bar_t,
+            ];
+            buffers.push_box(o, sz, wire_inst);
+        }
     }
 
     for marker in &snap.clash_markers {
@@ -2717,21 +3018,30 @@ fn rasterize_cpu_scene(
 
     let instance_states =
         GpuCompositor::pack_instance_states(&scene.instance_nodes, &snap.overlay_states);
-    let instance_colors: Vec<[f32; 3]> = scene
+    let default_xray_active =
+        snap.show_rebar_cages || snap.show_mep_systems || snap.show_electrical;
+    let instance_rgba: Vec<[f32; 4]> = scene
         .instance_nodes
         .iter()
         .enumerate()
         .map(|(idx, node_id)| {
-            scene
+            let base_rgb = scene
                 .instance_color_overrides
                 .get(idx)
                 .copied()
                 .flatten()
                 .unwrap_or_else(|| {
                     architectural_material_color(&snap.snapshot, *node_id, idx, snap.theme)
-                })
+                });
+            let xray_role = scene
+                .instance_xray_roles
+                .get(idx)
+                .copied()
+                .unwrap_or(RebarXrayRole::Opaque);
+            resolve_instance_rgba(snap, *node_id, base_rgb, xray_role, default_xray_active)
         })
         .collect();
+    let instance_colors: Vec<[f32; 3]> = instance_rgba.iter().map(|c| [c[0], c[1], c[2]]).collect();
 
     let section_planes = snap.section_box.to_gpu_planes(shift);
     let eye_f64 = snap.camera.eye();
@@ -2768,7 +3078,8 @@ fn rasterize_cpu_scene(
         draw_civil_site_3d(&ctx, &mut color_buf, &mut depth_buf);
     }
 
-    let xray_active = snap.show_rebar_cages || snap.show_mep_systems || snap.show_electrical;
+    let has_translucent_instances = instance_rgba.iter().any(|c| c[3] < 0.999);
+    let xray_active = default_xray_active || snap.show_clash_markers || has_translucent_instances;
 
     for tri in scene.indices.as_chunks::<3>().0 {
         let (Ok(i0), Ok(i1), Ok(i2)) = (
@@ -2795,16 +3106,7 @@ fn rasterize_cpu_scene(
         if v0.state == OverlayState::Added as u32 && ctx.render_mode != RenderMode::DiffOverlay {
             continue;
         }
-        if xray_active
-            && is_role_xray_for_mode(
-                scene
-                    .instance_xray_roles
-                    .get(v0.inst_idx)
-                    .copied()
-                    .unwrap_or(RebarXrayRole::Opaque),
-                snap,
-            )
-        {
+        if instance_rgba.get(v0.inst_idx).is_some_and(|c| c[3] < 0.999) {
             continue;
         }
         let Some(v1) = load_vertex(
@@ -2893,14 +3195,29 @@ fn rasterize_cpu_scene(
         if snap.show_clash_markers {
             draw_clash_coordination_3d(&ctx, snap, &mut color_buf, &mut depth_buf);
         }
-        rasterize_xray_concrete_shells(
-            &ctx,
-            scene,
-            &instance_states,
-            &opaque_depth,
-            &mut color_buf,
-            snap.show_mep_systems || snap.show_electrical || snap.show_clash_markers,
-        );
+        let use_legacy_xray_shells = default_xray_active
+            && !snap.show_clash_markers
+            && snap.appearance_profile == AppearanceProfile::Default
+            && snap.appearance_rules.is_empty();
+        if use_legacy_xray_shells {
+            rasterize_xray_concrete_shells(
+                &ctx,
+                scene,
+                &instance_states,
+                &opaque_depth,
+                &mut color_buf,
+                snap.show_mep_systems || snap.show_electrical,
+            );
+        } else if has_translucent_instances {
+            rasterize_translucent_instances(
+                &ctx,
+                scene,
+                &instance_states,
+                &instance_rgba,
+                &opaque_depth,
+                &mut color_buf,
+            );
+        }
         Some(opaque_depth)
     } else {
         None
@@ -3099,10 +3416,15 @@ fn draw_clash_coordination_3d(
         };
         for box_item in &snap.linked_summary {
             let inst_idx = inst_colors.len() as i32;
-            inst_colors.push((
-                linked_discipline_color(&box_item.discipline),
-                box_item.participates_in_clash,
-            ));
+            let (col, is_opaque) = match box_item.active_clash_role {
+                Some(ClashPairRole::ElementA) => (CLASH_ELEMENT_A_RGB, true),
+                Some(ClashPairRole::ElementB) => (CLASH_ELEMENT_B_RGB, true),
+                None if box_item.participates_in_clash => {
+                    (linked_discipline_color(&box_item.discipline), true)
+                }
+                None => (linked_discipline_color(&box_item.discipline), false),
+            };
+            inst_colors.push((col, is_opaque));
             let o = shift_point_f64(box_item.aabb_min, shift);
             let size = [
                 (box_item.aabb_max[0] - box_item.aabb_min[0]).max(0.02) as f32,
@@ -3170,7 +3492,7 @@ fn draw_clash_coordination_3d(
                 nrm,
                 0.15,
                 20.0,
-                0.35,
+                CLASH_DIM_ALPHA,
                 0.0,
                 |_| base_col,
                 color_buf,
@@ -3281,6 +3603,133 @@ fn draw_clash_coordination_3d(
                 );
             }
         }
+    }
+
+    // Draw a crisp 3D projected wireframe box around the active clash volume.
+    if let Some((vmin, vmax)) = snap.active_clash_volume {
+        let wire_rgba = match ctx.theme {
+            ThemeMode::Dark => [248_u8, 113, 113, 245],
+            ThemeMode::Light => [220_u8, 38, 38, 245],
+        };
+        let mut wire_depth = vec![f32::INFINITY; ctx.width.saturating_mul(ctx.height)];
+        for (a, b) in clash_volume_wireframe_edges(vmin, vmax, shift) {
+            draw_edge_line_3d(
+                color_buf,
+                &wire_depth,
+                ctx.width,
+                ctx.height,
+                &ctx.vp,
+                a,
+                b,
+                wire_rgba,
+                &ctx.section_planes,
+                ctx.section_enabled,
+            );
+            // Offset slightly in Z for a crisp 2px architectural wireframe read.
+            let a2 = [a[0], a[1], a[2] + 0.012];
+            let b2 = [b[0], b[1], b[2] + 0.012];
+            draw_edge_line_3d(
+                color_buf,
+                &wire_depth,
+                ctx.width,
+                ctx.height,
+                &ctx.vp,
+                a2,
+                b2,
+                wire_rgba,
+                &ctx.section_planes,
+                ctx.section_enabled,
+            );
+        }
+        wire_depth.clear();
+    }
+}
+
+fn rasterize_translucent_instances(
+    ctx: &RasterContext<'_>,
+    scene: &CachedCpuScene,
+    instance_states: &[i32],
+    instance_rgba: &[[f32; 4]],
+    opaque_depth: &[f32],
+    color_buf: &mut [u8],
+) {
+    let mut layer_depth = opaque_depth.to_vec();
+    for tri in scene.indices.as_chunks::<3>().0 {
+        let (Ok(i0), Ok(i1), Ok(i2)) = (
+            usize::try_from(tri[0]),
+            usize::try_from(tri[1]),
+            usize::try_from(tri[2]),
+        ) else {
+            continue;
+        };
+        let Some(v0) = load_vertex(
+            i0,
+            &scene.positions,
+            &scene.normals,
+            &scene.vertex_instance,
+            &scene.instance_transforms,
+            instance_states,
+            &scene.instance_fea_profiles,
+            &ctx.vp,
+            false,
+        ) else {
+            continue;
+        };
+        if v0.state == OverlayState::Added as u32 && ctx.render_mode != RenderMode::DiffOverlay {
+            continue;
+        }
+        let rgba = instance_rgba
+            .get(v0.inst_idx)
+            .copied()
+            .unwrap_or([0.65, 0.72, 0.80, 1.0]);
+        if rgba[3] >= 0.999 || rgba[3] <= 0.001 {
+            continue;
+        }
+        let (Some(v1), Some(v2)) = (
+            load_vertex(
+                i1,
+                &scene.positions,
+                &scene.normals,
+                &scene.vertex_instance,
+                &scene.instance_transforms,
+                instance_states,
+                &scene.instance_fea_profiles,
+                &ctx.vp,
+                false,
+            ),
+            load_vertex(
+                i2,
+                &scene.positions,
+                &scene.normals,
+                &scene.vertex_instance,
+                &scene.instance_transforms,
+                instance_states,
+                &scene.instance_fea_profiles,
+                &ctx.vp,
+                false,
+            ),
+        ) else {
+            continue;
+        };
+        let pts = [v0.world_pos, v1.world_pos, v2.world_pos];
+        let nrm = normalize3_f32([
+            v0.world_nrm[0] + v1.world_nrm[0] + v2.world_nrm[0],
+            v0.world_nrm[1] + v1.world_nrm[1] + v2.world_nrm[1],
+            v0.world_nrm[2] + v1.world_nrm[2] + v2.world_nrm[2],
+        ]);
+        let rgb = [rgba[0], rgba[1], rgba[2]];
+        rasterize_world_tri_shaded_alpha(
+            ctx,
+            pts,
+            nrm,
+            0.12,
+            18.0,
+            rgba[3],
+            0.0,
+            |_| rgb,
+            color_buf,
+            &mut layer_depth,
+        );
     }
 }
 
@@ -8050,7 +8499,7 @@ mod tests {
 
     use super::{AecrViewportWidget, ViewportSnapshot, new_shared_bridge, render_cpu_rgba8};
     use crate::error::AppError;
-    use crate::state::{AppState, ThemeMode};
+    use crate::state::{AppState, AppearanceProfile, AppearanceRule, ThemeMode};
 
     #[test]
     fn cpu_rasterizer_renders_shaded_non_uniform_bim_frame_in_dark_and_light()
@@ -8764,6 +9213,70 @@ mod tests {
             .filter(|px| **px != super::DARK_CLEAR_RGBA_U8)
             .count();
         assert!(non_bg > 50, "expected rendered GDM2000 beam pixels");
+        Ok(())
+    }
+
+    #[test]
+    fn appearance_profile_and_rules_propagate_rgba_into_unified_scene_mesh() -> Result<(), AppError>
+    {
+        let mut state = AppState::with_demo_scene()?;
+
+        // 1. Default profile produces opaque architectural colors.
+        let default_snap = ViewportSnapshot::from_state(&state);
+        let default_mesh = super::build_unified_gpu_mesh(&default_snap).ok_or_else(|| {
+            AppError::InvalidInput("default build_unified_gpu_mesh returned None".to_owned())
+        })?;
+        assert!(!default_mesh.instance_colors.is_empty());
+        assert!(
+            default_mesh
+                .instance_colors
+                .iter()
+                .all(|c| (c[3] - 1.0).abs() < 1e-6)
+        );
+
+        // 2. ClashXRay profile dims non-clashing shells to ~18% opacity and moves them into alpha pass.
+        state.set_appearance_profile(AppearanceProfile::ClashXRay);
+        let xray_snap = ViewportSnapshot::from_state(&state);
+        let xray_mesh = super::build_unified_gpu_mesh(&xray_snap).ok_or_else(|| {
+            AppError::InvalidInput("xray build_unified_gpu_mesh returned None".to_owned())
+        })?;
+        assert!(
+            xray_mesh
+                .instance_colors
+                .iter()
+                .any(|c| (c[3] - 0.18).abs() < 1e-5),
+            "expected ~18% alpha instances in ClashXRay profile"
+        );
+        assert!(
+            usize::try_from(xray_mesh.opaque_index_count).unwrap_or(0) < xray_mesh.indices.len(),
+            "expected translucent indices after opaque_index_count"
+        );
+
+        // 3. Custom AppearanceRule overrides matching category RGBA verbatim.
+        state.set_appearance_profile(AppearanceProfile::Default);
+        let custom_rgba = [0.95_f32, 0.25, 0.75, 0.42];
+        state.set_appearance_rules(vec![AppearanceRule {
+            match_category: "column".to_owned(),
+            rgba: custom_rgba,
+        }]);
+        let rule_snap = ViewportSnapshot::from_state(&state);
+        let rule_mesh = super::build_unified_gpu_mesh(&rule_snap).ok_or_else(|| {
+            AppError::InvalidInput("rule build_unified_gpu_mesh returned None".to_owned())
+        })?;
+        let matched_count = rule_mesh
+            .instance_colors
+            .iter()
+            .filter(|c| {
+                (c[0] - custom_rgba[0]).abs() < 1e-5
+                    && (c[1] - custom_rgba[1]).abs() < 1e-5
+                    && (c[2] - custom_rgba[2]).abs() < 1e-5
+                    && (c[3] - custom_rgba[3]).abs() < 1e-5
+            })
+            .count();
+        assert!(
+            matched_count > 0,
+            "expected column instances to receive custom AppearanceRule RGBA"
+        );
         Ok(())
     }
 }
