@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use aecr::coordination::ClashStatus;
 use aecr_ai::DiffReviewStatus;
-use aecr_cost::format_minor_units;
+use aecr_cost::{compute_material_takeoff, format_minor_units};
 use aecr_pig::{
     Command, ContentHash, ElementGuid, NodeId, NodeKind, NodePayload, PigNode, VerificationState,
+    aec_material_registry, material_pbr_rgba, resolve_aec_material,
 };
 use axp_core::{
     Error as AxpError, HostStateStore, InProcessOutput, InProcessProvider, Provider,
@@ -32,6 +33,7 @@ pub const AEC_CAPABILITY_NAMES: &[&str] = &[
     "aec.list_clashes",
     "aec.get_timeliner_status",
     "aec.get_thermal_summary",
+    "aec.lookup_material",
     "aec.export_boq_csv",
     "aec.propose_add_wall",
     "aec.propose_resize_member",
@@ -1033,6 +1035,74 @@ pub fn build_aec_provider(
                             "decision": format!("{other:?}"),
                         })),
                     }
+                })
+            },
+        );
+    }
+
+    // 13. aec.lookup_material (read-only, matlr 0.2.0)
+    {
+        builder = builder.capability_with_meta(
+            "aec.lookup_material",
+            "Resolve EC2/EC3 BIM grade or preset ID to density, stiffness, PBR color, and embodied carbon",
+            "aec.lookup_material(grade_or_id: string, volume_m3?: number) -> MaterialCard",
+            json!({
+                "type": "object",
+                "properties": {
+                    "grade_or_id": { "type": "string", "minLength": 1 },
+                    "volume_m3": { "type": "number", "exclusiveMinimum": 0.0 }
+                },
+                "required": ["grade_or_id"],
+                "additionalProperties": false
+            }),
+            Some(json!({
+                "type": "object",
+                "properties": {
+                    "material_id": { "type": "string" },
+                    "display_name": { "type": "string" },
+                    "density_kg_m3": { "type": "number" },
+                    "mass_kg": { "type": "number" },
+                    "embodied_carbon_kg_co2e": { "type": ["number", "null"] },
+                    "thermal_conductivity_w_mk": { "type": ["number", "null"] },
+                    "pbr_rgba": { "type": "array", "items": { "type": "number" } }
+                },
+                "required": ["material_id", "display_name", "density_kg_m3", "mass_kg", "pbr_rgba"]
+            })),
+            read_only_annotations(),
+            move |params, _ctx| {
+                Box::pin(async move {
+                    let grade_or_id = params
+                        .get("grade_or_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| AxpError::InvalidParams {
+                            reason: "grade_or_id must be a non-empty string".to_owned(),
+                        })?;
+                    let volume_m3 = params
+                        .get("volume_m3")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(1.0);
+                    let registry = aec_material_registry();
+                    let solid =
+                        resolve_aec_material(&registry, grade_or_id).ok_or_else(|| {
+                            AxpError::InvalidParams {
+                                reason: format!("unknown BIM material or grade '{grade_or_id}'"),
+                            }
+                        })?;
+                    let takeoff = compute_material_takeoff(&registry, grade_or_id, volume_m3)
+                        .map_err(|err| AxpError::InvalidParams {
+                            reason: err.to_string(),
+                        })?;
+                    let rgba = material_pbr_rgba(solid);
+                    InProcessOutput::json(&json!({
+                        "material_id": takeoff.material_id,
+                        "display_name": takeoff.display_name,
+                        "volume_m3": takeoff.volume_m3,
+                        "density_kg_m3": takeoff.density_kg_m3,
+                        "mass_kg": takeoff.mass_kg,
+                        "embodied_carbon_kg_co2e": takeoff.embodied_carbon_kg_co2e,
+                        "thermal_conductivity_w_mk": takeoff.thermal_conductivity_w_mk,
+                        "pbr_rgba": rgba,
+                    }))
                 })
             },
         );

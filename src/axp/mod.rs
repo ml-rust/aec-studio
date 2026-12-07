@@ -39,10 +39,30 @@ mod tests {
         let workspace = std::env::temp_dir();
         let (sid, _token) = host.open_session(&workspace, None).await?;
 
-        // 1. find_tools discovers all 12 registered capabilities.
+        // 1. find_tools discovers all 13 registered capabilities (including matlr lookup).
         let found = host.find_tools(&sid, None, Some("aec"), Some(50))?;
         assert_eq!(found.entries.len(), AEC_CAPABILITY_NAMES.len());
-        assert!(found.entries.len() >= 12);
+        assert!(found.entries.len() >= 13);
+
+        let mat_resp = host
+            .run_tool(
+                &sid,
+                "aec.lookup_material",
+                serde_json::json!({ "grade_or_id": "C30/37", "volume_m3": 2.0 }),
+                false,
+                None,
+                Some(5000),
+            )
+            .await?;
+        let mat_result = mat_resp
+            .result
+            .as_ref()
+            .ok_or_else(|| AppError::InvalidInput("missing matlr lookup result".to_owned()))?;
+        assert!(
+            mat_result["mass_kg"]
+                .as_f64()
+                .is_some_and(|mass| mass > 4000.0)
+        );
 
         // 2. inspect_tools fetches on-demand JSON Schemas & annotations.
         let inspected = host.inspect_tools(
