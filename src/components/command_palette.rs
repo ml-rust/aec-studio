@@ -13,7 +13,8 @@ use crate::io::{
     export_selected_rebar_ifc43, export_sld_svg_file, export_with_dialog_status,
 };
 use crate::state::{
-    AppState, AppearanceProfile, LightingPreset, NavigationMode, StudioView, ThemeMode,
+    AppState, AppearanceProfile, LightingPreset, NavigationMode, OrthoViewMode, StudioView,
+    ThemeMode,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -77,6 +78,7 @@ enum PaletteAction {
     PasteSelected,
     FitView,
     SetNavigationMode(NavigationMode),
+    SetOrthoViewMode(OrthoViewMode),
     SetAppearanceProfile(AppearanceProfile),
     SetLightingPreset(LightingPreset),
     ToggleMeasure3D,
@@ -296,6 +298,30 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         shortcut: Some("WASD+QE"),
         icon: PaletteIcon::Compass,
         action: PaletteAction::SetNavigationMode(NavigationMode::Fly),
+    },
+    PaletteEntry {
+        id: "act-ortho-section",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Switch 2D Pane to Section A–A",
+        shortcut: None,
+        icon: PaletteIcon::SectionBox,
+        action: PaletteAction::SetOrthoViewMode(OrthoViewMode::SectionAA),
+    },
+    PaletteEntry {
+        id: "act-ortho-north-elev",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Switch 2D Pane to North Elevation",
+        shortcut: None,
+        icon: PaletteIcon::Layers,
+        action: PaletteAction::SetOrthoViewMode(OrthoViewMode::NorthElevation),
+    },
+    PaletteEntry {
+        id: "act-ortho-callout",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Switch 2D Pane to Callout",
+        shortcut: None,
+        icon: PaletteIcon::Layers,
+        action: PaletteAction::SetOrthoViewMode(OrthoViewMode::Callout),
     },
     PaletteEntry {
         id: "act-measure-3d",
@@ -715,6 +741,11 @@ fn execute_palette_action(app: &mut AppState, action: PaletteAction) {
         PaletteAction::SetNavigationMode(mode) => {
             app.set_navigation_mode(mode);
         }
+        PaletteAction::SetOrthoViewMode(mode) => {
+            app.set_studio_view(StudioView::Model3D);
+            app.set_multiview_split(true);
+            app.set_ortho_view_mode(mode);
+        }
         PaletteAction::SetAppearanceProfile(profile) => {
             app.set_appearance_profile(profile);
         }
@@ -854,7 +885,22 @@ mod tests {
 
     #[test]
     fn palette_entries_cover_all_commands() {
-        assert_eq!(PALETTE_ENTRIES.len(), 45);
+        assert_eq!(PALETTE_ENTRIES.len(), 48);
+        assert!(
+            PALETTE_ENTRIES
+                .iter()
+                .any(|e| e.label == "Switch 2D Pane to Section A–A")
+        );
+        assert!(
+            PALETTE_ENTRIES
+                .iter()
+                .any(|e| e.label == "Switch 2D Pane to North Elevation")
+        );
+        assert!(
+            PALETTE_ENTRIES
+                .iter()
+                .any(|e| e.label == "Switch 2D Pane to Callout")
+        );
         assert!(
             PALETTE_ENTRIES
                 .iter()

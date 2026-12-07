@@ -33,7 +33,7 @@ use crate::components::viewport::Viewport;
 use crate::shortcuts::{KeyChord, match_shortcut_for_focus};
 use crate::state::{
     AppState, BottomDrawerTab, BrowserTab, DraftRecoveryBanner, InspectorTab, NavigationMode,
-    StudioView, ThemeMode, WorkspaceRole,
+    OrthoViewMode, StudioView, ThemeMode, WorkspaceRole,
 };
 use crate::viewport_bridge::{SharedViewportBridge, new_shared_bridge, sync_bridge};
 
@@ -359,6 +359,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         has_drawer,
         tab_3d_title,
         plan_pane_title,
+        plan_pane_scale,
         pending_recovery,
     ) = {
         let current = state.read();
@@ -372,11 +373,27 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             selection_signal.set(next_sel);
         }
         let (_, plan_lvl_name, plan_lvl_elev) = current.active_plan_level();
-        let plan_title = if plan_lvl_elev.abs() < 1e-6 {
-            format!("{plan_lvl_name} Plan (0.0 m)")
-        } else {
-            format!("{plan_lvl_name} Plan ({plan_lvl_elev:+.1} m)")
+        let ortho_mode = current.ortho_view_mode;
+        let plan_title = match ortho_mode {
+            OrthoViewMode::Plan => {
+                if plan_lvl_elev.abs() < 1e-6 {
+                    format!("{plan_lvl_name} Plan (0.0 m)")
+                } else {
+                    format!("{plan_lvl_name} Plan ({plan_lvl_elev:+.1} m)")
+                }
+            }
+            OrthoViewMode::SectionAA => "Section A–A · X–Z Cut".to_owned(),
+            OrthoViewMode::NorthElevation => "North Elevation · Grids 1–4".to_owned(),
+            OrthoViewMode::Callout => {
+                let focus_name = current
+                    .selected_ids
+                    .last()
+                    .and_then(|&id| current.bus.graph().get(id))
+                    .map_or("Column C-204", |n| n.name.as_str());
+                format!("Callout · {focus_name}")
+            }
         };
+        let plan_scale = ortho_mode.scale_label();
         (
             current.studio_view,
             current.theme,
@@ -391,6 +408,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 current.show_rebar_cages,
             ),
             plan_title,
+            plan_scale,
             current.pending_draft_recovery.clone(),
         )
     };
@@ -431,7 +449,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                                 div { class: "multiview-pane-header",
                                                     span { class: "field-value-mono", "{plan_pane_title}" }
                                                     div { class: "multiview-pane-actions",
-                                                        span { class: "pill-badge badge-muted", "1:100" }
+                                                        span { class: "pill-badge badge-muted tabular-nums", "{plan_pane_scale}" }
                                                         button {
                                                             class: "pane-icon-btn",
                                                             title: "Maximize Plan Sheet",

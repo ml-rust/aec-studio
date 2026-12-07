@@ -30,7 +30,10 @@ use crate::io::{
     export_saf_file, export_sheet_file, export_sld_svg_file, export_with_dialog_status,
     pavilion_duct_summary,
 };
-use crate::state::{AppState, ScheduleField, StudioView, ThemeMode, resolve_active_plan_level};
+use crate::state::{
+    AppState, ConflictResolution, OrthoViewMode, ScheduleField, StudioView, ThemeMode,
+    resolve_active_plan_level,
+};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 use crate::virtual_table::{VirtualRowBuffer, VirtualTableWindow, compute_virtual_slice};
 
@@ -447,7 +450,7 @@ pub fn CivilSheetView() -> Element {
                 }
                 div { class: "view-actions",
                     button {
-                        class: "btn",
+                        class: "btn btn-active",
                         onclick: move |_| {
                             run_export(CivilSheetExportFormat::Pdf, "pdf", "PDF Document", "PDF")
                         },
@@ -466,7 +469,7 @@ pub fn CivilSheetView() -> Element {
                         "Export DXF R2018"
                     }
                     button {
-                        class: "btn btn-active",
+                        class: "btn",
                         onclick: move |_| {
                             run_export(CivilSheetExportFormat::Svg, "svg", "SVG Drawing", "SVG")
                         },
@@ -1358,21 +1361,738 @@ fn extract_plan_viewport_scene_with_underlay(
 
 /// Live 2D structural framing CAD viewport pane driven directly by `state.bus.graph()` and
 /// `state.selected` on the active level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrthoElemKind {
+    Slab,
+    Column,
+    Beam,
+    Wall,
+    Family,
+}
+
+#[derive(Debug, Clone)]
+struct OrthoRawSolid {
+    node_id: NodeId,
+    name: String,
+    kind: OrthoElemKind,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    min_z: f64,
+    max_z: f64,
+    selected: bool,
+}
+
+#[derive(Debug, Clone)]
+struct OrthoRectSvg {
+    node_id: NodeId,
+    kind: OrthoElemKind,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    is_cut: bool,
+    selected: bool,
+}
+
+#[derive(Debug, Clone)]
+struct OrthoLevelSvg {
+    node_id: NodeId,
+    y: f64,
+    x1: f64,
+    x2: f64,
+    label_left_pct: f64,
+    label_top_pct: f64,
+    label: String,
+}
+
+#[derive(Debug, Clone)]
+struct OrthoGridSvg {
+    node_id: NodeId,
+    x: f64,
+    y1: f64,
+    y2: f64,
+    bubble_x: f64,
+    bubble_y: f64,
+    label_left_pct: f64,
+    label_top_pct: f64,
+    label: String,
+    selected: bool,
+}
+
+#[derive(Debug, Clone)]
+struct OrthoViewportScene {
+    mode: OrthoViewMode,
+    subtitle: String,
+    levels: Vec<OrthoLevelSvg>,
+    grids: Vec<OrthoGridSvg>,
+    elements: Vec<OrthoRectSvg>,
+    dims: Vec<PlanDimChainSvg>,
+    callouts: Vec<PlanCalloutSvg>,
+    ground_y: Option<f64>,
+    is_empty: bool,
+}
+
+fn short_level_marker(name: &str, elev_m: f64) -> String {
+    let lower = name.to_ascii_lowercase();
+    let tag = if lower.contains("roof") {
+        "Roof".to_owned()
+    } else if let Some(rest) = lower.strip_prefix("level ") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            name.split('(').next().unwrap_or(name).trim().to_owned()
+        } else {
+            format!("L{digits}")
+        }
+    } else {
+        name.split('(').next().unwrap_or(name).trim().to_owned()
+    };
+    let sign = if elev_m >= 0.0 { "+" } else { "" };
+    format!("{tag} {sign}{elev_m:.1} m")
+}
+
+fn extract_ortho_raw_solid(node: &PigNode, selected: bool) -> Option<OrthoRawSolid> {
+    match &node.payload {
+        NodePayload::BoxSolid { origin, size } => {
+            if !origin.iter().all(|v| v.is_finite())
+                || !size.iter().all(|v| v.is_finite())
+                || size[0] <= 1e-4
+                || size[1] <= 1e-4
+                || size[2] <= 1e-4
+            {
+                return None;
+            }
+            let lower = node.name.to_ascii_lowercase();
+            let kind = if lower.contains("slab")
+                || (size[2] <= 0.45 && size[0] >= 2.0 && size[1] >= 2.0)
+            {
+                OrthoElemKind::Slab
+            } else if lower.contains("column")
+                || (size[2] > size[0].max(size[1]) * 1.5 && size[0] <= 1.5 && size[1] <= 1.5)
+            {
+                OrthoElemKind::Column
+            } else if lower.contains("beam")
+                || (size[2] <= 1.2 && (size[0] >= 1.5 || size[1] >= 1.5))
+            {
+                OrthoElemKind::Beam
+            } else {
+                OrthoElemKind::Wall
+            };
+            Some(OrthoRawSolid {
+                node_id: node.id,
+                name: node.name.clone(),
+                kind,
+                min_x: origin[0],
+                max_x: origin[0] + size[0],
+                min_y: origin[1],
+                max_y: origin[1] + size[1],
+                min_z: origin[2],
+                max_z: origin[2] + size[2],
+                selected,
+            })
+        }
+        NodePayload::CylinderSolid {
+            origin,
+            axis,
+            radius,
+            height,
+        } => {
+            if !origin.iter().all(|v| v.is_finite())
+                || !axis.iter().all(|v| v.is_finite())
+                || !radius.is_finite()
+                || !height.is_finite()
+                || *radius <= 1e-4
+                || *height <= 1e-4
+            {
+                return None;
+            }
+            let z_end = origin[2] + axis[2] * *height;
+            Some(OrthoRawSolid {
+                node_id: node.id,
+                name: node.name.clone(),
+                kind: OrthoElemKind::Column,
+                min_x: origin[0] - *radius,
+                max_x: origin[0] + *radius,
+                min_y: origin[1] - *radius,
+                max_y: origin[1] + *radius,
+                min_z: origin[2].min(z_end),
+                max_z: origin[2].max(z_end),
+                selected,
+            })
+        }
+        NodePayload::CustomJson(val) => {
+            if let Ok(wall) = WallSpec::deserialize(val) {
+                let ht = 0.5 * wall.assembly.total_thickness_m().max(0.05);
+                return Some(OrthoRawSolid {
+                    node_id: node.id,
+                    name: node.name.clone(),
+                    kind: OrthoElemKind::Wall,
+                    min_x: wall.start[0].min(wall.end[0]) - ht,
+                    max_x: wall.start[0].max(wall.end[0]) + ht,
+                    min_y: wall.start[1].min(wall.end[1]) - ht,
+                    max_y: wall.start[1].max(wall.end[1]) + ht,
+                    min_z: wall.base_elevation_m,
+                    max_z: wall.base_elevation_m + wall.height_m,
+                    selected,
+                });
+            }
+            if let Ok(slab) = SlabSpec::deserialize(val) {
+                let mut min_x = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for &[x, y] in &slab.boundary_2d {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+                if !min_x.is_finite() || !min_y.is_finite() {
+                    return None;
+                }
+                return Some(OrthoRawSolid {
+                    node_id: node.id,
+                    name: node.name.clone(),
+                    kind: OrthoElemKind::Slab,
+                    min_x,
+                    max_x,
+                    min_y,
+                    max_y,
+                    min_z: slab.elevation_m - slab.thickness_m,
+                    max_z: slab.elevation_m,
+                    selected,
+                });
+            }
+            let origin_arr = val.get("origin")?.as_array()?;
+            let dims_arr = val.get("dimensions_m")?.as_array()?;
+            if origin_arr.len() < 3 || dims_arr.len() < 3 {
+                return None;
+            }
+            let ox = origin_arr[0].as_f64()?;
+            let oy = origin_arr[1].as_f64()?;
+            let oz = origin_arr[2].as_f64()?;
+            let dx = dims_arr[0].as_f64()?;
+            let dy = dims_arr[1].as_f64()?;
+            let dz = dims_arr[2].as_f64()?;
+            if ![ox, oy, oz, dx, dy, dz].iter().all(|v| v.is_finite())
+                || dx <= 1e-4
+                || dy <= 1e-4
+                || dz <= 1e-4
+            {
+                return None;
+            }
+            let cat = val
+                .get("category")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let kind = match cat {
+                "slab" => OrthoElemKind::Slab,
+                "wall" | "curtain_wall" => OrthoElemKind::Wall,
+                "beam" => OrthoElemKind::Beam,
+                "column" => OrthoElemKind::Column,
+                _ => OrthoElemKind::Family,
+            };
+            Some(OrthoRawSolid {
+                node_id: node.id,
+                name: node.name.clone(),
+                kind,
+                min_x: ox,
+                max_x: ox + dx,
+                min_y: oy,
+                max_y: oy + dy,
+                min_z: oz,
+                max_z: oz + dz,
+                selected,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn extract_ortho_xz_scene(
+    graph: &PigGraph,
+    selected: &BTreeSet<NodeId>,
+    mode: OrthoViewMode,
+) -> OrthoViewportScene {
+    let mut raw_levels: Vec<(NodeId, String, f64)> = Vec::new();
+    let mut raw_grids: Vec<(NodeId, f64, String, bool)> = Vec::new();
+    let mut raw_solids: Vec<OrthoRawSolid> = Vec::new();
+
+    for node in graph.nodes().values() {
+        let is_sel = selected.contains(&node.id);
+        match &node.payload {
+            NodePayload::Level { elevation_m, .. } if elevation_m.is_finite() => {
+                raw_levels.push((
+                    node.id,
+                    short_level_marker(&node.name, *elevation_m),
+                    *elevation_m,
+                ));
+            }
+            NodePayload::GridAxis { start, end, label }
+                if start.iter().all(|v| v.is_finite()) && end.iter().all(|v| v.is_finite()) =>
+            {
+                let dx = (end[0] - start[0]).abs();
+                let dy = (end[1] - start[1]).abs();
+                if dy > dx * 2.0 {
+                    raw_grids.push((node.id, 0.5 * (start[0] + end[0]), label.clone(), is_sel));
+                }
+            }
+            _ => {
+                if !matches!(
+                    node.kind,
+                    NodeKind::Datum
+                        | NodeKind::Parameter
+                        | NodeKind::SketchConstraint
+                        | NodeKind::Space
+                ) && let Some(solid) = extract_ortho_raw_solid(node, is_sel)
+                {
+                    raw_solids.push(solid);
+                }
+            }
+        }
+    }
+
+    raw_levels.sort_by(|a, b| a.2.total_cmp(&b.2));
+    raw_grids.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+    if raw_solids.is_empty() && raw_levels.is_empty() && raw_grids.is_empty() {
+        return OrthoViewportScene {
+            mode,
+            subtitle: mode.title().to_owned(),
+            levels: Vec::new(),
+            grids: Vec::new(),
+            elements: Vec::new(),
+            dims: Vec::new(),
+            callouts: Vec::new(),
+            ground_y: None,
+            is_empty: true,
+        };
+    }
+
+    // Determine world X/Z window and cut plane depending on mode.
+    let (win_min_x, win_max_x, win_min_z, win_max_z, cut_y, subtitle, focus_solid) = match mode {
+        OrthoViewMode::Callout => {
+            let target = raw_solids
+                .iter()
+                .find(|s| s.selected)
+                .or_else(|| {
+                    raw_solids
+                        .iter()
+                        .find(|s| s.name.contains("C-204") || s.kind == OrthoElemKind::Column)
+                })
+                .or_else(|| raw_solids.first())
+                .cloned();
+            if let Some(ref tgt) = target {
+                let cx = 0.5 * (tgt.min_x + tgt.max_x);
+                let cy = 0.5 * (tgt.min_y + tgt.max_y);
+                let cz = if tgt.kind == OrthoElemKind::Column {
+                    tgt.max_z - 0.35
+                } else {
+                    0.5 * (tgt.min_z + tgt.max_z)
+                };
+                let half_x = 1.65;
+                let half_z = 1.85;
+                let sub = format!("{} · 1:20 Joint Detail", short_plan_callout(&tgt.name));
+                (
+                    cx - half_x,
+                    cx + half_x,
+                    cz - half_z,
+                    cz + half_z,
+                    cy,
+                    sub,
+                    Some(tgt.clone()),
+                )
+            } else {
+                (
+                    -1.0,
+                    4.0,
+                    0.0,
+                    5.0,
+                    0.0,
+                    "Callout Detail 1:20".to_owned(),
+                    None,
+                )
+            }
+        }
+        OrthoViewMode::SectionAA | OrthoViewMode::NorthElevation => {
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut min_z = f64::INFINITY;
+            let mut max_z = f64::NEG_INFINITY;
+            for &(_, gx, _, _) in &raw_grids {
+                min_x = min_x.min(gx);
+                max_x = max_x.max(gx);
+            }
+            for &(_, _, ez) in &raw_levels {
+                min_z = min_z.min(ez);
+                max_z = max_z.max(ez);
+            }
+            for s in &raw_solids {
+                min_x = min_x.min(s.min_x);
+                max_x = max_x.max(s.max_x);
+                min_z = min_z.min(s.min_z);
+                max_z = max_z.max(s.max_z);
+            }
+            let cut_y = raw_solids
+                .iter()
+                .find(|s| s.selected && s.kind != OrthoElemKind::Slab)
+                .map_or(0.0, |s| 0.5 * (s.min_y + s.max_y));
+            let sub = if mode == OrthoViewMode::SectionAA {
+                format!("Section A–A · Cut Y = {cut_y:.1} m")
+            } else {
+                "North Elevation · Exterior Facade".to_owned()
+            };
+            (min_x, max_x, min_z, max_z, cut_y, sub, None)
+        }
+        OrthoViewMode::Plan => (0.0, 18.0, 0.0, 12.0, 0.0, "Plan".to_owned(), None),
+    };
+
+    const PLOT_X0: f64 = 48.0;
+    const PLOT_X1: f64 = 342.0;
+    const PLOT_Y0: f64 = 160.0;
+    const PLOT_Y1: f64 = 520.0;
+    let avail_w = PLOT_X1 - PLOT_X0;
+    let avail_h = PLOT_Y1 - PLOT_Y0;
+    let span_x = (win_max_x - win_min_x).max(0.5);
+    let span_z = (win_max_z - win_min_z).max(0.5);
+    let scale = (avail_w / span_x).min(avail_h / span_z);
+    let off_x = PLOT_X0 + 0.5 * (avail_w - span_x * scale);
+    let off_y = PLOT_Y0 + 0.5 * (avail_h - span_z * scale);
+    let map_xz = |wx: f64, wz: f64| -> [f64; 2] {
+        [
+            off_x + (wx - win_min_x) * scale,
+            off_y + (win_max_z - wz) * scale,
+        ]
+    };
+
+    let plot_left = map_xz(win_min_x, win_min_z)[0];
+    let plot_right = map_xz(win_max_x, win_min_z)[0];
+    let plot_top = map_xz(win_min_x, win_max_z)[1];
+    let plot_bot = map_xz(win_min_x, win_min_z)[1];
+
+    // Grid bubbles (vertical axes 1–4)
+    let mut grids = Vec::new();
+    for &(gid, gx, ref label, is_sel) in &raw_grids {
+        if gx < win_min_x - 0.25 || gx > win_max_x + 0.25 {
+            continue;
+        }
+        let sx = map_xz(gx, win_min_z)[0];
+        let y1 = (plot_top - 22.0).max(56.0);
+        let y2 = (plot_bot + 16.0).min(PLAN_SVG_H - 64.0);
+        let by = (y1 - 14.0).max(38.0);
+        grids.push(OrthoGridSvg {
+            node_id: gid,
+            x: sx,
+            y1,
+            y2,
+            bubble_x: sx,
+            bubble_y: by,
+            label_left_pct: sx / PLAN_SVG_W * 100.0,
+            label_top_pct: by / PLAN_SVG_H * 100.0,
+            label: label.clone(),
+            selected: is_sel,
+        });
+    }
+
+    // Horizontal Level datum lines and elevation markers
+    let mut levels = Vec::new();
+    for &(lid, ref label, elev_m) in &raw_levels {
+        if elev_m < win_min_z - 0.4 || elev_m > win_max_z + 0.4 {
+            continue;
+        }
+        let sy = map_xz(win_min_x, elev_m)[1];
+        let x1 = (plot_left - 12.0).max(16.0);
+        let x2 = (plot_right + 18.0).min(PLAN_SVG_W - 76.0);
+        let lbl_x = (x2 + 38.0).min(PLAN_SVG_W - 36.0);
+        levels.push(OrthoLevelSvg {
+            node_id: lid,
+            y: sy,
+            x1,
+            x2,
+            label_left_pct: lbl_x / PLAN_SVG_W * 100.0,
+            label_top_pct: sy / PLAN_SVG_H * 100.0,
+            label: label.clone(),
+        });
+    }
+
+    // Filter, classify cut vs background, and sort back-to-front for crisp legibility.
+    let mut filtered: Vec<(f64, bool, &OrthoRawSolid)> = Vec::new();
+    for s in &raw_solids {
+        if s.max_x < win_min_x || s.min_x > win_max_x || s.max_z < win_min_z || s.min_z > win_max_z
+        {
+            continue;
+        }
+        if mode == OrthoViewMode::Callout && (s.max_y < cut_y - 1.4 || s.min_y > cut_y + 1.4) {
+            continue;
+        }
+        let is_cut = match mode {
+            OrthoViewMode::SectionAA | OrthoViewMode::Callout => {
+                s.kind == OrthoElemKind::Slab
+                    || (s.min_y <= cut_y + 0.85 && s.max_y >= cut_y - 0.85)
+            }
+            OrthoViewMode::NorthElevation => {
+                // Exterior facade elements near south/north perimeter or slabs/beams
+                s.kind != OrthoElemKind::Wall || s.max_y >= 9.0 || s.min_y <= 1.0
+            }
+            OrthoViewMode::Plan => true,
+        };
+        let depth_key = match mode {
+            OrthoViewMode::NorthElevation => -0.5 * (s.min_y + s.max_y),
+            _ => (0.5 * (s.min_y + s.max_y) - cut_y).abs(),
+        };
+        filtered.push((depth_key, is_cut, s));
+    }
+
+    // Draw background first, cut elements on top, selected elements last.
+    filtered.sort_by(|a, b| {
+        a.2.selected
+            .cmp(&b.2.selected)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.0.total_cmp(&a.0))
+            .then_with(|| {
+                let rank = |k: OrthoElemKind| match k {
+                    OrthoElemKind::Wall => 0_u8,
+                    OrthoElemKind::Family => 1,
+                    OrthoElemKind::Slab => 2,
+                    OrthoElemKind::Beam => 3,
+                    OrthoElemKind::Column => 4,
+                };
+                rank(a.2.kind).cmp(&rank(b.2.kind))
+            })
+    });
+
+    let mut elements = Vec::with_capacity(filtered.len());
+    let mut callouts = Vec::new();
+    for (_, is_cut, s) in &filtered {
+        let cx0 = s.min_x.max(win_min_x);
+        let cx1 = s.max_x.min(win_max_x);
+        let cz0 = s.min_z.max(win_min_z);
+        let cz1 = s.max_z.min(win_max_z);
+        let p_tl = map_xz(cx0, cz1);
+        let p_br = map_xz(cx1, cz0);
+        let w = (p_br[0] - p_tl[0]).max(3.0);
+        let h = (p_br[1] - p_tl[1]).max(3.0);
+        let rx = p_tl[0] - 0.5 * (w - (p_br[0] - p_tl[0])).max(0.0);
+        let ry = p_tl[1] - 0.5 * (h - (p_br[1] - p_tl[1])).max(0.0);
+        elements.push(OrthoRectSvg {
+            node_id: s.node_id,
+            kind: s.kind,
+            x: rx,
+            y: ry,
+            w,
+            h,
+            is_cut: *is_cut,
+            selected: s.selected,
+        });
+        if s.selected && callouts.len() < 2 {
+            let cx_svg = (rx + 0.5 * w).clamp(62.0, PLAN_SVG_W - 62.0);
+            let cy_svg = (ry - 14.0).clamp(44.0, PLAN_SVG_H - 44.0);
+            callouts.push(PlanCalloutSvg {
+                node_id: s.node_id,
+                left_pct: cx_svg / PLAN_SVG_W * 100.0,
+                top_pct: cy_svg / PLAN_SVG_H * 100.0,
+                label: short_plan_callout(&s.name),
+            });
+        }
+    }
+
+    // Build live dimension chains from PIG geometry
+    let mut dims = Vec::new();
+    match mode {
+        OrthoViewMode::SectionAA | OrthoViewMode::NorthElevation => {
+            if grids.len() >= 2 {
+                let dim_y = (plot_bot + 28.0).clamp(120.0, PLAN_SVG_H - 46.0);
+                let ticks = grids
+                    .iter()
+                    .map(|g| PlanDimTickSvg {
+                        x1: g.x,
+                        y1: dim_y - 5.0,
+                        x2: g.x,
+                        y2: dim_y + 5.0,
+                    })
+                    .collect();
+                let mut labels = Vec::new();
+                for pair in raw_grids.windows(2) {
+                    let span_m = (pair[1].1 - pair[0].1).abs();
+                    if span_m > 0.01 {
+                        let mid_sx = 0.5
+                            * (map_xz(pair[0].1, win_min_z)[0] + map_xz(pair[1].1, win_min_z)[0]);
+                        labels.push(PlanDimLabel {
+                            left_pct: mid_sx / PLAN_SVG_W * 100.0,
+                            top_pct: (dim_y + 14.0) / PLAN_SVG_H * 100.0,
+                            text: format_mm_label(span_m),
+                        });
+                    }
+                }
+                dims.push(PlanDimChainSvg {
+                    key: "ortho-dim-x",
+                    x1: grids[0].x,
+                    y1: dim_y,
+                    x2: grids[grids.len() - 1].x,
+                    y2: dim_y,
+                    ticks,
+                    labels,
+                });
+            }
+            if levels.len() >= 2 {
+                let dim_x = (plot_left - 22.0).clamp(22.0, 44.0);
+                let ticks = levels
+                    .iter()
+                    .map(|l| PlanDimTickSvg {
+                        x1: dim_x - 4.0,
+                        y1: l.y,
+                        x2: dim_x + 4.0,
+                        y2: l.y,
+                    })
+                    .collect();
+                let mut labels = Vec::new();
+                for pair in raw_levels.windows(2) {
+                    let span_m = (pair[1].2 - pair[0].2).abs();
+                    if span_m > 0.05 {
+                        let mid_sy = 0.5
+                            * (map_xz(win_min_x, pair[0].2)[1] + map_xz(win_min_x, pair[1].2)[1]);
+                        labels.push(PlanDimLabel {
+                            left_pct: (dim_x - 2.0).max(16.0) / PLAN_SVG_W * 100.0,
+                            top_pct: mid_sy / PLAN_SVG_H * 100.0,
+                            text: format_mm_label(span_m),
+                        });
+                    }
+                }
+                dims.push(PlanDimChainSvg {
+                    key: "ortho-dim-z",
+                    x1: dim_x,
+                    y1: levels[levels.len() - 1].y,
+                    x2: dim_x,
+                    y2: levels[0].y,
+                    ticks,
+                    labels,
+                });
+            }
+        }
+        OrthoViewMode::Callout => {
+            if let Some(ref tgt) = focus_solid {
+                // Exact mm width dimension for the focused element
+                let p0 = map_xz(tgt.min_x.max(win_min_x), tgt.min_z.max(win_min_z));
+                let p1 = map_xz(tgt.max_x.min(win_max_x), tgt.min_z.max(win_min_z));
+                let dim_y = (plot_bot + 26.0).clamp(160.0, PLAN_SVG_H - 54.0);
+                let width_mm = format!("{} mm", format_mm_label(tgt.max_x - tgt.min_x));
+                dims.push(PlanDimChainSvg {
+                    key: "callout-dim-w",
+                    x1: p0[0],
+                    y1: dim_y,
+                    x2: p1[0],
+                    y2: dim_y,
+                    ticks: vec![
+                        PlanDimTickSvg {
+                            x1: p0[0],
+                            y1: dim_y - 6.0,
+                            x2: p0[0],
+                            y2: dim_y + 6.0,
+                        },
+                        PlanDimTickSvg {
+                            x1: p1[0],
+                            y1: dim_y - 6.0,
+                            x2: p1[0],
+                            y2: dim_y + 6.0,
+                        },
+                    ],
+                    labels: vec![PlanDimLabel {
+                        left_pct: (0.5 * (p0[0] + p1[0])) / PLAN_SVG_W * 100.0,
+                        top_pct: (dim_y + 15.0) / PLAN_SVG_H * 100.0,
+                        text: width_mm,
+                    }],
+                });
+
+                // Exact mm depth dimension for an intersecting slab or beam in the joint window
+                if let Some((_, _, adj)) = filtered.iter().find(|(_, _, s)| {
+                    s.kind == OrthoElemKind::Beam || s.kind == OrthoElemKind::Slab
+                }) {
+                    let z_top = map_xz(win_min_x, adj.max_z.min(win_max_z))[1];
+                    let z_bot = map_xz(win_min_x, adj.min_z.max(win_min_z))[1];
+                    let dim_x = (plot_left - 18.0).clamp(24.0, 48.0);
+                    let depth_mm = format!("{} mm", format_mm_label(adj.max_z - adj.min_z));
+                    dims.push(PlanDimChainSvg {
+                        key: "callout-dim-d",
+                        x1: dim_x,
+                        y1: z_top,
+                        x2: dim_x,
+                        y2: z_bot,
+                        ticks: vec![
+                            PlanDimTickSvg {
+                                x1: dim_x - 5.0,
+                                y1: z_top,
+                                x2: dim_x + 5.0,
+                                y2: z_top,
+                            },
+                            PlanDimTickSvg {
+                                x1: dim_x - 5.0,
+                                y1: z_bot,
+                                x2: dim_x + 5.0,
+                                y2: z_bot,
+                            },
+                        ],
+                        labels: vec![PlanDimLabel {
+                            left_pct: (dim_x + 2.0) / PLAN_SVG_W * 100.0,
+                            top_pct: (0.5 * (z_top + z_bot)) / PLAN_SVG_H * 100.0,
+                            text: depth_mm,
+                        }],
+                    });
+                }
+            }
+        }
+        OrthoViewMode::Plan => {}
+    }
+
+    let ground_y = if mode == OrthoViewMode::NorthElevation || mode == OrthoViewMode::SectionAA {
+        (win_min_z <= 0.05 && win_max_z >= -0.5).then(|| map_xz(win_min_x, 0.0)[1])
+    } else {
+        None
+    };
+
+    OrthoViewportScene {
+        mode,
+        subtitle,
+        levels,
+        grids,
+        elements,
+        dims,
+        callouts,
+        ground_y,
+        is_empty: false,
+    }
+}
+
+/// Interactive 2D orthographic viewport pane for the side-by-side multi-view split.
+/// Supports live bidirectional `Plan`, `Section A–A`, `North Elev`, and `Callout` views
+/// extracted directly from `PigGraph` with synchronized 3D selection.
 #[component]
 pub fn PlanViewportPane() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
 
-    let (theme, scene) = {
+    let (theme, ortho_mode, plan_scene, ortho_scene) = {
         let app = state.read();
-        (
-            app.theme,
-            extract_plan_viewport_scene_with_underlay(
-                app.bus.graph(),
-                &app.selected,
-                app.dxf_underlay.as_ref(),
-            ),
-        )
+        let mode = app.ortho_view_mode;
+        if mode == OrthoViewMode::Plan {
+            (
+                app.theme,
+                mode,
+                Some(extract_plan_viewport_scene_with_underlay(
+                    app.bus.graph(),
+                    &app.selected,
+                    app.dxf_underlay.as_ref(),
+                )),
+                None,
+            )
+        } else {
+            (
+                app.theme,
+                mode,
+                None,
+                Some(extract_ortho_xz_scene(app.bus.graph(), &app.selected, mode)),
+            )
+        }
     };
     let is_dark = theme == ThemeMode::Dark;
 
@@ -1380,19 +2100,31 @@ pub fn PlanViewportPane() -> Element {
     let underlay_stroke = if is_dark { "#5eead4" } else { "#0f766e" };
     let grid_stroke = if is_dark { "#334155" } else { "#94a3b8" };
     let slab_fill = if is_dark {
-        "rgba(51, 65, 85, 0.25)"
+        "rgba(51, 65, 85, 0.35)"
     } else {
-        "rgba(203, 213, 225, 0.35)"
+        "rgba(203, 213, 225, 0.55)"
     };
+    let slab_cut_fill = if is_dark { "#475569" } else { "#94a3b8" };
     let beam_stroke = if is_dark { "#64748b" } else { "#475569" };
+    let beam_fill = if is_dark {
+        "rgba(100, 116, 139, 0.38)"
+    } else {
+        "rgba(148, 163, 184, 0.42)"
+    };
     let col_fill = if is_dark { "#94a3b8" } else { "#334155" };
     let core_fill = if is_dark { "#475569" } else { "#64748b" };
+    let bg_elem_fill = if is_dark {
+        "rgba(71, 85, 105, 0.22)"
+    } else {
+        "rgba(148, 163, 184, 0.22)"
+    };
     let family_fill = if is_dark {
         "rgba(148, 163, 184, 0.30)"
     } else {
         "rgba(100, 116, 139, 0.25)"
     };
     let dim_stroke = if is_dark { "#60a5fa" } else { "#2563eb" };
+    let level_stroke = if is_dark { "#38bdf8" } else { "#0284c7" };
     let accent = "#3b82f6";
 
     let mut select_elem = move |node_id: NodeId| {
@@ -1403,265 +2135,472 @@ pub fn PlanViewportPane() -> Element {
 
     rsx! {
         div { class: "plan-split-stage",
-            if scene.is_empty {
-                div { class: "empty-hint", "No plan elements on {scene.level_name}." }
-            } else {
-                div { class: "plan-cad-wrap",
-                    svg {
-                        class: "plan-cad-svg",
-                        width: "430",
-                        height: "700",
-                        view_box: "0 0 430 700",
-                        preserve_aspect_ratio: "none",
-                        fill: "none",
-                        rect { x: "0", y: "0", width: "430", height: "700", fill: "{bg}" }
-
-                        // 2D DXF tracing underlay (rendered behind live PIG elements)
-                        if !scene.underlay_segments.is_empty() {
-                            g {
-                                class: "dxf-underlay-layer",
-                                opacity: "{scene.underlay_opacity:.2}",
-                                for (idx, seg) in scene.underlay_segments.iter().enumerate() {
-                                    line {
-                                        key: "dxf-{idx}",
-                                        x1: "{seg.x1:.1}",
-                                        y1: "{seg.y1:.1}",
-                                        x2: "{seg.x2:.1}",
-                                        y2: "{seg.y2:.1}",
-                                        stroke: "{underlay_stroke}",
-                                        stroke_width: "0.9",
-                                        stroke_dasharray: "4 3",
-                                    }
+            div { class: "ortho-mode-bar",
+                div { class: "ortho-segmented",
+                    for mode in OrthoViewMode::ALL {
+                        {
+                            let active = mode == ortho_mode;
+                            rsx! {
+                                button {
+                                    key: "{mode.short_label()}",
+                                    class: if active {
+                                        "ortho-seg-btn ortho-seg-active"
+                                    } else {
+                                        "ortho-seg-btn"
+                                    },
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        app.set_ortho_view_mode(mode);
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "{mode.short_label()}"
                                 }
                             }
                         }
+                    }
+                }
+                if let Some(ref oscene) = ortho_scene {
+                    span { class: "ortho-mode-caption tabular-nums", "{oscene.subtitle}" }
+                }
+            }
 
-                        // Floor slabs
-                        for slab in &scene.slabs {
-                            {
-                                let nid = slab.node_id;
-                                let sel = slab.selected;
-                                rsx! {
-                                    polygon {
-                                        key: "slab-{nid.get()}",
-                                        points: "{slab.points}",
-                                        fill: if sel { "rgba(59, 130, 246, 0.20)" } else { "{slab_fill}" },
-                                        stroke: if sel { "{accent}" } else { "{beam_stroke}" },
-                                        stroke_width: if sel { "1.8" } else { "1" },
-                                        onclick: move |evt| {
-                                            evt.stop_propagation();
-                                            select_elem(nid);
-                                        },
-                                    }
-                                }
-                            }
-                        }
+            if let Some(scene) = plan_scene {
+                if scene.is_empty {
+                    div { class: "empty-hint", "No plan elements on {scene.level_name}." }
+                } else {
+                    div { class: "plan-cad-wrap",
+                        svg {
+                            class: "plan-cad-svg",
+                            width: "430",
+                            height: "700",
+                            view_box: "0 0 430 700",
+                            preserve_aspect_ratio: "none",
+                            fill: "none",
+                            rect { x: "0", y: "0", width: "430", height: "700", fill: "{bg}" }
 
-                        // Structural GridAxis lines and datum bubbles
-                        for grid in &scene.grids {
-                            {
-                                let gid = grid.node_id;
-                                let sel = grid.selected;
-                                let stroke_col = if sel { accent } else { grid_stroke };
-                                rsx! {
-                                    g {
-                                        key: "grid-{gid.get()}",
+                            // 2D DXF tracing underlay (rendered behind live PIG elements)
+                            if !scene.underlay_segments.is_empty() {
+                                g {
+                                    class: "dxf-underlay-layer",
+                                    opacity: "{scene.underlay_opacity:.2}",
+                                    for (idx, seg) in scene.underlay_segments.iter().enumerate() {
                                         line {
-                                            x1: "{grid.x1:.1}",
-                                            y1: "{grid.y1:.1}",
-                                            x2: "{grid.x2:.1}",
-                                            y2: "{grid.y2:.1}",
-                                            stroke: "{stroke_col}",
-                                            stroke_width: if sel { "1.3" } else { "0.8" },
-                                            stroke_dasharray: "5 3",
-                                        }
-                                        circle {
-                                            cx: "{grid.bubble_x:.1}",
-                                            cy: "{grid.bubble_y:.1}",
-                                            r: "11",
-                                            fill: "{bg}",
-                                            stroke: "{stroke_col}",
-                                            stroke_width: if sel { "1.6" } else { "1.1" },
-                                            onclick: move |evt| {
-                                                evt.stop_propagation();
-                                                select_elem(gid);
-                                            },
+                                            key: "dxf-{idx}",
+                                            x1: "{seg.x1:.1}",
+                                            y1: "{seg.y1:.1}",
+                                            x2: "{seg.x2:.1}",
+                                            y2: "{seg.y2:.1}",
+                                            stroke: "{underlay_stroke}",
+                                            stroke_width: "0.9",
+                                            stroke_dasharray: "4 3",
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        // Structural beams
-                        for beam in &scene.beams {
-                            {
-                                let nid = beam.node_id;
-                                let sel = beam.selected;
-                                rsx! {
-                                    polygon {
-                                        key: "beam-{nid.get()}",
-                                        points: "{beam.points}",
-                                        fill: if sel { "rgba(59, 130, 246, 0.35)" } else { "none" },
-                                        stroke: if sel { "{accent}" } else { "{beam_stroke}" },
-                                        stroke_width: if sel { "2.2" } else { "1.4" },
-                                        onclick: move |evt| {
-                                            evt.stop_propagation();
-                                            select_elem(nid);
-                                        },
-                                    }
-                                }
-                            }
-                        }
-
-                        // Structural shear walls and architectural walls
-                        for wall in &scene.walls {
-                            {
-                                let nid = wall.node_id;
-                                let sel = wall.selected;
-                                rsx! {
-                                    polygon {
-                                        key: "wall-{nid.get()}",
-                                        points: "{wall.points}",
-                                        fill: if sel { "{accent}" } else { "{core_fill}" },
-                                        stroke: if sel { "#ffffff" } else { "none" },
-                                        stroke_width: if sel { "1.1" } else { "0" },
-                                        onclick: move |evt| {
-                                            evt.stop_propagation();
-                                            select_elem(nid);
-                                        },
-                                    }
-                                }
-                            }
-                        }
-
-                        // Placed parametric families on the active level
-                        for fam in &scene.families {
-                            {
-                                let nid = fam.node_id;
-                                let sel = fam.selected;
-                                rsx! {
-                                    polygon {
-                                        key: "fam-{nid.get()}",
-                                        points: "{fam.points}",
-                                        fill: if sel { "rgba(59, 130, 246, 0.35)" } else { "{family_fill}" },
-                                        stroke: if sel { "{accent}" } else { "{beam_stroke}" },
-                                        stroke_width: if sel { "1.8" } else { "1.0" },
-                                        onclick: move |evt| {
-                                            evt.stop_propagation();
-                                            select_elem(nid);
-                                        },
-                                    }
-                                }
-                            }
-                        }
-
-                        // Structural columns (rendered on top for crisp plan legibility)
-                        for col in &scene.columns {
-                            {
-                                let nid = col.node_id;
-                                let sel = col.selected;
-                                let fill_col = if sel { accent } else { col_fill };
-                                let stroke_w = if sel { "1.5" } else { "0.6" };
-                                match &col.geom {
-                                    PlanColumnGeometry::Rect { x, y, w, h } => rsx! {
-                                        rect {
-                                            key: "col-{nid.get()}",
-                                            x: "{x:.1}",
-                                            y: "{y:.1}",
-                                            width: "{w:.1}",
-                                            height: "{h:.1}",
-                                            fill: "{fill_col}",
-                                            stroke: "#ffffff",
-                                            stroke_width: "{stroke_w}",
-                                            onclick: move |evt| {
-                                                evt.stop_propagation();
-                                                select_elem(nid);
-                                            },
-                                        }
-                                    },
-                                    PlanColumnGeometry::Circle { cx, cy, r } => rsx! {
-                                        circle {
-                                            key: "col-{nid.get()}",
-                                            cx: "{cx:.1}",
-                                            cy: "{cy:.1}",
-                                            r: "{r:.1}",
-                                            fill: "{fill_col}",
-                                            stroke: "#ffffff",
-                                            stroke_width: "{stroke_w}",
-                                            onclick: move |evt| {
-                                                evt.stop_propagation();
-                                                select_elem(nid);
-                                            },
-                                        }
-                                    },
-                                    PlanColumnGeometry::Polygon(pts) => rsx! {
+                            // Floor slabs
+                            for slab in &scene.slabs {
+                                {
+                                    let nid = slab.node_id;
+                                    let sel = slab.selected;
+                                    rsx! {
                                         polygon {
-                                            key: "col-{nid.get()}",
-                                            points: "{pts}",
-                                            fill: "{fill_col}",
-                                            stroke: "#ffffff",
-                                            stroke_width: "{stroke_w}",
+                                            key: "slab-{nid.get()}",
+                                            points: "{slab.points}",
+                                            fill: if sel { "rgba(59, 130, 246, 0.20)" } else { "{slab_fill}" },
+                                            stroke: if sel { "{accent}" } else { "{beam_stroke}" },
+                                            stroke_width: if sel { "1.8" } else { "1" },
                                             onclick: move |evt| {
                                                 evt.stop_propagation();
                                                 select_elem(nid);
                                             },
                                         }
-                                    },
+                                    }
                                 }
                             }
-                        }
 
-                        // Live grid-to-grid bay dimension chains
-                        for dim in &scene.dims {
-                            g { key: "{dim.key}",
-                                line {
-                                    x1: "{dim.x1:.1}",
-                                    y1: "{dim.y1:.1}",
-                                    x2: "{dim.x2:.1}",
-                                    y2: "{dim.y2:.1}",
-                                    stroke: "{dim_stroke}",
-                                    stroke_width: "1",
+                            // Structural GridAxis lines and datum bubbles
+                            for grid in &scene.grids {
+                                {
+                                    let gid = grid.node_id;
+                                    let sel = grid.selected;
+                                    let stroke_col = if sel { accent } else { grid_stroke };
+                                    rsx! {
+                                        g {
+                                            key: "grid-{gid.get()}",
+                                            line {
+                                                x1: "{grid.x1:.1}",
+                                                y1: "{grid.y1:.1}",
+                                                x2: "{grid.x2:.1}",
+                                                y2: "{grid.y2:.1}",
+                                                stroke: "{stroke_col}",
+                                                stroke_width: if sel { "1.3" } else { "0.8" },
+                                                stroke_dasharray: "5 3",
+                                            }
+                                            circle {
+                                                cx: "{grid.bubble_x:.1}",
+                                                cy: "{grid.bubble_y:.1}",
+                                                r: "11",
+                                                fill: "{bg}",
+                                                stroke: "{stroke_col}",
+                                                stroke_width: if sel { "1.6" } else { "1.1" },
+                                                onclick: move |evt| {
+                                                    evt.stop_propagation();
+                                                    select_elem(gid);
+                                                },
+                                            }
+                                        }
+                                    }
                                 }
-                                for (tidx, tick) in dim.ticks.iter().enumerate() {
+                            }
+
+                            // Structural beams
+                            for beam in &scene.beams {
+                                {
+                                    let nid = beam.node_id;
+                                    let sel = beam.selected;
+                                    rsx! {
+                                        polygon {
+                                            key: "beam-{nid.get()}",
+                                            points: "{beam.points}",
+                                            fill: if sel { "rgba(59, 130, 246, 0.35)" } else { "none" },
+                                            stroke: if sel { "{accent}" } else { "{beam_stroke}" },
+                                            stroke_width: if sel { "2.2" } else { "1.4" },
+                                            onclick: move |evt| {
+                                                evt.stop_propagation();
+                                                select_elem(nid);
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Structural shear walls and architectural walls
+                            for wall in &scene.walls {
+                                {
+                                    let nid = wall.node_id;
+                                    let sel = wall.selected;
+                                    rsx! {
+                                        polygon {
+                                            key: "wall-{nid.get()}",
+                                            points: "{wall.points}",
+                                            fill: if sel { "{accent}" } else { "{core_fill}" },
+                                            stroke: if sel { "#ffffff" } else { "none" },
+                                            stroke_width: if sel { "1.1" } else { "0" },
+                                            onclick: move |evt| {
+                                                evt.stop_propagation();
+                                                select_elem(nid);
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Placed parametric families on the active level
+                            for fam in &scene.families {
+                                {
+                                    let nid = fam.node_id;
+                                    let sel = fam.selected;
+                                    rsx! {
+                                        polygon {
+                                            key: "fam-{nid.get()}",
+                                            points: "{fam.points}",
+                                            fill: if sel { "rgba(59, 130, 246, 0.35)" } else { "{family_fill}" },
+                                            stroke: if sel { "{accent}" } else { "{beam_stroke}" },
+                                            stroke_width: if sel { "1.8" } else { "1.0" },
+                                            onclick: move |evt| {
+                                                evt.stop_propagation();
+                                                select_elem(nid);
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Structural columns (rendered on top for crisp plan legibility)
+                            for col in &scene.columns {
+                                {
+                                    let nid = col.node_id;
+                                    let sel = col.selected;
+                                    let fill_col = if sel { accent } else { col_fill };
+                                    let stroke_w = if sel { "1.5" } else { "0.6" };
+                                    match &col.geom {
+                                        PlanColumnGeometry::Rect { x, y, w, h } => rsx! {
+                                            rect {
+                                                key: "col-{nid.get()}",
+                                                x: "{x:.1}",
+                                                y: "{y:.1}",
+                                                width: "{w:.1}",
+                                                height: "{h:.1}",
+                                                fill: "{fill_col}",
+                                                stroke: "#ffffff",
+                                                stroke_width: "{stroke_w}",
+                                                onclick: move |evt| {
+                                                    evt.stop_propagation();
+                                                    select_elem(nid);
+                                                },
+                                            }
+                                        },
+                                        PlanColumnGeometry::Circle { cx, cy, r } => rsx! {
+                                            circle {
+                                                key: "col-{nid.get()}",
+                                                cx: "{cx:.1}",
+                                                cy: "{cy:.1}",
+                                                r: "{r:.1}",
+                                                fill: "{fill_col}",
+                                                stroke: "#ffffff",
+                                                stroke_width: "{stroke_w}",
+                                                onclick: move |evt| {
+                                                    evt.stop_propagation();
+                                                    select_elem(nid);
+                                                },
+                                            }
+                                        },
+                                        PlanColumnGeometry::Polygon(pts) => rsx! {
+                                            polygon {
+                                                key: "col-{nid.get()}",
+                                                points: "{pts}",
+                                                fill: "{fill_col}",
+                                                stroke: "#ffffff",
+                                                stroke_width: "{stroke_w}",
+                                                onclick: move |evt| {
+                                                    evt.stop_propagation();
+                                                    select_elem(nid);
+                                                },
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+
+                            // Live grid-to-grid bay dimension chains
+                            for dim in &scene.dims {
+                                g { key: "{dim.key}",
                                     line {
-                                        key: "{dim.key}-t-{tidx}",
-                                        x1: "{tick.x1:.1}",
-                                        y1: "{tick.y1:.1}",
-                                        x2: "{tick.x2:.1}",
-                                        y2: "{tick.y2:.1}",
+                                        x1: "{dim.x1:.1}",
+                                        y1: "{dim.y1:.1}",
+                                        x2: "{dim.x2:.1}",
+                                        y2: "{dim.y2:.1}",
                                         stroke: "{dim_stroke}",
-                                        stroke_width: "1.2",
+                                        stroke_width: "1",
+                                    }
+                                    for (tidx, tick) in dim.ticks.iter().enumerate() {
+                                        line {
+                                            key: "{dim.key}-t-{tidx}",
+                                            x1: "{tick.x1:.1}",
+                                            y1: "{tick.y1:.1}",
+                                            x2: "{tick.x2:.1}",
+                                            y2: "{tick.y2:.1}",
+                                            stroke: "{dim_stroke}",
+                                            stroke_width: "1.2",
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    // Crisp HTML labels aligned 1:1 with SVG bubbles, dimension chains, and selected callouts
-                    for grid in &scene.grids {
-                        span {
-                            key: "glbl-{grid.node_id.get()}",
-                            class: "plan-cad-lbl",
-                            style: "left: {grid.label_left_pct:.2}%; top: {grid.label_top_pct:.2}%;",
-                            "{grid.label}"
-                        }
-                    }
-                    for dim in &scene.dims {
-                        for (lidx, lbl) in dim.labels.iter().enumerate() {
+                        // Crisp HTML labels aligned 1:1 with SVG bubbles, dimension chains, and selected callouts
+                        for grid in &scene.grids {
                             span {
-                                key: "dlbl-{dim.key}-{lidx}",
-                                class: "plan-cad-dim",
-                                style: "left: {lbl.left_pct:.2}%; top: {lbl.top_pct:.2}%;",
-                                "{lbl.text}"
+                                key: "glbl-{grid.node_id.get()}",
+                                class: "plan-cad-lbl",
+                                style: "left: {grid.label_left_pct:.2}%; top: {grid.label_top_pct:.2}%;",
+                                "{grid.label}"
+                            }
+                        }
+                        for dim in &scene.dims {
+                            for (lidx, lbl) in dim.labels.iter().enumerate() {
+                                span {
+                                    key: "dlbl-{dim.key}-{lidx}",
+                                    class: "plan-cad-dim",
+                                    style: "left: {lbl.left_pct:.2}%; top: {lbl.top_pct:.2}%;",
+                                    "{lbl.text}"
+                                }
+                            }
+                        }
+                        for callout in &scene.callouts {
+                            span {
+                                key: "clbl-{callout.node_id.get()}",
+                                class: "plan-cad-callout",
+                                style: "left: {callout.left_pct:.2}%; top: {callout.top_pct:.2}%;",
+                                "{callout.label}"
                             }
                         }
                     }
-                    for callout in &scene.callouts {
-                        span {
-                            key: "clbl-{callout.node_id.get()}",
-                            class: "plan-cad-callout",
-                            style: "left: {callout.left_pct:.2}%; top: {callout.top_pct:.2}%;",
-                            "{callout.label}"
+                }
+            } else if let Some(oscene) = ortho_scene {
+                if oscene.is_empty {
+                    div { class: "empty-hint", "No geometry for {oscene.mode.title()}." }
+                } else {
+                    div { class: "plan-cad-wrap",
+                        svg {
+                            class: "plan-cad-svg",
+                            width: "430",
+                            height: "700",
+                            view_box: "0 0 430 700",
+                            preserve_aspect_ratio: "none",
+                            fill: "none",
+                            rect { x: "0", y: "0", width: "430", height: "700", fill: "{bg}" }
+
+                            // Ground datum line
+                            if let Some(gy) = oscene.ground_y {
+                                line {
+                                    x1: "16",
+                                    y1: "{gy:.1}",
+                                    x2: "414",
+                                    y2: "{gy:.1}",
+                                    stroke: "{beam_stroke}",
+                                    stroke_width: "1.6",
+                                }
+                            }
+
+                            // Vertical GridAxis lines and datum bubbles (1–4)
+                            for grid in &oscene.grids {
+                                {
+                                    let gid = grid.node_id;
+                                    let sel = grid.selected;
+                                    let stroke_col = if sel { accent } else { grid_stroke };
+                                    rsx! {
+                                        g {
+                                            key: "ogrid-{gid.get()}",
+                                            line {
+                                                x1: "{grid.x:.1}",
+                                                y1: "{grid.y1:.1}",
+                                                x2: "{grid.x:.1}",
+                                                y2: "{grid.y2:.1}",
+                                                stroke: "{stroke_col}",
+                                                stroke_width: if sel { "1.3" } else { "0.8" },
+                                                stroke_dasharray: "5 3",
+                                            }
+                                            circle {
+                                                cx: "{grid.bubble_x:.1}",
+                                                cy: "{grid.bubble_y:.1}",
+                                                r: "10",
+                                                fill: "{bg}",
+                                                stroke: "{stroke_col}",
+                                                stroke_width: if sel { "1.6" } else { "1.1" },
+                                                onclick: move |evt| {
+                                                    evt.stop_propagation();
+                                                    select_elem(gid);
+                                                },
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Horizontal Level datum lines
+                            for lvl in &oscene.levels {
+                                line {
+                                    key: "olvl-{lvl.node_id.get()}",
+                                    x1: "{lvl.x1:.1}",
+                                    y1: "{lvl.y:.1}",
+                                    x2: "{lvl.x2:.1}",
+                                    y2: "{lvl.y:.1}",
+                                    stroke: "{level_stroke}",
+                                    stroke_width: "0.9",
+                                    stroke_dasharray: "6 3",
+                                    opacity: "0.75",
+                                }
+                            }
+
+                            // Projected / cut X–Z structural & architectural solids
+                            for el in &oscene.elements {
+                                {
+                                    let nid = el.node_id;
+                                    let sel = el.selected;
+                                    let (fill_c, stroke_c, sw) = if sel {
+                                        (accent, "#ffffff", "1.6")
+                                    } else if !el.is_cut {
+                                        (bg_elem_fill, grid_stroke, "0.7")
+                                    } else {
+                                        match el.kind {
+                                            OrthoElemKind::Slab => (slab_cut_fill, beam_stroke, "1.2"),
+                                            OrthoElemKind::Column => (col_fill, "#ffffff", "0.8"),
+                                            OrthoElemKind::Beam => (beam_fill, beam_stroke, "1.1"),
+                                            OrthoElemKind::Wall => (core_fill, beam_stroke, "1.0"),
+                                            OrthoElemKind::Family => (family_fill, beam_stroke, "1.0"),
+                                        }
+                                    };
+                                    rsx! {
+                                        rect {
+                                            key: "oelem-{nid.get()}",
+                                            x: "{el.x:.1}",
+                                            y: "{el.y:.1}",
+                                            width: "{el.w:.1}",
+                                            height: "{el.h:.1}",
+                                            fill: "{fill_c}",
+                                            stroke: "{stroke_c}",
+                                            stroke_width: "{sw}",
+                                            onclick: move |evt| {
+                                                evt.stop_propagation();
+                                                select_elem(nid);
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Live dimension chains
+                            for dim in &oscene.dims {
+                                g { key: "{dim.key}",
+                                    line {
+                                        x1: "{dim.x1:.1}",
+                                        y1: "{dim.y1:.1}",
+                                        x2: "{dim.x2:.1}",
+                                        y2: "{dim.y2:.1}",
+                                        stroke: "{dim_stroke}",
+                                        stroke_width: "1",
+                                    }
+                                    for (tidx, tick) in dim.ticks.iter().enumerate() {
+                                        line {
+                                            key: "{dim.key}-t-{tidx}",
+                                            x1: "{tick.x1:.1}",
+                                            y1: "{tick.y1:.1}",
+                                            x2: "{tick.x2:.1}",
+                                            y2: "{tick.y2:.1}",
+                                            stroke: "{dim_stroke}",
+                                            stroke_width: "1.2",
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Crisp HTML grid bubble labels, level markers, dimensions, and callouts
+                        for grid in &oscene.grids {
+                            span {
+                                key: "oglbl-{grid.node_id.get()}",
+                                class: "plan-cad-lbl",
+                                style: "left: {grid.label_left_pct:.2}%; top: {grid.label_top_pct:.2}%;",
+                                "{grid.label}"
+                            }
+                        }
+                        for lvl in &oscene.levels {
+                            span {
+                                key: "ollbl-{lvl.node_id.get()}",
+                                class: "ortho-level-lbl tabular-nums",
+                                style: "left: {lvl.label_left_pct:.2}%; top: {lvl.label_top_pct:.2}%;",
+                                "{lvl.label}"
+                            }
+                        }
+                        for dim in &oscene.dims {
+                            for (lidx, lbl) in dim.labels.iter().enumerate() {
+                                span {
+                                    key: "odlbl-{dim.key}-{lidx}",
+                                    class: "plan-cad-dim",
+                                    style: "left: {lbl.left_pct:.2}%; top: {lbl.top_pct:.2}%;",
+                                    "{lbl.text}"
+                                }
+                            }
+                        }
+                        for callout in &oscene.callouts {
+                            span {
+                                key: "oclbl-{callout.node_id.get()}",
+                                class: "plan-cad-callout",
+                                style: "left: {callout.left_pct:.2}%; top: {callout.top_pct:.2}%;",
+                                "{callout.label}"
+                            }
                         }
                     }
                 }
@@ -2588,9 +3527,10 @@ pub fn AiDiffView() -> Element {
 /// ISO 19650 Common Data Environment lifecycle stepper, promotion gate checklist, and borrow locks.
 #[component]
 pub fn SyncCdeView() -> Element {
-    let state = use_context::<Signal<AppState>>();
+    let mut state = use_context::<Signal<AppState>>();
+    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
 
-    let (cde_state, gate_decision) = {
+    let (cde_state, gate_decision, workset_rows, borrow_queue, conflicts) = {
         let app = state.read();
         let st = app.cde.state();
         let decision = match st {
@@ -2598,7 +3538,26 @@ pub fn SyncCdeView() -> Element {
             CdeState::Shared => Some(app.check_cde_promotion(CdeState::Published)),
             CdeState::Published | CdeState::Archived => None,
         };
-        (st, decision)
+        let ws_rows: Vec<(String, String, NodeId, String, Option<String>)> = app
+            .workset_descriptors
+            .iter()
+            .map(|desc| {
+                let owner = app
+                    .workset_registry
+                    .owner_of(desc.node_id)
+                    .map(|a| a.as_str().to_owned());
+                (
+                    desc.name.clone(),
+                    desc.discipline.clone(),
+                    desc.node_id,
+                    desc.element_label.clone(),
+                    owner,
+                )
+            })
+            .collect();
+        let queue = app.workset_registry.pending_requests().to_vec();
+        let conflicts = app.merge_conflicts.clone();
+        (st, decision, ws_rows, queue, conflicts)
     };
 
     let stages = [
@@ -2633,14 +3592,17 @@ pub fn SyncCdeView() -> Element {
     };
 
     let is_clear = blockers.is_empty();
+    let active_conflict_count = conflicts.iter().filter(|c| c.resolved.is_none()).count();
+    let leased_count = workset_rows.iter().filter(|r| r.4.is_some()).count();
+    let queue_count = borrow_queue.len();
 
     rsx! {
         div { class: "studio-view-canvas",
             div { class: "view-header-bar",
                 div { class: "view-title-block",
                     h2 { class: "view-title", "Sync & ISO 19650 CDE" }
-                    span { class: "view-subtitle",
-                        "Container lifecycle transitions, verification gates, and workset borrow leases"
+                    span { class: "view-subtitle tabular-nums",
+                        "Container lifecycle gates, {leased_count} active workset lease(s), {queue_count} borrow request(s), {active_conflict_count} active merge conflict(s)"
                     }
                 }
             }
@@ -2661,6 +3623,268 @@ pub fn SyncCdeView() -> Element {
                                 div { class: "stepper-copy",
                                     span { class: "stepper-title", "{title}" }
                                     span { class: "stepper-desc", "{desc}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            div { class: "worksharing-grid",
+                // Left column: Multi-discipline Workset Leases & Borrow Queue
+                div { class: "studio-card worksharing-card",
+                    div { class: "card-header",
+                        span { class: "card-title", "Workset Leases & Borrow Queue" }
+                        span { class: "pill-badge badge-accent tabular-nums",
+                            "{leased_count} LEASED · {queue_count} QUEUED"
+                        }
+                    }
+                    div { class: "card-body worksharing-body",
+                        table { class: "dock-table workset-table",
+                            thead {
+                                tr {
+                                    th { "Workset" }
+                                    th { "Owner" }
+                                    th { "Actions" }
+                                }
+                            }
+                            tbody {
+                                for (ws_name, ws_disc, ws_node, ws_elem, owner_opt) in workset_rows {
+                                    {
+                                        let is_leased = owner_opt.is_some();
+                                        let owner_label = owner_opt
+                                            .clone()
+                                            .unwrap_or_else(|| "Available".to_owned());
+                                        let ws_name_req = ws_name.clone();
+                                        rsx! {
+                                            tr { key: "ws-{ws_node.get()}",
+                                                td {
+                                                    div { class: "workset-name-cell",
+                                                        span { class: "workset-name", "{ws_name}" }
+                                                        span { class: "workset-meta tabular-nums", "{ws_disc} · {ws_elem}" }
+                                                    }
+                                                }
+                                                td {
+                                                    span {
+                                                        class: if is_leased {
+                                                            "pill-badge badge-warning"
+                                                        } else {
+                                                            "pill-badge badge-success"
+                                                        },
+                                                        "{owner_label}"
+                                                    }
+                                                }
+                                                td {
+                                                    div { class: "workset-actions-cell",
+                                                        button {
+                                                            class: "btn workset-btn",
+                                                            onclick: move |_| {
+                                                                let mut app = state.write();
+                                                                let reason = format!(
+                                                                    "Coordinate edit on {ws_name_req}"
+                                                                );
+                                                                if let Err(err) =
+                                                                    app.request_workset_borrow(ws_node, &reason)
+                                                                {
+                                                                    app.status_message =
+                                                                        format!("Borrow error: {err}");
+                                                                }
+                                                            },
+                                                            if is_leased { "Request Borrow" } else { "Acquire" }
+                                                        }
+                                                        if is_leased {
+                                                            button {
+                                                                class: "btn workset-btn workset-btn-danger",
+                                                                onclick: move |_| {
+                                                                    let mut app = state.write();
+                                                                    if let Err(err) = app.force_relinquish_workset(
+                                                                        ws_node,
+                                                                        "Admin release from Sync & CDE",
+                                                                    ) {
+                                                                        app.status_message =
+                                                                            format!("Relinquish error: {err}");
+                                                                    }
+                                                                },
+                                                                "Force Relinquish"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        div { class: "borrow-queue-section",
+                            div { class: "borrow-queue-hdr",
+                                span { class: "field-label", "PENDING BORROW QUEUE" }
+                                span { class: "field-label tabular-nums", "{queue_count} active" }
+                            }
+                            if borrow_queue.is_empty() {
+                                div { class: "empty-hint", "No pending borrow requests." }
+                            } else {
+                                for req in borrow_queue {
+                                    {
+                                        let req_actor = req.requester.clone();
+                                        let req_node = req.node_id;
+                                        let req_name = req.requester.as_str().to_owned();
+                                        rsx! {
+                                            div {
+                                                key: "bq-{req_node.get()}-{req_name}",
+                                                class: "borrow-queue-row",
+                                                div { class: "borrow-queue-info",
+                                                    span { class: "borrow-queue-title tabular-nums",
+                                                        "{req_name} → Node #{req_node.get()}"
+                                                    }
+                                                    span { class: "borrow-queue-reason", "{req.reason}" }
+                                                }
+                                                button {
+                                                    class: "btn btn-active workset-btn",
+                                                    onclick: move |_| {
+                                                        let mut app = state.write();
+                                                        if let Err(err) = app.grant_workset_borrow(
+                                                            &req_actor,
+                                                            req_node,
+                                                        ) {
+                                                            app.status_message =
+                                                                format!("Grant error: {err}");
+                                                        }
+                                                    },
+                                                    "Grant"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Right column: Deterministic 3D Merge Conflict Resolution
+                div { class: "studio-card worksharing-card",
+                    div { class: "card-header",
+                        span { class: "card-title", "3D Branch Merge Conflicts" }
+                        span {
+                            class: if active_conflict_count == 0 {
+                                "pill-badge badge-success tabular-nums"
+                            } else {
+                                "pill-badge badge-danger tabular-nums"
+                            },
+                            if active_conflict_count == 0 {
+                                "0 CONFLICTS"
+                            } else {
+                                "{active_conflict_count} CONFLICT"
+                            }
+                        }
+                    }
+                    div { class: "card-body worksharing-body",
+                        if conflicts.is_empty() {
+                            div { class: "empty-hint", "Local and remote branches merged cleanly." }
+                        } else {
+                            for conflict in conflicts {
+                                {
+                                    let cid = conflict.entry.node_id;
+                                    let local_hash_short = conflict
+                                        .entry
+                                        .local_hash
+                                        .map(|h| format!("{h}"))
+                                        .unwrap_or_else(|| "absent".to_owned());
+                                    let remote_hash_short = conflict
+                                        .entry
+                                        .remote_hash
+                                        .map(|h| format!("{h}"))
+                                        .unwrap_or_else(|| "absent".to_owned());
+                                    let local_h = local_hash_short
+                                        .chars()
+                                        .take(10)
+                                        .collect::<String>();
+                                    let remote_h = remote_hash_short
+                                        .chars()
+                                        .take(10)
+                                        .collect::<String>();
+                                    let resolved = conflict.resolved;
+                                    rsx! {
+                                        div {
+                                            key: "mc-{cid.get()}",
+                                            class: "merge-conflict-card",
+                                            div { class: "merge-conflict-top",
+                                                div { class: "merge-conflict-title-col",
+                                                    span { class: "merge-conflict-name tabular-nums",
+                                                        "{conflict.element_name} (#{cid.get()})"
+                                                    }
+                                                    span { class: "workset-meta", "{conflict.parameter_label}" }
+                                                }
+                                                if let Some(res) = resolved {
+                                                    span { class: "pill-badge badge-success",
+                                                        match res {
+                                                            ConflictResolution::KeepLocal => "KEPT LOCAL",
+                                                            ConflictResolution::AcceptRemote => "ACCEPTED REMOTE",
+                                                        }
+                                                    }
+                                                } else {
+                                                    span { class: "pill-badge badge-danger", "UNRESOLVED" }
+                                                }
+                                            }
+                                            div { class: "merge-diff-grid",
+                                                div { class: "merge-diff-pane",
+                                                    span { class: "merge-diff-side", "LOCAL · {conflict.local_actor}" }
+                                                    span { class: "merge-diff-val tabular-nums", "{conflict.local_value}" }
+                                                    span { class: "field-value-mono merge-diff-hash", "{local_h}" }
+                                                }
+                                                div { class: "merge-diff-pane merge-diff-remote",
+                                                    span { class: "merge-diff-side", "REMOTE · {conflict.remote_actor}" }
+                                                    span { class: "merge-diff-val tabular-nums", "{conflict.remote_value}" }
+                                                    span { class: "field-value-mono merge-diff-hash", "{remote_h}" }
+                                                }
+                                            }
+                                            div { class: "merge-conflict-actions",
+                                                button {
+                                                    class: "btn workset-btn",
+                                                    disabled: resolved.is_some(),
+                                                    onclick: move |_| {
+                                                        let mut app = state.write();
+                                                        if let Err(err) = app.resolve_merge_conflict(
+                                                            cid,
+                                                            ConflictResolution::KeepLocal,
+                                                        ) {
+                                                            app.status_message =
+                                                                format!("Merge resolve error: {err}");
+                                                        }
+                                                        sync_bridge(&bridge.read(), &app);
+                                                    },
+                                                    "Keep Local"
+                                                }
+                                                button {
+                                                    class: "btn btn-active workset-btn",
+                                                    disabled: resolved.is_some(),
+                                                    onclick: move |_| {
+                                                        let mut app = state.write();
+                                                        if let Err(err) = app.resolve_merge_conflict(
+                                                            cid,
+                                                            ConflictResolution::AcceptRemote,
+                                                        ) {
+                                                            app.status_message =
+                                                                format!("Merge resolve error: {err}");
+                                                        }
+                                                        sync_bridge(&bridge.read(), &app);
+                                                    },
+                                                    "Accept Remote"
+                                                }
+                                                button {
+                                                    class: "btn workset-btn",
+                                                    onclick: move |_| {
+                                                        let mut app = state.write();
+                                                        app.focus_node_in_3d(cid);
+                                                        sync_bridge(&bridge.read(), &app);
+                                                    },
+                                                    "Focus in 3D"
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -4992,7 +6216,7 @@ pub fn VisualScriptView() -> Element {
                 }
                 div { class: "vscript-topbar-actions",
                     button {
-                        class: "btn-sm vscript-action-btn",
+                        class: "btn vscript-action-btn vscript-eval-btn",
                         onclick: move |_| {
                             let mut app = state.write();
                             if let Err(err) = app.evaluate_visual_script() {
@@ -5004,7 +6228,7 @@ pub fn VisualScriptView() -> Element {
                         span { "Evaluate" }
                     }
                     button {
-                        class: "btn-sm btn-active vscript-action-btn",
+                        class: "btn btn-active vscript-action-btn",
                         onclick: move |_| {
                             let mut app = state.write();
                             if let Err(err) = app.apply_visual_script_to_model() {
@@ -5467,6 +6691,79 @@ mod tests {
         )
         .ok_or_else(|| AppError::InvalidInput("focused CLASH-0002 failed projection".to_owned()))?;
         assert!((pct2.0 - 50.0).abs() < 1.0 && (pct2.1 - 50.0).abs() < 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ortho_view_modes_extract_live_section_elevation_and_callout_from_pig() -> Result<(), AppError>
+    {
+        use super::{OrthoElemKind, extract_ortho_xz_scene};
+        use crate::state::OrthoViewMode;
+
+        let mut state = AppState::with_demo_scene()?;
+        assert_eq!(state.ortho_view_mode, OrthoViewMode::Plan);
+
+        // Section A–A: live levels (L01..Roof), grids (1..4), cut slabs/columns/beams, and selection highlight.
+        state.set_ortho_view_mode(OrthoViewMode::SectionAA);
+        let section =
+            extract_ortho_xz_scene(state.bus.graph(), &state.selected, OrthoViewMode::SectionAA);
+        assert!(!section.is_empty);
+        assert!(section.levels.len() >= 4, "expected L01..Roof levels");
+        assert!(section.grids.len() >= 4, "expected Grid 1..4 axes");
+        assert!(
+            section
+                .elements
+                .iter()
+                .any(|e| e.kind == OrthoElemKind::Slab && e.is_cut),
+            "expected cut slabs in Section A–A"
+        );
+        assert!(
+            section
+                .elements
+                .iter()
+                .any(|e| e.kind == OrthoElemKind::Column && e.selected),
+            "expected selected Column C-204 highlighted in Section A–A"
+        );
+        assert!(
+            section
+                .elements
+                .iter()
+                .any(|e| e.kind == OrthoElemKind::Beam),
+            "expected structural beams in Section A–A"
+        );
+
+        // North Elevation: exterior projection with grids 1–4, levels, ground line, and selection sync.
+        state.set_ortho_view_mode(OrthoViewMode::NorthElevation);
+        let elev = extract_ortho_xz_scene(
+            state.bus.graph(),
+            &state.selected,
+            OrthoViewMode::NorthElevation,
+        );
+        assert!(!elev.is_empty);
+        assert!(elev.ground_y.is_some());
+        assert_eq!(elev.grids.len(), 4);
+        assert!(elev.levels.len() >= 4);
+        assert!(elev.elements.iter().any(|e| e.selected));
+
+        // Callout: zoomed 1:20 detail around Column C-204 with exact mm dimensions.
+        state.set_ortho_view_mode(OrthoViewMode::Callout);
+        let callout =
+            extract_ortho_xz_scene(state.bus.graph(), &state.selected, OrthoViewMode::Callout);
+        assert!(!callout.is_empty);
+        assert!(
+            callout
+                .elements
+                .iter()
+                .any(|e| e.node_id == NodeId(14) && e.selected)
+        );
+        assert!(
+            callout
+                .dims
+                .iter()
+                .flat_map(|d| d.labels.iter())
+                .any(|l| l.text.contains("mm")),
+            "expected exact mm dimension labels in Callout"
+        );
         Ok(())
     }
 }

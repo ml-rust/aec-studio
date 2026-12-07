@@ -34,7 +34,9 @@ use aecr_pig::{
     SharedCoordinates, VerificationPipeline, VerificationState, VerificationTier, copy_nodes,
     move_nodes,
 };
-use aecr_sync::CdeState;
+use aecr_sync::{
+    CdeState, ConflictEntry, SyncApplyOutcome, WorksetRegistry, apply_delta, export_delta,
+};
 use aecr_view::{
     LightingConfig, OrbitCamera, OverlayState, ProjectionMode, RenderMode, SceneBuilder, SceneBvh,
     SectionBox,
@@ -678,6 +680,106 @@ impl SelectionSignalState {
     }
 }
 
+/// Active 2D orthographic view mode rendered inside `PlanViewportPane` during multi-view split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum OrthoViewMode {
+    /// Horizontal level slice extracted at the active floor level.
+    #[default]
+    Plan,
+    /// Vertical X–Z architectural/structural section cut through the building frame.
+    SectionAA,
+    /// Exterior North X–Z facade projection with grids and level elevation markers.
+    NorthElevation,
+    /// Zoomed 1:20 joint detail around the active selected element with exact mm dimensions.
+    Callout,
+}
+
+impl OrthoViewMode {
+    /// All supported orthographic 2D pane modes in segmented-switcher order.
+    pub const ALL: [Self; 4] = [
+        Self::Plan,
+        Self::SectionAA,
+        Self::NorthElevation,
+        Self::Callout,
+    ];
+
+    /// Compact segmented-switcher label for the 2D pane header bar.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Plan => "Plan",
+            Self::SectionAA => "Section A–A",
+            Self::NorthElevation => "North Elev",
+            Self::Callout => "Callout",
+        }
+    }
+
+    /// Full pane title prefix for the active orthographic view mode.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Plan => "Level Plan",
+            Self::SectionAA => "Section A–A",
+            Self::NorthElevation => "North Elevation",
+            Self::Callout => "Callout Detail",
+        }
+    }
+
+    /// Drawing scale badge for the active orthographic view mode.
+    #[must_use]
+    pub const fn scale_label(self) -> &'static str {
+        match self {
+            Self::Plan | Self::SectionAA | Self::NorthElevation => "1:100",
+            Self::Callout => "1:20",
+        }
+    }
+}
+
+/// Multi-discipline workset descriptor mapped to a representative PIG node in [`WorksetRegistry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorksetDescriptor {
+    /// Human-readable workset name (e.g. `"Structural Frame"`).
+    pub name: String,
+    /// Discipline tag (e.g. `"Structural"`, `"MEP"`, `"Architecture"`).
+    pub discipline: String,
+    /// Representative PIG node tracked in [`AppState::workset_registry`].
+    pub node_id: NodeId,
+    /// Representative element label shown in the worksharing table.
+    pub element_label: String,
+}
+
+/// Resolution choice applied to a branch merge conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictResolution {
+    /// Retain the local branch node state and discard the incoming remote edit.
+    KeepLocal,
+    /// Accept the incoming remote branch node state and apply it to the local PIG graph.
+    AcceptRemote,
+}
+
+/// Deterministic 3D branch merge conflict detected via `aecr_sync::apply_delta`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorksharingConflict {
+    /// Underlying `aecr-sync` Merkle conflict record (`node_id`, `local_hash`, `remote_hash`).
+    pub entry: ConflictEntry,
+    /// Human-readable element name (e.g. `"Column C-204"`).
+    pub element_name: String,
+    /// Conflicting engineering property summary (e.g. `"Cross-Section Dimensions"`).
+    pub parameter_label: String,
+    /// Local authoring actor identifier.
+    pub local_actor: String,
+    /// Formatted local branch value.
+    pub local_value: String,
+    /// Remote authoring actor identifier.
+    pub remote_actor: String,
+    /// Formatted remote branch value.
+    pub remote_value: String,
+    /// Remote `BoxSolid` dimensions in meters applied when `AcceptRemote` is chosen.
+    pub remote_size_m: [f64; 3],
+    /// Resolution outcome once the engineer resolves the conflict, or `None` while active.
+    pub resolved: Option<ConflictResolution>,
+}
+
 /// Complete headless workbench state decoupled from display-server or GPU availability.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -715,6 +817,12 @@ pub struct AppState {
     pub diff_session: SpatialDiffSession,
     /// ISO 19650 Common Data Environment session, workset borrow locks, and promotion gate.
     pub cde: CdeSession,
+    /// Live multi-discipline workset lease & borrow request registry (`aecr_sync::WorksetRegistry`).
+    pub workset_registry: WorksetRegistry,
+    /// Named multi-discipline worksets mapped to representative PIG nodes in [`Self::workset_registry`].
+    pub workset_descriptors: Vec<WorksetDescriptor>,
+    /// Active and resolved deterministic branch merge conflicts detected via `aecr_sync::apply_delta`.
+    pub merge_conflicts: Vec<WorksharingConflict>,
     /// Federated multi-discipline linked models transformed into host project coordinates.
     pub linked_models: Vec<LinkedModel>,
     /// Stateful 3D clash detection and revision-reconciliation session.
@@ -827,6 +935,8 @@ pub struct AppState {
     pub view_scale: String,
     /// Whether side-by-side multi-view split (`Level 02 Plan` + `3D Structure`) is active.
     pub multiview_split: bool,
+    /// Active 2D orthographic view mode in the split pane (`Plan | Section A–A | North Elev | Callout`).
+    pub ortho_view_mode: OrthoViewMode,
     /// Whether the `Cmd+K` command palette modal overlay is currently open.
     pub command_palette_open: bool,
     /// Whether a text `<input>` or `<textarea>` control currently holds keyboard focus.
@@ -1284,6 +1394,7 @@ impl AppState {
         )?;
         state.init_demo_federation()?;
         state.init_demo_timeliner();
+        state.init_demo_worksharing();
         state.project_title = "Meridian Office".to_owned();
         state.project_dirty = false;
         state.select_node(Some(NodeId(14)));
@@ -1396,6 +1507,9 @@ impl AppState {
             verification,
             diff_session,
             cde,
+            workset_registry: WorksetRegistry::new(),
+            workset_descriptors: Vec::new(),
+            merge_conflicts: Vec::new(),
             linked_models: Vec::new(),
             clash_session: ClashSession::new(),
             selected_clash_id: None,
@@ -1451,6 +1565,7 @@ impl AppState {
             display_units: "mm".to_owned(),
             view_scale: "1:100".to_owned(),
             multiview_split: false,
+            ortho_view_mode: OrthoViewMode::Plan,
             command_palette_open: false,
             text_input_focused: false,
             project_title: "Untitled".to_owned(),
@@ -1481,6 +1596,285 @@ impl AppState {
         self.active_dock_tab = role.default_dock_tab();
         self.status_message = format!("Workspace role: {}", role.label());
         self.bump_scene_revision();
+    }
+
+    /// Switches the active 2D orthographic view mode in the split viewport pane.
+    pub fn set_ortho_view_mode(&mut self, mode: OrthoViewMode) {
+        self.ortho_view_mode = mode;
+        self.status_message = format!("2D orthographic pane: {}", mode.title());
+        self.overlay_revision = self.overlay_revision.saturating_add(1);
+        self.scene_revision = self.scene_revision.saturating_add(1);
+    }
+
+    /// Seeds realistic multi-discipline worksets, an active borrow request, and a deterministic
+    /// branch merge conflict via `aecr_sync::{WorksetRegistry, export_delta, apply_delta}`.
+    fn init_demo_worksharing(&mut self) {
+        let mut registry = WorksetRegistry::new();
+        let ali = ActorId::new("ali@struct");
+        let sara = ActorId::new("sara@mep");
+
+        let _ = registry.acquire(NodeId(14), ali.clone(), 1_733_500_000_000_000_000);
+        let _ = registry.acquire(NodeId(11), sara, 1_733_500_060_000_000_000);
+        let _ = registry.request_borrow(
+            self.cde.actor.clone(),
+            NodeId(14),
+            1_733_500_120_000,
+            "Resize Column C-204 section 450×450 → 500×500 mm for EC2 axial check",
+        );
+
+        self.workset_registry = registry;
+        self.workset_descriptors = vec![
+            WorksetDescriptor {
+                name: "Structural Frame".to_owned(),
+                discipline: "Structural".to_owned(),
+                node_id: NodeId(14),
+                element_label: "Column C-204 (#14)".to_owned(),
+            },
+            WorksetDescriptor {
+                name: "MEP Risers".to_owned(),
+                discipline: "MEP".to_owned(),
+                node_id: NodeId(11),
+                element_label: "Core Riser Wall North (#11)".to_owned(),
+            },
+            WorksetDescriptor {
+                name: "Architectural Core".to_owned(),
+                discipline: "Architecture".to_owned(),
+                node_id: NodeId(16),
+                element_label: "Level 02 Slab (#16)".to_owned(),
+            },
+        ];
+
+        // Deterministically synthesize a 2-branch conflict on Column C-204 (NodeId(14)) using
+        // real `aecr_sync::{export_delta, apply_delta}` over cloned CommandBus branches.
+        let mut conflicts = Vec::new();
+        if let Some(base_node) = self.bus.graph().get(NodeId(14)).cloned() {
+            let base_root = self.bus.graph().root_hash();
+            let mut local_branch = self.bus.clone();
+            let mut remote_branch = self.bus.clone();
+
+            let (local_origin, local_size) = match &base_node.payload {
+                NodePayload::BoxSolid { origin, size } => (*origin, *size),
+                _ => ([17.775, -0.225, 3.82], [0.45, 0.45, 3.38]),
+            };
+            let remote_size = [0.50, 0.50, local_size[2]];
+
+            let mut local_node = base_node.clone();
+            local_node.payload = NodePayload::BoxSolid {
+                origin: local_origin,
+                size: [local_size[0], local_size[1], local_size[2] + 0.02],
+            };
+            let mut remote_node = base_node;
+            remote_node.payload = NodePayload::BoxSolid {
+                origin: [
+                    local_origin[0] - 0.025,
+                    local_origin[1] - 0.025,
+                    local_origin[2],
+                ],
+                size: remote_size,
+            };
+
+            let _ = local_branch.apply(
+                self.cde.actor.clone(),
+                1_733_500_180_000_000_000,
+                Command::UpsertNode { node: local_node },
+            );
+            let _ = remote_branch.apply(
+                ali,
+                1_733_500_240_000_000_000,
+                Command::UpsertNode { node: remote_node },
+            );
+
+            if let Ok(envelope) = export_delta(&remote_branch, base_root)
+                && let Ok(SyncApplyOutcome::Conflicts {
+                    conflicts: detected,
+                    ..
+                }) = apply_delta(&mut local_branch, &envelope)
+                && let Some(entry) = detected.into_iter().next()
+            {
+                let lw_mm = (local_size[0] * 1000.0).round() as i64;
+                let ld_mm = (local_size[1] * 1000.0).round() as i64;
+                let rw_mm = (remote_size[0] * 1000.0).round() as i64;
+                let rd_mm = (remote_size[1] * 1000.0).round() as i64;
+                conflicts.push(WorksharingConflict {
+                    entry,
+                    element_name: "Column C-204".to_owned(),
+                    parameter_label: "Cross-Section & Head Elevation".to_owned(),
+                    local_actor: self.cde.actor.as_str().to_owned(),
+                    local_value: format!("{lw_mm} × {ld_mm} mm · C40/50"),
+                    remote_actor: "ali@struct".to_owned(),
+                    remote_value: format!("{rw_mm} × {rd_mm} mm · C40/50"),
+                    remote_size_m: remote_size,
+                    resolved: None,
+                });
+            }
+        }
+        self.merge_conflicts = conflicts;
+    }
+
+    /// Enqueues a borrow request on `node_id` (or acquires directly if unleased) in [`Self::workset_registry`].
+    pub fn request_workset_borrow(
+        &mut self,
+        node_id: NodeId,
+        reason: &str,
+    ) -> Result<String, AppError> {
+        let ts_ns = self.alloc_timestamp();
+        let ts_ms = ts_ns / 1_000_000;
+        let actor = self.cde.actor.clone();
+        if self.workset_registry.owner_of(node_id).is_none() {
+            self.workset_registry
+                .acquire(node_id, actor.clone(), ts_ns)?;
+            let msg = format!(
+                "Acquired workset lease on #{} for '{}'",
+                node_id.get(),
+                actor.as_str()
+            );
+            self.status_message.clone_from(&msg);
+            self.overlay_revision = self.overlay_revision.saturating_add(1);
+            return Ok(msg);
+        }
+        self.workset_registry
+            .request_borrow(actor.clone(), node_id, ts_ms, reason)?;
+        let msg = format!(
+            "Queued borrow request on #{} by '{}'",
+            node_id.get(),
+            actor.as_str()
+        );
+        self.status_message.clone_from(&msg);
+        self.overlay_revision = self.overlay_revision.saturating_add(1);
+        Ok(msg)
+    }
+
+    /// Grants a pending borrow request from `requester` on `node_id`, transferring the lease in
+    /// [`Self::workset_registry`].
+    pub fn grant_workset_borrow(
+        &mut self,
+        requester: &ActorId,
+        node_id: NodeId,
+    ) -> Result<String, AppError> {
+        let ts_ns = self.alloc_timestamp();
+        let granter = self
+            .workset_registry
+            .owner_of(node_id)
+            .cloned()
+            .unwrap_or_else(|| self.cde.actor.clone());
+        self.workset_registry
+            .grant_request(&granter, requester, node_id, ts_ns)?;
+        let msg = format!(
+            "Granted borrow on #{} to '{}' (from '{}')",
+            node_id.get(),
+            requester.as_str(),
+            granter.as_str()
+        );
+        self.status_message.clone_from(&msg);
+        self.overlay_revision = self.overlay_revision.saturating_add(1);
+        Ok(msg)
+    }
+
+    /// Administratively force-relinquishes any active lease on `node_id` in [`Self::workset_registry`].
+    pub fn force_relinquish_workset(
+        &mut self,
+        node_id: NodeId,
+        reason: &str,
+    ) -> Result<String, AppError> {
+        let admin = ActorId::new("bim-admin");
+        let evicted = self
+            .workset_registry
+            .admin_force_relinquish(&admin, node_id, reason)?;
+        let msg = match evicted {
+            Some(lease) => format!(
+                "Force-relinquished #{} from '{}'",
+                node_id.get(),
+                lease.owner.as_str()
+            ),
+            None => format!("Workset #{} is already available", node_id.get()),
+        };
+        self.status_message.clone_from(&msg);
+        self.overlay_revision = self.overlay_revision.saturating_add(1);
+        Ok(msg)
+    }
+
+    /// Resolves an active merge conflict on `node_id` using `KeepLocal` or `AcceptRemote`.
+    pub fn resolve_merge_conflict(
+        &mut self,
+        node_id: NodeId,
+        resolution: ConflictResolution,
+    ) -> Result<String, AppError> {
+        let Some(pos) = self
+            .merge_conflicts
+            .iter()
+            .position(|c| c.entry.node_id == node_id)
+        else {
+            return Err(AppError::InvalidInput(format!(
+                "no merge conflict for node #{}",
+                node_id.get()
+            )));
+        };
+
+        let remote_size = self.merge_conflicts[pos].remote_size_m;
+        let elem_name = self.merge_conflicts[pos].element_name.clone();
+
+        if resolution == ConflictResolution::AcceptRemote
+            && let Some(mut node) = self.bus.graph().get(node_id).cloned()
+            && let NodePayload::BoxSolid { origin, size } = node.payload
+        {
+            let dx = 0.5 * (remote_size[0] - size[0]);
+            let dy = 0.5 * (remote_size[1] - size[1]);
+            node.payload = NodePayload::BoxSolid {
+                origin: [origin[0] - dx, origin[1] - dy, origin[2]],
+                size: remote_size,
+            };
+            let ts = self.alloc_timestamp();
+            let actor = self.cde.actor.clone();
+            let _ = self.bus.apply(actor, ts, Command::UpsertNode { node })?;
+            self.record_bus_commit(1);
+            self.rebuild_cpu_scene()?;
+        }
+
+        self.merge_conflicts[pos].resolved = Some(resolution);
+        let msg = match resolution {
+            ConflictResolution::KeepLocal => {
+                format!("Resolved merge conflict on {elem_name}: kept local branch")
+            }
+            ConflictResolution::AcceptRemote => {
+                format!("Resolved merge conflict on {elem_name}: accepted remote branch")
+            }
+        };
+        self.status_message.clone_from(&msg);
+        self.overlay_revision = self.overlay_revision.saturating_add(1);
+        self.scene_revision = self.scene_revision.saturating_add(1);
+        Ok(msg)
+    }
+
+    /// Selects `node_id`, switches to the 3D viewport, and frames the orbit camera on it.
+    pub fn focus_node_in_3d(&mut self, node_id: NodeId) {
+        self.select_node(Some(node_id));
+        if let Some(node) = self.bus.graph().get(node_id) {
+            let center = match &node.payload {
+                NodePayload::BoxSolid { origin, size } => [
+                    origin[0] + 0.5 * size[0],
+                    origin[1] + 0.5 * size[1],
+                    origin[2] + 0.5 * size[2],
+                ],
+                NodePayload::CylinderSolid {
+                    origin,
+                    axis,
+                    height,
+                    ..
+                } => [
+                    origin[0] + 0.5 * axis[0] * height,
+                    origin[1] + 0.5 * axis[1] * height,
+                    origin[2] + 0.5 * axis[2] * height,
+                ],
+                _ => self.camera.target,
+            };
+            self.camera.target = center;
+            self.camera.distance = 8.5;
+            self.status_message = format!("Focused {} (#{}) in 3D", node.name, node_id.get());
+        }
+        self.studio_view = StudioView::Model3D;
+        self.camera_revision = self.camera_revision.saturating_add(1);
+        self.overlay_revision = self.overlay_revision.saturating_add(1);
+        self.scene_revision = self.scene_revision.saturating_add(1);
     }
 
     /// Toggles the active studio color theme between [`ThemeMode::Dark`] and [`ThemeMode::Light`].
@@ -6424,6 +6818,80 @@ mod tests {
             .and_then(aecr_pig::FamilyParamValue::as_length_m)
             .ok_or_else(|| AppError::InvalidInput("missing effective width_m".to_owned()))?;
         assert!((eff_w - 1.20).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn worksharing_borrow_grant_relinquish_and_conflict_resolution_update_state()
+    -> Result<(), AppError> {
+        use super::{ConflictResolution, StudioView};
+        use aecr_pig::ActorId;
+
+        let mut state = AppState::with_demo_scene()?;
+
+        // Seeded realistic multi-discipline worksets + 1 pending request + 1 active conflict.
+        assert_eq!(state.workset_descriptors.len(), 3);
+        assert_eq!(
+            state
+                .workset_registry
+                .owner_of(NodeId(14))
+                .map(ActorId::as_str),
+            Some("ali@struct")
+        );
+        assert_eq!(
+            state
+                .workset_registry
+                .owner_of(NodeId(11))
+                .map(ActorId::as_str),
+            Some("sara@mep")
+        );
+        assert_eq!(state.workset_registry.owner_of(NodeId(16)), None);
+        assert_eq!(state.workset_registry.pending_requests().len(), 1);
+        assert_eq!(state.merge_conflicts.len(), 1);
+        assert!(state.merge_conflicts[0].resolved.is_none());
+
+        // Grant pending borrow request on NodeId(14) transfers lease to local-engineer.
+        let requester = state.cde.actor.clone();
+        let _ = state.grant_workset_borrow(&requester, NodeId(14))?;
+        assert_eq!(
+            state.workset_registry.owner_of(NodeId(14)),
+            Some(&requester)
+        );
+        assert!(state.workset_registry.pending_requests().is_empty());
+
+        // Request borrow on MEP Risers (NodeId(11) leased by sara@mep) queues a new request.
+        let _ = state.request_workset_borrow(NodeId(11), "Coordinate shaft opening")?;
+        assert_eq!(state.workset_registry.pending_requests().len(), 1);
+
+        // Force relinquish evicts sara@mep from NodeId(11).
+        let _ = state.force_relinquish_workset(NodeId(11), "Admin override")?;
+        assert_eq!(state.workset_registry.owner_of(NodeId(11)), None);
+
+        // Resolving merge conflict with AcceptRemote updates Column C-204 to 500x500 mm.
+        let _ = state.resolve_merge_conflict(NodeId(14), ConflictResolution::AcceptRemote)?;
+        assert_eq!(
+            state.merge_conflicts[0].resolved,
+            Some(ConflictResolution::AcceptRemote)
+        );
+        let updated = state
+            .bus
+            .graph()
+            .get(NodeId(14))
+            .ok_or_else(|| AppError::InvalidInput("missing NodeId(14)".to_owned()))?;
+        if let NodePayload::BoxSolid { size, .. } = updated.payload {
+            assert!((size[0] - 0.50).abs() < 1e-6);
+            assert!((size[1] - 0.50).abs() < 1e-6);
+        } else {
+            return Err(AppError::InvalidInput(
+                "expected BoxSolid for NodeId(14)".to_owned(),
+            ));
+        }
+
+        // Focus in 3D selects the node and switches to Model3D.
+        state.studio_view = StudioView::SyncCde;
+        state.focus_node_in_3d(NodeId(14));
+        assert_eq!(state.studio_view, StudioView::Model3D);
+        assert!(state.selected.contains(&NodeId(14)));
         Ok(())
     }
 }

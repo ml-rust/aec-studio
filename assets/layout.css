@@ -248,6 +248,7 @@ kbd {
   flex: 1;
   min-height: 0;
   display: flex;
+  flex-direction: column;
   align-items: stretch;
   justify-content: stretch;
   padding: 0;

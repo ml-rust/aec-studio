@@ -7,6 +7,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `views`: add live bidirectional orthographic mode switcher (`Plan | Section A–A | North Elev | Callout`) in `PlanViewportPane` driven directly by `PigGraph` with synchronized 3D selection highlights and `Cmd+K` commands.
+- `worksharing`: wire live `aecr_sync::WorksetRegistry` leases, pending borrow queue (`Request Borrow`, `Acquire`, `Grant`, `Force Relinquish`), and 3D branch merge conflict resolution (`Local` vs `Remote` Merkle hashes, `Keep Local`, `Accept Remote`, `Focus in 3D`) in `SyncCdeView`.
+
+### Changed
+
+- `ui`: align dark-mode `Evaluate` button in `VisualScriptView` to dark secondary surface tokens and promote `Export PDF` as primary CTA on `CivilSheetView`.
+
 ## [0.13.0] - 2026-12-07
 
 ### Added
