@@ -9,6 +9,7 @@ pub mod cde;
 pub mod civil_detail;
 pub mod command_bar;
 pub mod components;
+pub mod dxf_underlay;
 pub mod electrical_detail;
 pub mod error;
 pub mod fonts;
@@ -38,6 +39,7 @@ pub use authoring::{
 pub use cde::{CdeSession, PromotionDecision};
 pub use command_bar::{ParsedCommand, execute_command_line, parse_command_line};
 pub use components::{RootApp, StudioRoot, StudioRootProps};
+pub use dxf_underlay::{DxfUnderlay, DxfUnderlaySegment, DxfUnits};
 pub use error::AppError;
 pub use fonts::{
     INTER_MEDIUM_TTF, INTER_REGULAR_TTF, JETBRAINS_MONO_TTF, build_bundled_font_context,
@@ -55,8 +57,9 @@ pub use io::{
 pub use live_mcp::{handle_live_mcp_rpc, live_mcp_router, live_studio_mcp_tools};
 pub use shortcuts::{KeyChord, ShortcutAction, match_shortcut, match_shortcut_for_focus};
 pub use state::{
-    AppState, AppearanceProfile, AppearanceRule, DockTab, DraftRecoveryBanner, MeasureResult,
-    MeasureState, NavigationMode, StudioView, ThemeMode, WorkspaceRole,
+    AppState, AppearanceProfile, AppearanceRule, CameraSignalState, DockTab, DraftRecoveryBanner,
+    MeasureResult, MeasureState, NavigationMode, SelectionSignalState, StudioView, ThemeMode,
+    WorkspaceRole,
 };
 pub use sync_http::{
     sync_health, sync_remote_borrow, sync_remote_pull, sync_remote_push, sync_remote_push_as,

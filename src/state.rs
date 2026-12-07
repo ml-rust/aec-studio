@@ -47,6 +47,7 @@ use crate::ai_client::AiEndpointConfig;
 use crate::authoring::{AuthoringSession, AuthoringTool};
 use crate::cde::{CdeSession, PromotionDecision};
 use crate::civil_detail::{CivilSiteSummary, meridian_civil_site};
+use crate::dxf_underlay::DxfUnderlay;
 use crate::error::AppError;
 use crate::shortcuts::ShortcutAction;
 
@@ -553,6 +554,125 @@ fn format_mm_thousands(value: i64) -> String {
     out
 }
 
+/// Fine-grained reactive camera and section-box state provided as a dedicated Dioxus `Signal`.
+///
+/// Kept synchronized with [`AppState`] so high-frequency viewport orbit, pan, zoom, walk/fly, and
+/// section-handle drags re-render only viewport consumers without invalidating the sidebar,
+/// inspector, or schedule panels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraSignalState {
+    /// Active Z-up CAD orbit camera.
+    pub camera: OrbitCamera,
+    /// Active 3D viewport camera navigation mode (`Orbit`, `Walk`, `Fly`).
+    pub navigation_mode: NavigationMode,
+    /// Six-plane axis-aligned section clipping box.
+    pub section_box: SectionBox,
+    /// Whether section box clipping is currently applied.
+    pub section_enabled: bool,
+    /// Last known viewport dimensions `(width, height)` in pixels.
+    pub viewport_size: (u32, u32),
+    /// Monotonic camera/section revision incremented on every camera or section-box update.
+    pub camera_rev: u64,
+}
+
+impl CameraSignalState {
+    /// Captures a [`CameraSignalState`] snapshot from `app`.
+    #[must_use]
+    pub fn from_app_state(app: &AppState) -> Self {
+        Self {
+            camera: app.camera,
+            navigation_mode: app.navigation_mode,
+            section_box: app.section_box,
+            section_enabled: app.section_enabled,
+            viewport_size: app.viewport_size,
+            camera_rev: app.camera_revision,
+        }
+    }
+
+    /// Synchronizes this signal state from `app`, returning `true` when any field changed.
+    pub fn sync_from_app_state(&mut self, app: &AppState) -> bool {
+        let next = Self::from_app_state(app);
+        if *self != next {
+            *self = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Writes this camera/section state back into `app` and bumps revisions when changed.
+    pub fn apply_to_app_state(&self, app: &mut AppState) {
+        let changed = app.camera != self.camera
+            || app.navigation_mode != self.navigation_mode
+            || app.section_box != self.section_box
+            || app.section_enabled != self.section_enabled
+            || app.viewport_size != self.viewport_size;
+        app.camera = self.camera;
+        app.navigation_mode = self.navigation_mode;
+        app.section_box = self.section_box;
+        app.section_enabled = self.section_enabled;
+        app.viewport_size = self.viewport_size;
+        if changed {
+            app.camera_revision = app.camera_revision.max(self.camera_rev).saturating_add(1);
+            app.scene_revision = app.scene_revision.saturating_add(1);
+        }
+    }
+}
+
+/// Fine-grained reactive selection, hover, and active-tool state provided as a dedicated Dioxus
+/// `Signal`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionSignalState {
+    /// Ordered list of currently selected PIG node identifiers (last entry is primary).
+    pub selected_ids: Vec<NodeId>,
+    /// Primary selected PIG node identifier, if any.
+    pub primary_selected: Option<NodeId>,
+    /// Currently hovered PIG node identifier under the viewport cursor, if any.
+    pub hovered_id: Option<NodeId>,
+    /// Currently active viewport authoring tool.
+    pub active_tool: AuthoringTool,
+}
+
+impl SelectionSignalState {
+    /// Captures a [`SelectionSignalState`] snapshot from `app`.
+    #[must_use]
+    pub fn from_app_state(app: &AppState) -> Self {
+        Self {
+            selected_ids: app.selected_ids.clone(),
+            primary_selected: app.primary_selected(),
+            hovered_id: app.hovered_id,
+            active_tool: app.authoring.active_tool,
+        }
+    }
+
+    /// Synchronizes this signal state from `app`, returning `true` when any field changed.
+    pub fn sync_from_app_state(&mut self, app: &AppState) -> bool {
+        let next = Self::from_app_state(app);
+        if *self != next {
+            *self = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Writes this selection, hover, and active-tool state back into `app`.
+    pub fn apply_to_app_state(&self, app: &mut AppState) {
+        let sel_changed = app.selected_ids != self.selected_ids
+            || app.hovered_id != self.hovered_id
+            || app.authoring.active_tool != self.active_tool;
+        app.selected_ids = self.selected_ids.clone();
+        app.selected = self.selected_ids.iter().copied().collect();
+        app.hovered_id = self.hovered_id;
+        app.authoring.active_tool = self.active_tool;
+        if sel_changed {
+            app.recompute_overlay_states();
+            app.overlay_revision = app.overlay_revision.saturating_add(1);
+            app.scene_revision = app.scene_revision.saturating_add(1);
+        }
+    }
+}
+
 /// Complete headless workbench state decoupled from display-server or GPU availability.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -644,6 +764,10 @@ pub struct AppState {
     pub selected: BTreeSet<NodeId>,
     /// Ordered list of currently selected PIG node identifiers (last entry is the primary selection).
     pub selected_ids: Vec<NodeId>,
+    /// Currently hovered PIG node identifier under the viewport cursor, if any.
+    pub hovered_id: Option<NodeId>,
+    /// Optional 2D DXF CAD tracing underlay rendered behind live plan elements.
+    pub dxf_underlay: Option<DxfUnderlay>,
     /// Internal element clipboard storing PIG node IDs copied via `Ctrl/Cmd+C`.
     pub clipboard: Vec<NodeId>,
     /// Interactive click-to-draw authoring tool state, snap state, and measurement telemetry.
@@ -720,6 +844,8 @@ pub struct AppState {
     pub overlay_revision: u64,
     /// Monotonic counter incremented whenever the 3D scene or viewport parameters change.
     pub scene_revision: u64,
+    /// Monotonic counter incremented whenever camera or section-box parameters change.
+    pub camera_revision: u64,
     undo_depth: usize,
     redo_depth: usize,
     next_timestamp_ns: u64,
@@ -1292,6 +1418,8 @@ impl AppState {
             section_enabled: false,
             selected: BTreeSet::new(),
             selected_ids: Vec::new(),
+            hovered_id: None,
+            dxf_underlay: None,
             clipboard: Vec::new(),
             authoring: AuthoringSession::default(),
             typed_dim: TypedDimensionBuffer::default(),
@@ -1329,6 +1457,7 @@ impl AppState {
             geometry_revision: 1,
             overlay_revision: 1,
             scene_revision: 1,
+            camera_revision: 1,
             undo_depth: initial_undo_depth,
             redo_depth: initial_redo_depth,
             next_timestamp_ns: next_ts,
@@ -2583,12 +2712,20 @@ impl AppState {
     /// Allocates the next unused monotonically increasing [`NodeId`] in the active graph.
     #[must_use]
     pub fn next_node_id(&self) -> NodeId {
-        self.bus
+        let graph_max = self
+            .bus
             .graph()
             .nodes()
             .keys()
             .next_back()
-            .map_or(NodeId(1), |id| NodeId(id.get().saturating_add(1)))
+            .map_or(0, |id| id.get());
+        let family_max = self
+            .family_catalog
+            .instances()
+            .keys()
+            .next_back()
+            .map_or(0, |id| id.get());
+        NodeId(graph_max.max(family_max).saturating_add(1))
     }
 
     /// Creates a new `Level` datum node at `elevation_m` via [`CommandBus`].
@@ -3612,13 +3749,89 @@ impl AppState {
         Ok(picked)
     }
 
+    /// Updates [`Self::hovered_id`] by ray-picking against [`SceneBvh`] at pixel `(x_px, y_px)`
+    /// without mutating selection or triggering full-tree overlay recomputation.
+    pub fn hover_at(&mut self, x_px: f64, y_px: f64) -> Option<NodeId> {
+        let (w, h) = self.viewport_size;
+        let active_section = self.section_enabled.then_some(&self.section_box);
+        let picked = self
+            .bvh
+            .pick_from_screen(
+                &self.camera,
+                x_px,
+                y_px,
+                f64::from(w.max(1)),
+                f64::from(h.max(1)),
+                active_section,
+            )
+            .ok()
+            .flatten()
+            .map(|hit| hit.node_id);
+        self.hovered_id = picked;
+        picked
+    }
+
+    /// Returns a fine-grained [`CameraSignalState`] snapshot synchronized with `self`.
+    #[must_use]
+    pub fn camera_signal_state(&self) -> CameraSignalState {
+        CameraSignalState::from_app_state(self)
+    }
+
+    /// Returns a fine-grained [`SelectionSignalState`] snapshot synchronized with `self`.
+    #[must_use]
+    pub fn selection_signal_state(&self) -> SelectionSignalState {
+        SelectionSignalState::from_app_state(self)
+    }
+
+    /// Loads a 2D [`DxfUnderlay`] for tracing in `PlanViewportPane`.
+    pub fn load_dxf_underlay(&mut self, underlay: DxfUnderlay) {
+        let seg_count = underlay.segments.len();
+        let name = underlay.name.clone();
+        self.dxf_underlay = Some(underlay);
+        self.status_message = format!("Loaded DXF underlay '{name}' ({seg_count} segments)");
+        self.bump_overlay_revision();
+    }
+
+    /// Loads the built-in architectural demo 2D DXF underlay aligned to the active building grid.
+    pub fn load_demo_dxf_underlay(&mut self) -> Result<String, AppError> {
+        let underlay = DxfUnderlay::demo_architectural_underlay()?;
+        let seg_count = underlay.segments.len();
+        let name = underlay.name.clone();
+        self.dxf_underlay = Some(underlay);
+        let msg = format!("Loaded demo DXF underlay '{name}' ({seg_count} segments)");
+        self.status_message = msg.clone();
+        self.bump_overlay_revision();
+        Ok(msg)
+    }
+
+    /// Toggles visibility of the loaded 2D DXF underlay (loading the demo underlay if none exists).
+    pub fn toggle_dxf_underlay(&mut self) -> String {
+        if let Some(ref mut underlay) = self.dxf_underlay {
+            underlay.visible = !underlay.visible;
+            let state_label = if underlay.visible { "shown" } else { "hidden" };
+            let msg = format!("DXF underlay '{}': {state_label}", underlay.name);
+            self.status_message = msg.clone();
+            self.bump_overlay_revision();
+            msg
+        } else {
+            match self.load_demo_dxf_underlay() {
+                Ok(msg) => msg,
+                Err(err) => {
+                    let msg = format!("DXF underlay error: {err}");
+                    self.status_message = msg.clone();
+                    msg
+                }
+            }
+        }
+    }
+
     /// Orbits the camera by pointer drag `(dx_px, dy_px)`.
     pub fn orbit_by(&mut self, dx_px: f64, dy_px: f64) -> Result<(), AppError> {
         self.camera.orbit(
             -dx_px * ORBIT_SENSITIVITY_RAD_PER_PX,
             dy_px * ORBIT_SENSITIVITY_RAD_PER_PX,
         )?;
-        self.bump_scene_revision();
+        self.bump_camera_revision();
         Ok(())
     }
 
@@ -3626,7 +3839,7 @@ impl AppState {
     pub fn pan_by(&mut self, dx_px: f64, dy_px: f64) -> Result<(), AppError> {
         let scale = self.camera.distance * PAN_FACTOR;
         self.camera.pan(-dx_px * scale, dy_px * scale)?;
-        self.bump_scene_revision();
+        self.bump_camera_revision();
         Ok(())
     }
 
@@ -3634,7 +3847,7 @@ impl AppState {
     pub fn zoom_by(&mut self, delta_y: f64) -> Result<(), AppError> {
         let factor = if delta_y >= 0.0 { 1.12 } else { 1.0 / 1.12 };
         self.camera.zoom(factor)?;
-        self.bump_scene_revision();
+        self.bump_camera_revision();
         Ok(())
     }
 
@@ -3646,7 +3859,7 @@ impl AppState {
         let (w, h) = self.viewport_size;
         let aspect = f64::from(w.max(1)) / f64::from(h.max(1));
         self.camera.fit_bounds(self.world_bounds, aspect)?;
-        self.bump_scene_revision();
+        self.bump_camera_revision();
         self.status_message = "Camera fitted to scene bounds".to_owned();
         Ok(())
     }
@@ -3658,7 +3871,7 @@ impl AppState {
             let _ = self.step_camera_walk_fly(0.0, 0.0, 0.0, 0.0, 0.0);
         }
         self.status_message = format!("Camera navigation: {}", mode.label());
-        self.bump_scene_revision();
+        self.bump_camera_revision();
     }
 
     /// Steps the camera in [`NavigationMode::Walk`] or [`NavigationMode::Fly`] mode.
@@ -3711,7 +3924,7 @@ impl AppState {
             eye[2] + fwd[2] * dist,
         ];
         self.camera = OrbitCamera::new(target, next_yaw, next_pitch, dist, self.camera.projection)?;
-        self.bump_scene_revision();
+        self.bump_camera_revision();
         Ok(())
     }
 
@@ -3818,7 +4031,7 @@ impl AppState {
     /// Toggles the 6-face [`SectionBox`] clipping volume on or off.
     pub fn toggle_section_box(&mut self) {
         self.section_enabled = !self.section_enabled;
-        self.bump_scene_revision();
+        self.bump_camera_revision();
         self.status_message = if self.section_enabled {
             "Section box enabled".to_owned()
         } else {
@@ -3829,14 +4042,14 @@ impl AppState {
     /// Updates the coordinate of section box face `face` (`0..6`) in meters.
     pub fn set_section_face_offset(&mut self, face: usize, offset_m: f64) -> Result<(), AppError> {
         self.section_box.set_face_offset(face, offset_m)?;
-        self.bump_scene_revision();
+        self.bump_camera_revision();
         Ok(())
     }
 
     /// Enables or disables clipping plane `face` (`0..6`) on the section box.
     pub fn set_section_face_active(&mut self, face: usize, enabled: bool) -> Result<(), AppError> {
         self.section_box.set_face_active(face, enabled)?;
-        self.bump_scene_revision();
+        self.bump_camera_revision();
         Ok(())
     }
 
@@ -3870,7 +4083,7 @@ impl AppState {
             _ => "Z",
         };
         self.status_message = format!("Section {axis_lbl} Max: {next:.2} m");
-        self.bump_scene_revision();
+        self.bump_camera_revision();
         Ok(next)
     }
 
@@ -3880,7 +4093,7 @@ impl AppState {
             self.section_box = SectionBox::from_aabb(self.world_bounds)?;
         }
         self.status_message = "Section box cutaway reset".to_owned();
-        self.bump_scene_revision();
+        self.bump_camera_revision();
         Ok(())
     }
 
@@ -4105,7 +4318,7 @@ impl AppState {
         let next = (width.max(1), height.max(1));
         if self.viewport_size != next {
             self.viewport_size = next;
-            self.bump_scene_revision();
+            self.bump_camera_revision();
         }
     }
 
@@ -4155,6 +4368,11 @@ impl AppState {
     }
 
     fn bump_scene_revision(&mut self) {
+        self.scene_revision = self.scene_revision.saturating_add(1);
+    }
+
+    pub(crate) fn bump_camera_revision(&mut self) {
+        self.camera_revision = self.camera_revision.saturating_add(1);
         self.scene_revision = self.scene_revision.saturating_add(1);
     }
 
@@ -5849,6 +6067,55 @@ mod tests {
 
         state.set_lighting_preset(LightingPreset::Daylight);
         assert_eq!(state.lighting_preset, LightingPreset::Daylight);
+        Ok(())
+    }
+
+    #[test]
+    fn camera_and_selection_signal_states_sync_with_app_state() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let mut cam_sig = state.camera_signal_state();
+        let mut sel_sig = state.selection_signal_state();
+
+        assert_eq!(cam_sig.camera, state.camera);
+        assert_eq!(cam_sig.navigation_mode, state.navigation_mode);
+        assert_eq!(cam_sig.section_enabled, state.section_enabled);
+        assert_eq!(cam_sig.camera_rev, state.camera_revision);
+        assert_eq!(sel_sig.primary_selected, state.primary_selected());
+        assert_eq!(sel_sig.active_tool, state.authoring.active_tool);
+        assert_eq!(sel_sig.hovered_id, None);
+
+        // Orbit/zoom/section changes update camera_revision and sync into CameraSignalState.
+        let rev_before = cam_sig.camera_rev;
+        state.orbit_by(24.0, -12.0)?;
+        state.zoom_by(-1.0)?;
+        state.toggle_section_box();
+        assert!(cam_sig.sync_from_app_state(&state));
+        assert!(cam_sig.camera_rev > rev_before);
+        assert_eq!(cam_sig.camera, state.camera);
+        assert!(cam_sig.section_enabled);
+
+        // Applying a mutated CameraSignalState back into AppState preserves sync.
+        cam_sig.navigation_mode = super::NavigationMode::Fly;
+        cam_sig.apply_to_app_state(&mut state);
+        assert_eq!(state.navigation_mode, super::NavigationMode::Fly);
+
+        // Selection, tool, and hover sync bidirectionally with SelectionSignalState.
+        state.set_authoring_tool(AuthoringTool::Move);
+        state.select_node(Some(NodeId(15)));
+        state.hovered_id = Some(NodeId(14));
+        assert!(sel_sig.sync_from_app_state(&state));
+        assert_eq!(sel_sig.primary_selected, Some(NodeId(15)));
+        assert_eq!(sel_sig.hovered_id, Some(NodeId(14)));
+        assert_eq!(sel_sig.active_tool, AuthoringTool::Move);
+
+        sel_sig.selected_ids = vec![NodeId(14)];
+        sel_sig.primary_selected = Some(NodeId(14));
+        sel_sig.hovered_id = None;
+        sel_sig.active_tool = AuthoringTool::Select;
+        sel_sig.apply_to_app_state(&mut state);
+        assert_eq!(state.primary_selected(), Some(NodeId(14)));
+        assert_eq!(state.hovered_id, None);
+        assert_eq!(state.authoring.active_tool, AuthoringTool::Select);
         Ok(())
     }
 }

@@ -338,8 +338,16 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     };
 
     let mut state = use_context_provider(|| Signal::new(initial_state));
+    let mut camera_signal = use_context_provider(|| {
+        let snapshot = state.peek();
+        Signal::new(snapshot.camera_signal_state())
+    });
+    let mut selection_signal = use_context_provider(|| {
+        let snapshot = state.peek();
+        Signal::new(snapshot.selection_signal_state())
+    });
     let bridge: CopyValue<SharedViewportBridge> = use_context_provider(|| {
-        let snapshot = state.read();
+        let snapshot = state.peek();
         CopyValue::new(new_shared_bridge(&snapshot))
     });
 
@@ -355,6 +363,14 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     ) = {
         let current = state.read();
         sync_bridge(&bridge.read(), &current);
+        let next_cam = current.camera_signal_state();
+        if *camera_signal.peek() != next_cam {
+            camera_signal.set(next_cam);
+        }
+        let next_sel = current.selection_signal_state();
+        if *selection_signal.peek() != next_sel {
+            selection_signal.set(next_sel);
+        }
         let (_, plan_lvl_name, plan_lvl_elev) = current.active_plan_level();
         let plan_title = if plan_lvl_elev.abs() < 1e-6 {
             format!("{plan_lvl_name} Plan (0.0 m)")

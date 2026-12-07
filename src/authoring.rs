@@ -1,12 +1,16 @@
 //! Interactive click-to-draw viewport authoring session and tool state machine.
 
 use std::collections::BTreeMap;
+use std::f64::consts::FRAC_PI_2;
 
 use aecr_pig::{
-    ActorId, FamilyParamValue, MeasureResult, NodeId, NodePayload, PlaceInstanceSpec,
-    SnapCandidate, SnapEngine, SnapMask, SnapQuery, measure_between, move_nodes,
+    ActorId, AlignAxis, Command, ContentHash, ElementGuid, FamilyParamValue, MeasureResult, NodeId,
+    NodeKind, NodePayload, PigNode, PlaceInstanceSpec, SnapCandidate, SnapEngine, SnapMask,
+    SnapQuery, align_nodes, copy_nodes, linear_array, measure_between, mirror_nodes, move_nodes,
+    offset_wall, rotate_nodes, split_wall_at, trim_extend_wall_to_line,
 };
 use aecr_view::Ray3;
+use serde_json::json;
 
 use crate::error::AppError;
 use crate::state::AppState;
@@ -59,12 +63,16 @@ pub enum AuthoringTool {
     Array,
     /// Align element face or centerline to a picked reference datum.
     Align,
+    /// Parallel offset copy of a selected parametric wall.
+    Offset,
     /// Trim or extend framing/wall members to a boundary edge.
     Trim,
     /// Split a continuous wall, beam, or duct segment at a picked point.
     Split,
-    /// Lock or unlock selected elements in the pin registry.
+    /// Lock or toggle selected elements in the pin registry.
     Pin,
+    /// Explicitly unlock selected elements in the pin registry.
+    Unpin,
     /// Structural grid datum axis authoring.
     PlaceGrid,
     /// Horizontal elevation level datum authoring.
@@ -77,7 +85,7 @@ pub enum AuthoringTool {
 
 impl AuthoringTool {
     /// All supported authoring tools in toolbar order.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 28] = [
         Self::Select,
         Self::DrawWall,
         Self::PlaceColumn,
@@ -97,9 +105,11 @@ impl AuthoringTool {
         Self::Mirror,
         Self::Array,
         Self::Align,
+        Self::Offset,
         Self::Trim,
         Self::Split,
         Self::Pin,
+        Self::Unpin,
         Self::PlaceGrid,
         Self::PlaceLevel,
         Self::AssignSupports,
@@ -129,9 +139,11 @@ impl AuthoringTool {
             Self::Mirror => "Mirror",
             Self::Array => "Array",
             Self::Align => "Align",
+            Self::Offset => "Offset",
             Self::Trim => "Trim",
             Self::Split => "Split",
             Self::Pin => "Pin",
+            Self::Unpin => "Unpin",
             Self::PlaceGrid => "Place Grid",
             Self::PlaceLevel => "Place Level",
             Self::AssignSupports => "Assign Supports",
@@ -162,9 +174,11 @@ impl AuthoringTool {
             Self::Mirror => "mirror",
             Self::Array => "array",
             Self::Align => "align",
+            Self::Offset => "offset",
             Self::Trim => "trim",
             Self::Split => "split",
             Self::Pin => "pin",
+            Self::Unpin => "unpin",
             Self::PlaceGrid => "grid",
             Self::PlaceLevel => "level",
             Self::AssignSupports => "supports",
@@ -193,11 +207,13 @@ impl AuthoringTool {
             "copy" => Some(Self::Copy),
             "rotate" => Some(Self::Rotate),
             "mirror" => Some(Self::Mirror),
-            "array" => Some(Self::Array),
+            "array" | "array-linear" | "arraylinear" => Some(Self::Array),
             "align" => Some(Self::Align),
-            "trim" => Some(Self::Trim),
-            "split" => Some(Self::Split),
+            "offset" | "offset-wall" => Some(Self::Offset),
+            "trim" | "extend" | "trim-extend" => Some(Self::Trim),
+            "split" | "split-wall" | "splitwall" => Some(Self::Split),
             "pin" => Some(Self::Pin),
+            "unpin" => Some(Self::Unpin),
             "grid" | "place-grid" => Some(Self::PlaceGrid),
             "level" | "place-level" => Some(Self::PlaceLevel),
             "supports" | "assign-supports" => Some(Self::AssignSupports),
@@ -349,9 +365,11 @@ impl AppState {
                 | AuthoringTool::Mirror
                 | AuthoringTool::Array
                 | AuthoringTool::Align
+                | AuthoringTool::Offset
                 | AuthoringTool::Trim
                 | AuthoringTool::Split
                 | AuthoringTool::Pin
+                | AuthoringTool::Unpin
         ) {
             self.selected.clear();
             self.selected_ids.clear();
@@ -447,58 +465,29 @@ impl AppState {
             }
             AuthoringTool::Measure => self.handle_measure_click(snapped),
             AuthoringTool::Move => self.handle_move_click(snapped),
-            AuthoringTool::Pin => {
-                if self.selected.is_empty() {
-                    let msg = "Pin: select element(s) to pin or unpin".to_owned();
-                    self.status_message = msg.clone();
-                    Ok(msg)
-                } else {
-                    let nodes: Vec<NodeId> = self.selected.iter().copied().collect();
-                    let mut pinned_count = 0usize;
-                    let mut unpinned_count = 0usize;
-                    for id in nodes {
-                        if self.pin_registry.is_pinned(id) {
-                            self.pin_registry.unpin(id);
-                            unpinned_count += 1;
-                        } else {
-                            self.pin_registry.pin(id);
-                            pinned_count += 1;
-                        }
-                    }
-                    let msg =
-                        format!("Pin updated: {pinned_count} pinned, {unpinned_count} unpinned");
-                    self.status_message = msg.clone();
-                    self.bump_overlay_revision_pub();
-                    Ok(msg)
-                }
+            AuthoringTool::Copy => self.handle_copy_click(snapped),
+            AuthoringTool::Rotate => self.handle_rotate_click(snapped),
+            AuthoringTool::Mirror => self.handle_mirror_click(snapped),
+            AuthoringTool::Array => self.handle_array_click(snapped),
+            AuthoringTool::Align => self.handle_align_click(snapped),
+            AuthoringTool::Offset => self.handle_offset_click(snapped),
+            AuthoringTool::Trim => self.handle_trim_click(snapped),
+            AuthoringTool::Split => self.handle_split_click(snapped),
+            AuthoringTool::Pin => self.handle_pin_click(false),
+            AuthoringTool::Unpin => self.handle_pin_click(true),
+            AuthoringTool::PlaceBrace => {
+                self.place_authoring_family("struct-steel-brace", "shs-150x10", snapped, false)
             }
-            tool @ (AuthoringTool::PlaceBrace
-            | AuthoringTool::PlaceSlab
-            | AuthoringTool::PlaceFooting
-            | AuthoringTool::PlaceRebar
-            | AuthoringTool::PlaceOpening
-            | AuthoringTool::Copy
-            | AuthoringTool::Rotate
-            | AuthoringTool::Mirror
-            | AuthoringTool::Array
-            | AuthoringTool::Align
-            | AuthoringTool::Trim
-            | AuthoringTool::Split
-            | AuthoringTool::PlaceGrid
-            | AuthoringTool::PlaceLevel
-            | AuthoringTool::AssignSupports
-            | AuthoringTool::AssignLoads) => {
-                let msg = format!(
-                    "{}: picked ({:.2}, {:.2}, {:.2}) m",
-                    tool.label(),
-                    snapped[0],
-                    snapped[1],
-                    snapped[2]
-                );
-                self.status_message = msg.clone();
-                self.bump_overlay_revision_pub();
-                Ok(msg)
+            AuthoringTool::PlaceFooting => {
+                self.place_authoring_family("struct-pad-footing", "2000x2000", snapped, false)
             }
+            AuthoringTool::PlaceSlab => self.handle_place_slab_click(snapped),
+            AuthoringTool::PlaceRebar => self.handle_place_rebar_click(snapped),
+            AuthoringTool::PlaceOpening => self.handle_place_opening_click(snapped),
+            AuthoringTool::PlaceGrid => self.handle_place_grid_click(snapped),
+            AuthoringTool::PlaceLevel => self.handle_place_level_click(snapped),
+            AuthoringTool::AssignSupports => self.handle_assign_supports_click(snapped),
+            AuthoringTool::AssignLoads => self.handle_assign_loads_click(snapped),
         }
     }
 
@@ -672,6 +661,734 @@ impl AppState {
         );
         self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
         Ok(msg)
+    }
+
+    fn handle_copy_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        if self.selected.is_empty() {
+            return Err(AppError::NoSelection);
+        }
+
+        let Some(start) = self.authoring.pending_start else {
+            self.authoring.pending_start = Some(snapped);
+            let msg = format!(
+                "Copy: base point set at ({:.2}, {:.2}, {:.2}) m — click target point",
+                snapped[0], snapped[1], snapped[2]
+            );
+            self.status_message = msg.clone();
+            self.bump_overlay_revision_pub();
+            return Ok(msg);
+        };
+
+        let delta = [
+            snapped[0] - start[0],
+            snapped[1] - start[1],
+            snapped[2] - start[2],
+        ];
+        let nodes: Vec<NodeId> = self.selected.iter().copied().collect();
+        let ts = self.alloc_timestamp();
+        let (record, created) =
+            copy_nodes(&mut self.bus, &nodes, delta, ActorId::new("author"), ts)?;
+        self.authoring.pending_start = None;
+        let msg = format!(
+            "Copied {} node(s) by ({:.2}, {:.2}, {:.2}) m",
+            created.len(),
+            delta[0],
+            delta[1],
+            delta[2]
+        );
+        self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+        if let Some(&first_created) = created.first() {
+            self.select_node(Some(first_created));
+        }
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn handle_rotate_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        if self.selected.is_empty() {
+            return Err(AppError::NoSelection);
+        }
+
+        let Some(pivot) = self.authoring.pending_start else {
+            self.authoring.pending_start = Some(snapped);
+            let msg = format!(
+                "Rotate: pivot set at ({:.2}, {:.2}) m — click direction point",
+                snapped[0], snapped[1]
+            );
+            self.status_message = msg.clone();
+            self.bump_overlay_revision_pub();
+            return Ok(msg);
+        };
+
+        let dx = snapped[0] - pivot[0];
+        let dy = snapped[1] - pivot[1];
+        let angle_rad = if dx.hypot(dy) < 1e-6 {
+            FRAC_PI_2
+        } else {
+            dy.atan2(dx)
+        };
+        let nodes: Vec<NodeId> = self.selected.iter().copied().collect();
+        let ts = self.alloc_timestamp();
+        let record = rotate_nodes(
+            &mut self.bus,
+            &self.pin_registry,
+            &nodes,
+            [pivot[0], pivot[1]],
+            angle_rad,
+            ActorId::new("author"),
+            ts,
+        )?;
+        self.authoring.pending_start = None;
+        let msg = format!(
+            "Rotated {} node(s) by {:.1} deg around ({:.2}, {:.2}) m",
+            nodes.len(),
+            angle_rad.to_degrees(),
+            pivot[0],
+            pivot[1]
+        );
+        self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn handle_mirror_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        if self.selected.is_empty() {
+            return Err(AppError::NoSelection);
+        }
+
+        let Some(axis_start) = self.authoring.pending_start else {
+            self.authoring.pending_start = Some(snapped);
+            let msg = format!(
+                "Mirror: axis start set at ({:.2}, {:.2}) m — click axis end point",
+                snapped[0], snapped[1]
+            );
+            self.status_message = msg.clone();
+            self.bump_overlay_revision_pub();
+            return Ok(msg);
+        };
+
+        let nodes: Vec<NodeId> = self.selected.iter().copied().collect();
+        let ts = self.alloc_timestamp();
+        let (record, created) = mirror_nodes(
+            &mut self.bus,
+            &self.pin_registry,
+            &nodes,
+            [axis_start[0], axis_start[1]],
+            [snapped[0], snapped[1]],
+            true,
+            ActorId::new("author"),
+            ts,
+        )?;
+        self.authoring.pending_start = None;
+        let msg = format!("Mirrored {} node(s) across picked axis", created.len());
+        self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+        if let Some(&first_created) = created.first() {
+            self.select_node(Some(first_created));
+        }
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn handle_array_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        if self.selected.is_empty() {
+            return Err(AppError::NoSelection);
+        }
+
+        let Some(start) = self.authoring.pending_start else {
+            self.authoring.pending_start = Some(snapped);
+            let msg = format!(
+                "Array: base point set at ({:.2}, {:.2}, {:.2}) m — click step offset",
+                snapped[0], snapped[1], snapped[2]
+            );
+            self.status_message = msg.clone();
+            self.bump_overlay_revision_pub();
+            return Ok(msg);
+        };
+
+        let step = [
+            snapped[0] - start[0],
+            snapped[1] - start[1],
+            snapped[2] - start[2],
+        ];
+        if step[0].hypot(step[1]).hypot(step[2]) < 1e-6 {
+            return Err(AppError::InvalidInput(
+                "linear array step must be non-zero".to_owned(),
+            ));
+        }
+        let nodes: Vec<NodeId> = self.selected.iter().copied().collect();
+        let ts = self.alloc_timestamp();
+        let (record, created) =
+            linear_array(&mut self.bus, &nodes, step, 3, ActorId::new("author"), ts)?;
+        self.authoring.pending_start = None;
+        let msg = format!(
+            "Created linear array of {} node(s) (step {:.2}, {:.2}, {:.2} m)",
+            created.len(),
+            step[0],
+            step[1],
+            step[2]
+        );
+        self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+        if let Some(&first_created) = created.first() {
+            self.select_node(Some(first_created));
+        }
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn handle_align_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        if self.selected.is_empty() {
+            return Err(AppError::NoSelection);
+        }
+
+        let (target_node, source_nodes): (NodeId, Vec<NodeId>) = if self.selected_ids.len() >= 2 {
+            (self.selected_ids[0], self.selected_ids[1..].to_vec())
+        } else {
+            let src_id = self
+                .selected_ids
+                .first()
+                .copied()
+                .or_else(|| self.selected.iter().next().copied())
+                .ok_or(AppError::NoSelection)?;
+            let target = self
+                .find_nearest_geometric_node_excluding(snapped, src_id)
+                .ok_or_else(|| {
+                    AppError::InvalidInput(
+                        "Align: no reference element found to align against".to_owned(),
+                    )
+                })?;
+            (target, vec![src_id])
+        };
+
+        let axis = match self.bus.graph().get(target_node).map(|n| &n.payload) {
+            Some(
+                NodePayload::BoxSolid { origin, .. } | NodePayload::CylinderSolid { origin, .. },
+            ) => {
+                if (snapped[0] - origin[0]).abs() >= (snapped[1] - origin[1]).abs() {
+                    AlignAxis::MinX
+                } else {
+                    AlignAxis::MinY
+                }
+            }
+            _ => AlignAxis::MinX,
+        };
+
+        let ts = self.alloc_timestamp();
+        let (record, constraints) = align_nodes(
+            &mut self.bus,
+            &self.pin_registry,
+            target_node,
+            &source_nodes,
+            axis,
+            false,
+            ActorId::new("author"),
+            ts,
+        )?;
+        let msg = format!(
+            "Aligned {} node(s) to #{} along {axis:?}",
+            constraints.len(),
+            target_node.get()
+        );
+        self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn handle_offset_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        let (wall_id, start, end) = self.find_custom_wall_node(snapped).ok_or_else(|| {
+            AppError::InvalidInput("Offset: select or draw a parametric wall first".to_owned())
+        })?;
+
+        let dx = end[0] - start[0];
+        let dy = end[1] - start[1];
+        let len = dx.hypot(dy);
+        if len < MIN_WALL_LENGTH_M {
+            return Err(AppError::InvalidInput(
+                "Offset: selected wall has zero length".to_owned(),
+            ));
+        }
+        let nx = -dy / len;
+        let ny = dx / len;
+        let signed_dist = (snapped[0] - start[0]) * nx + (snapped[1] - start[1]) * ny;
+        let distance_m = if signed_dist.abs() < 1e-4 {
+            1.0
+        } else {
+            signed_dist
+        };
+
+        let ts = self.alloc_timestamp();
+        let (record, new_wall_id) = offset_wall(
+            &mut self.bus,
+            &self.pin_registry,
+            wall_id,
+            distance_m,
+            ActorId::new("author"),
+            ts,
+        )?;
+        let msg = format!(
+            "Offset wall #{} by {:.2} m -> #{}",
+            wall_id.get(),
+            distance_m,
+            new_wall_id.get()
+        );
+        self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+        self.select_node(Some(new_wall_id));
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn handle_trim_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        let (wall_id, _, _) = self.find_custom_wall_node(snapped).ok_or_else(|| {
+            AppError::InvalidInput("Trim: select or draw a parametric wall first".to_owned())
+        })?;
+
+        let Some(target_start) = self.authoring.pending_start else {
+            self.authoring.pending_start = Some(snapped);
+            let msg = format!(
+                "Trim/Extend: boundary start set at ({:.2}, {:.2}) m — click boundary end",
+                snapped[0], snapped[1]
+            );
+            self.status_message = msg.clone();
+            self.bump_overlay_revision_pub();
+            return Ok(msg);
+        };
+
+        let ts = self.alloc_timestamp();
+        let record = trim_extend_wall_to_line(
+            &mut self.bus,
+            &self.pin_registry,
+            wall_id,
+            [target_start[0], target_start[1]],
+            [snapped[0], snapped[1]],
+            ActorId::new("author"),
+            ts,
+        )?;
+        self.authoring.pending_start = None;
+        let msg = format!(
+            "Trimmed/extended wall #{} to picked boundary",
+            wall_id.get()
+        );
+        self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn handle_split_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        let (wall_id, start, end) = self.find_custom_wall_node(snapped).ok_or_else(|| {
+            AppError::InvalidInput("Split: select or draw a parametric wall first".to_owned())
+        })?;
+
+        let dx = end[0] - start[0];
+        let dy = end[1] - start[1];
+        let len_sq = dx * dx + dy * dy;
+        let raw_t = if len_sq > 1e-12 {
+            ((snapped[0] - start[0]) * dx + (snapped[1] - start[1]) * dy) / len_sq
+        } else {
+            0.5
+        };
+        let split_t = if raw_t > 0.05 && raw_t < 0.95 {
+            raw_t
+        } else {
+            0.5
+        };
+
+        let ts = self.alloc_timestamp();
+        let (record, [seg_a, seg_b]) = split_wall_at(
+            &mut self.bus,
+            &self.pin_registry,
+            wall_id,
+            split_t,
+            ActorId::new("author"),
+            ts,
+        )?;
+        let msg = format!(
+            "Split wall #{} at t={:.2} into #{} and #{}",
+            wall_id.get(),
+            split_t,
+            seg_a.get(),
+            seg_b.get()
+        );
+        self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+        self.select_node(Some(seg_a));
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn handle_pin_click(&mut self, force_unpin: bool) -> Result<String, AppError> {
+        if self.selected.is_empty() {
+            let label = if force_unpin { "Unpin" } else { "Pin" };
+            let msg = format!("{label}: select element(s) first");
+            self.status_message = msg.clone();
+            return Ok(msg);
+        }
+        let nodes: Vec<NodeId> = self.selected.iter().copied().collect();
+        let mut pinned_count = 0usize;
+        let mut unpinned_count = 0usize;
+        for id in nodes {
+            if force_unpin {
+                if self.pin_registry.unpin(id) {
+                    unpinned_count += 1;
+                }
+            } else if self.pin_registry.is_pinned(id) {
+                self.pin_registry.unpin(id);
+                unpinned_count += 1;
+            } else {
+                self.pin_registry.pin(id);
+                pinned_count += 1;
+            }
+        }
+        let msg = if force_unpin {
+            format!("Unpinned {unpinned_count} node(s)")
+        } else {
+            format!("Pin updated: {pinned_count} pinned, {unpinned_count} unpinned")
+        };
+        self.status_message = msg.clone();
+        self.bump_overlay_revision_pub();
+        Ok(msg)
+    }
+
+    fn handle_place_slab_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        let Some(corner_a) = self.authoring.pending_start else {
+            self.authoring.pending_start = Some(snapped);
+            let msg = format!(
+                "Place Slab: first corner set at ({:.2}, {:.2}) m — click opposite corner",
+                snapped[0], snapped[1]
+            );
+            self.status_message = msg.clone();
+            self.bump_overlay_revision_pub();
+            return Ok(msg);
+        };
+
+        let min_x = corner_a[0].min(snapped[0]);
+        let min_y = corner_a[1].min(snapped[1]);
+        let sx = (snapped[0] - corner_a[0]).abs().max(0.5);
+        let sy = (snapped[1] - corner_a[1]).abs().max(0.5);
+        let thickness = 0.22;
+        let name = format!("Slab-{}", self.next_node_id().get());
+        let slab_id =
+            self.create_box_solid(&name, [min_x, min_y, corner_a[2]], [sx, sy, thickness])?;
+        self.authoring.pending_start = None;
+        let msg = format!(
+            "Created slab '{name}' (#{}) {:.2}m × {:.2}m × {:.0}mm",
+            slab_id.get(),
+            sx,
+            sy,
+            thickness * 1000.0
+        );
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn handle_place_rebar_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        let id = self.next_node_id();
+        let name = format!("RebarCage-{}", id.get());
+        let host_id = self.primary_selected().map(NodeId::get);
+        let node = PigNode {
+            id,
+            guid: ElementGuid::from_seed(format!("author-rebar-{}", id.get()).as_bytes()),
+            name: name.clone(),
+            kind: NodeKind::SolidFeature,
+            inputs: self.primary_selected().into_iter().collect(),
+            anchors: Vec::new(),
+            payload: NodePayload::CustomJson(json!({
+                "kind": "rebar_cage",
+                "origin": snapped,
+                "host_node_id": host_id,
+                "main_bar": "4T20",
+                "links": "R10-150",
+                "cover_mm": 35.0
+            })),
+            content_hash: ContentHash::ZERO,
+        };
+        let ts = self.alloc_timestamp();
+        let record = self
+            .bus
+            .apply(ActorId::new("author"), ts, Command::UpsertNode { node })?;
+        let msg = format!(
+            "Placed rebar cage '{name}' (#{}) at ({:.2}, {:.2}, {:.2}) m",
+            id.get(),
+            snapped[0],
+            snapped[1],
+            snapped[2]
+        );
+        self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+        self.select_node(Some(id));
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn handle_place_opening_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        let id = self.next_node_id();
+        let name = format!("Opening-{}", id.get());
+        let host_id = self.find_wall_host_node(snapped);
+        let node = PigNode {
+            id,
+            guid: ElementGuid::from_seed(format!("author-opening-{}", id.get()).as_bytes()),
+            name: name.clone(),
+            kind: NodeKind::SolidFeature,
+            inputs: host_id.into_iter().collect(),
+            anchors: Vec::new(),
+            payload: NodePayload::CustomJson(json!({
+                "kind": "opening",
+                "origin": snapped,
+                "host_node_id": host_id.map(NodeId::get),
+                "width_m": 1.2,
+                "depth_m": 1.2,
+                "height_m": 0.25
+            })),
+            content_hash: ContentHash::ZERO,
+        };
+        let ts = self.alloc_timestamp();
+        let record = self
+            .bus
+            .apply(ActorId::new("author"), ts, Command::UpsertNode { node })?;
+        let msg = format!(
+            "Placed opening '{name}' (#{}) at ({:.2}, {:.2}, {:.2}) m",
+            id.get(),
+            snapped[0],
+            snapped[1],
+            snapped[2]
+        );
+        self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+        self.select_node(Some(id));
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn handle_place_grid_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        let Some(start) = self.authoring.pending_start else {
+            self.authoring.pending_start = Some(snapped);
+            let msg = format!(
+                "Place Grid: start set at ({:.2}, {:.2}) m — click end point",
+                snapped[0], snapped[1]
+            );
+            self.status_message = msg.clone();
+            self.bump_overlay_revision_pub();
+            return Ok(msg);
+        };
+
+        if (snapped[0] - start[0]).hypot(snapped[1] - start[1]) < MIN_WALL_LENGTH_M {
+            return Err(AppError::InvalidInput(
+                "grid axis start and end points must be distinct".to_owned(),
+            ));
+        }
+
+        let id = self.next_node_id();
+        let existing_grids = self
+            .bus
+            .graph()
+            .nodes()
+            .values()
+            .filter(|n| matches!(n.payload, NodePayload::GridAxis { .. }))
+            .count();
+        let label = format!("G{}", existing_grids + 1);
+        let node = PigNode {
+            id,
+            guid: ElementGuid::from_seed(format!("author-grid-{}", id.get()).as_bytes()),
+            name: format!("Grid {label}"),
+            kind: NodeKind::Datum,
+            inputs: Vec::new(),
+            anchors: Vec::new(),
+            payload: NodePayload::GridAxis {
+                start: [start[0], start[1]],
+                end: [snapped[0], snapped[1]],
+                label: label.clone(),
+            },
+            content_hash: ContentHash::ZERO,
+        };
+        let ts = self.alloc_timestamp();
+        let record = self
+            .bus
+            .apply(ActorId::new("author"), ts, Command::UpsertNode { node })?;
+        self.authoring.pending_start = None;
+        let msg = format!(
+            "Created Grid '{label}' (#{}) from ({:.2}, {:.2}) to ({:.2}, {:.2}) m",
+            id.get(),
+            start[0],
+            start[1],
+            snapped[0],
+            snapped[1]
+        );
+        self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+        self.select_node(Some(id));
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn handle_place_level_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        let existing_levels = self
+            .bus
+            .graph()
+            .nodes()
+            .values()
+            .filter(|n| matches!(n.payload, NodePayload::Level { .. }))
+            .count();
+        let name = format!("Level {:02}", existing_levels + 1);
+        let elev = snapped[2];
+        let level_id = self.create_level(&name, elev)?;
+        let msg = format!(
+            "Created level '{name}' (#{}) at z = {elev:.2} m",
+            level_id.get()
+        );
+        self.select_node(Some(level_id));
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn handle_assign_supports_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        let id = self.next_node_id();
+        let host = self.primary_selected();
+        let name = format!("Support-{}", id.get());
+        let node = PigNode {
+            id,
+            guid: ElementGuid::from_seed(format!("author-support-{}", id.get()).as_bytes()),
+            name: name.clone(),
+            kind: NodeKind::SolidFeature,
+            inputs: host.into_iter().collect(),
+            anchors: Vec::new(),
+            payload: NodePayload::CustomJson(json!({
+                "kind": "structural_support",
+                "support_type": "Pinned",
+                "restraints": [true, true, true, false, false, false],
+                "host_node_id": host.map(NodeId::get),
+                "origin": snapped
+            })),
+            content_hash: ContentHash::ZERO,
+        };
+        let ts = self.alloc_timestamp();
+        let record = self
+            .bus
+            .apply(ActorId::new("author"), ts, Command::UpsertNode { node })?;
+        let msg = format!(
+            "Assigned Pinned support '{name}' (#{}) at ({:.2}, {:.2}, {:.2}) m",
+            id.get(),
+            snapped[0],
+            snapped[1],
+            snapped[2]
+        );
+        self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+        self.select_node(Some(id));
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn handle_assign_loads_click(&mut self, snapped: [f64; 3]) -> Result<String, AppError> {
+        let id = self.next_node_id();
+        let host = self.primary_selected();
+        let name = format!("Load-{}", id.get());
+        let load_case = self.active_load_case.clone();
+        let node = PigNode {
+            id,
+            guid: ElementGuid::from_seed(format!("author-load-{}", id.get()).as_bytes()),
+            name: name.clone(),
+            kind: NodeKind::SolidFeature,
+            inputs: host.into_iter().collect(),
+            anchors: Vec::new(),
+            payload: NodePayload::CustomJson(json!({
+                "kind": "structural_load",
+                "load_case": load_case,
+                "load_type": "GravityPoint",
+                "force_kn": [0.0, 0.0, -50.0],
+                "host_node_id": host.map(NodeId::get),
+                "origin": snapped
+            })),
+            content_hash: ContentHash::ZERO,
+        };
+        let ts = self.alloc_timestamp();
+        let record = self
+            .bus
+            .apply(ActorId::new("author"), ts, Command::UpsertNode { node })?;
+        let msg = format!(
+            "Assigned gravity load '{name}' (#{}) at ({:.2}, {:.2}, {:.2}) m",
+            id.get(),
+            snapped[0],
+            snapped[1],
+            snapped[2]
+        );
+        self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+        self.select_node(Some(id));
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn find_custom_wall_node(&self, target: [f64; 3]) -> Option<(NodeId, [f64; 2], [f64; 2])> {
+        let extract_endpoints = |node: &PigNode| -> Option<([f64; 2], [f64; 2])> {
+            let NodePayload::CustomJson(val) = &node.payload else {
+                return None;
+            };
+            let s = val.get("start")?.as_array()?;
+            let e = val.get("end")?.as_array()?;
+            if s.len() < 2 || e.len() < 2 {
+                return None;
+            }
+            let start = [s[0].as_f64()?, s[1].as_f64()?];
+            let end = [e[0].as_f64()?, e[1].as_f64()?];
+            if start.iter().all(|v| v.is_finite()) && end.iter().all(|v| v.is_finite()) {
+                Some((start, end))
+            } else {
+                None
+            }
+        };
+
+        for &id in &self.selected {
+            if let Some(node) = self.bus.graph().get(id)
+                && let Some((s, e)) = extract_endpoints(node)
+            {
+                return Some((id, s, e));
+            }
+        }
+
+        let mut best: Option<(f64, NodeId, [f64; 2], [f64; 2])> = None;
+        for (&id, node) in self.bus.graph().nodes() {
+            let Some((s, e)) = extract_endpoints(node) else {
+                continue;
+            };
+            let mx = 0.5 * (s[0] + e[0]);
+            let my = 0.5 * (s[1] + e[1]);
+            let d2 = (mx - target[0]).powi(2) + (my - target[1]).powi(2);
+            match best {
+                None => best = Some((d2, id, s, e)),
+                Some((bd, bid, _, _)) if d2 < bd || ((d2 - bd).abs() < 1e-12 && id < bid) => {
+                    best = Some((d2, id, s, e));
+                }
+                _ => {}
+            }
+        }
+        best.map(|(_, id, s, e)| (id, s, e))
+    }
+
+    fn find_nearest_geometric_node_excluding(
+        &self,
+        target: [f64; 3],
+        excluded: NodeId,
+    ) -> Option<NodeId> {
+        let mut best: Option<(f64, NodeId)> = None;
+        for (&id, node) in self.bus.graph().nodes() {
+            if id == excluded {
+                continue;
+            }
+            let center = match &node.payload {
+                NodePayload::BoxSolid { origin, size } => [
+                    origin[0] + size[0] * 0.5,
+                    origin[1] + size[1] * 0.5,
+                    origin[2] + size[2] * 0.5,
+                ],
+                NodePayload::CylinderSolid { origin, height, .. } => {
+                    [origin[0], origin[1], origin[2] + height * 0.5]
+                }
+                _ => continue,
+            };
+            let d2 = (center[0] - target[0]).powi(2)
+                + (center[1] - target[1]).powi(2)
+                + (center[2] - target[2]).powi(2);
+            match best {
+                None => best = Some((d2, id)),
+                Some((bd, bid)) if d2 < bd || ((d2 - bd).abs() < 1e-12 && id < bid) => {
+                    best = Some((d2, id));
+                }
+                _ => {}
+            }
+        }
+        best.map(|(_, id)| id)
     }
 
     fn find_wall_host_node(&self, target: [f64; 3]) -> Option<NodeId> {
@@ -1166,6 +1883,144 @@ mod tests {
 
         state.undo()?;
         assert_eq!(state.bus.graph().root_hash(), initial_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn all_authoring_tools_execute_without_noops_and_undo_cleanly() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        state.authoring.snap_tolerance_m = 0.0;
+
+        // Seed a CustomJson parametric wall for wall-specific modify operations (Offset/Trim/Split).
+        let base_wall = state.create_wall("Test-Wall", [1.0, 1.0], [7.0, 1.0], 3.2, 0.2)?;
+        let col_a = NodeId(14);
+        let col_b = NodeId(15);
+
+        for tool in AuthoringTool::ALL {
+            match tool {
+                AuthoringTool::Select => {
+                    state.set_authoring_tool(tool);
+                    let msg = state.handle_viewport_world_click([2.0, 2.0, 0.0])?;
+                    assert!(msg.contains("Select"));
+                }
+                AuthoringTool::Measure => {
+                    state.set_authoring_tool(tool);
+                    let _ = state.handle_viewport_world_click([0.0, 0.0, 0.0])?;
+                    let msg = state.handle_viewport_world_click([3.0, 4.0, 0.0])?;
+                    assert!(msg.contains("5.000 m"));
+                    assert!(state.authoring.last_measure.is_some());
+                }
+                AuthoringTool::Pin => {
+                    state.select_node(Some(col_a));
+                    state.set_authoring_tool(tool);
+                    let _ = state.handle_viewport_world_click([0.0, 0.0, 0.0])?;
+                    assert!(state.pin_registry.is_pinned(col_a));
+                }
+                AuthoringTool::Unpin => {
+                    state.pin_registry.pin(col_a);
+                    state.select_node(Some(col_a));
+                    state.set_authoring_tool(tool);
+                    let _ = state.handle_viewport_world_click([0.0, 0.0, 0.0])?;
+                    assert!(!state.pin_registry.is_pinned(col_a));
+                }
+                // Two-click placement tools
+                AuthoringTool::DrawWall | AuthoringTool::PlaceSlab | AuthoringTool::PlaceGrid => {
+                    let before_hash = state.bus.graph().root_hash();
+                    state.set_authoring_tool(tool);
+                    let _ = state.handle_viewport_world_click([2.0, 2.0, 0.0])?;
+                    let msg = state.handle_viewport_world_click([6.0, 5.0, 0.0])?;
+                    assert!(!msg.contains("picked ("), "unexpected no-op for {tool:?}");
+                    assert_ne!(state.bus.graph().root_hash(), before_hash);
+                    state.undo()?;
+                    assert_eq!(state.bus.graph().root_hash(), before_hash);
+                }
+                // Single-click placement / analytical tools
+                AuthoringTool::PlaceColumn
+                | AuthoringTool::PlaceBeam
+                | AuthoringTool::PlaceBrace
+                | AuthoringTool::PlaceFooting
+                | AuthoringTool::PlaceRebar
+                | AuthoringTool::PlaceOpening
+                | AuthoringTool::PlaceDoor
+                | AuthoringTool::PlaceWindow
+                | AuthoringTool::PlaceFamily
+                | AuthoringTool::PlaceLevel
+                | AuthoringTool::AssignSupports
+                | AuthoringTool::AssignLoads => {
+                    let before_hash = state.bus.graph().root_hash();
+                    state.set_authoring_tool(tool);
+                    let msg = state.handle_viewport_world_click([3.0, 4.0, 3.6])?;
+                    assert!(!msg.contains("picked ("), "unexpected no-op for {tool:?}");
+                    assert_ne!(state.bus.graph().root_hash(), before_hash);
+                    state.undo()?;
+                    assert_eq!(state.bus.graph().root_hash(), before_hash);
+                }
+                // Two-click modify tools operating on selected solid node
+                AuthoringTool::Move
+                | AuthoringTool::Copy
+                | AuthoringTool::Rotate
+                | AuthoringTool::Mirror
+                | AuthoringTool::Array => {
+                    state.pin_registry.unpin(col_a);
+                    state.select_node(Some(col_a));
+                    let before_hash = state.bus.graph().root_hash();
+                    state.set_authoring_tool(tool);
+                    let _ = state.handle_viewport_world_click([1.0, 1.0, 0.0])?;
+                    let msg = state.handle_viewport_world_click([2.5, 2.0, 0.0])?;
+                    assert!(!msg.contains("picked ("), "unexpected no-op for {tool:?}");
+                    assert_ne!(state.bus.graph().root_hash(), before_hash);
+                    state.undo()?;
+                    assert_eq!(state.bus.graph().root_hash(), before_hash);
+                }
+                // Single-click Align on two selected nodes
+                AuthoringTool::Align => {
+                    state.pin_registry.unpin(col_a);
+                    state.pin_registry.unpin(col_b);
+                    state.select_node(Some(col_a));
+                    state.toggle_select_node(col_b);
+                    let before_hash = state.bus.graph().root_hash();
+                    state.set_authoring_tool(tool);
+                    let msg = state.handle_viewport_world_click([10.0, 0.0, 0.0])?;
+                    assert!(msg.contains("Aligned"));
+                    assert_ne!(state.bus.graph().root_hash(), before_hash);
+                    state.undo()?;
+                    assert_eq!(state.bus.graph().root_hash(), before_hash);
+                }
+                // Wall modify tools (Offset, Trim, Split)
+                AuthoringTool::Offset => {
+                    state.select_node(Some(base_wall));
+                    let before_hash = state.bus.graph().root_hash();
+                    state.set_authoring_tool(tool);
+                    let msg = state.handle_viewport_world_click([4.0, 3.0, 0.0])?;
+                    assert!(msg.contains("Offset wall"));
+                    assert_ne!(state.bus.graph().root_hash(), before_hash);
+                    state.undo()?;
+                    assert_eq!(state.bus.graph().root_hash(), before_hash);
+                }
+                AuthoringTool::Trim => {
+                    state.select_node(Some(base_wall));
+                    let before_hash = state.bus.graph().root_hash();
+                    state.set_authoring_tool(tool);
+                    let _ = state.handle_viewport_world_click([5.0, 0.0, 0.0])?;
+                    let msg = state.handle_viewport_world_click([5.0, 4.0, 0.0])?;
+                    assert!(msg.contains("Trimmed/extended wall"));
+                    assert_ne!(state.bus.graph().root_hash(), before_hash);
+                    state.undo()?;
+                    assert_eq!(state.bus.graph().root_hash(), before_hash);
+                }
+                AuthoringTool::Split => {
+                    state.select_node(Some(base_wall));
+                    let before_hash = state.bus.graph().root_hash();
+                    state.set_authoring_tool(tool);
+                    let msg = state.handle_viewport_world_click([4.0, 1.0, 0.0])?;
+                    assert!(msg.contains("Split wall"));
+                    assert_ne!(state.bus.graph().root_hash(), before_hash);
+                    state.undo()?;
+                    assert_eq!(state.bus.graph().root_hash(), before_hash);
+                }
+            }
+        }
+
         Ok(())
     }
 }

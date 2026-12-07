@@ -14,7 +14,9 @@ use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
 use dioxus_native::prelude::*;
 
 use crate::authoring::AuthoringTool;
-use crate::state::{AppState, AppearanceProfile, NavigationMode, ThemeMode};
+use crate::state::{
+    AppState, AppearanceProfile, CameraSignalState, NavigationMode, SelectionSignalState, ThemeMode,
+};
 use crate::thermal_detail::meridian_thermal_envelope;
 use crate::viewport_bridge::{
     AecrViewportWidget, SharedViewportBridge, bridge_size, hit_test_section_handle,
@@ -38,10 +40,21 @@ struct PointerDragState {
     moved_px: f64,
 }
 
+/// Mutates `Signal<AppState>` without notifying unrelated subscribers (sidebar, inspector,
+/// schedule) during high-frequency viewport camera/hover updates; viewport consumers subscribe
+/// to `Signal<CameraSignalState>` and `Signal<SelectionSignalState>` instead.
+#[allow(deprecated)]
+fn with_silent_app_mut<R>(state: &mut Signal<AppState>, f: impl FnOnce(&mut AppState) -> R) -> R {
+    let mut guard = state.write_silent();
+    f(&mut guard)
+}
+
 /// Interactive 3D BIM viewport canvas with ViewCube, scale bar, authoring ghost, and FEA legend.
 #[component]
 pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
     let mut state = use_context::<Signal<AppState>>();
+    let mut camera_signal = use_context::<Signal<CameraSignalState>>();
+    let mut selection_signal = use_context::<Signal<SelectionSignalState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mut drag = use_signal(PointerDragState::default);
 
@@ -50,6 +63,8 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         CustomWidgetAttr::new(widget)
     });
 
+    let cam_state = camera_signal.read().clone();
+    let sel_state = selection_signal.read().clone();
     let (
         active_tool,
         pending_start,
@@ -74,7 +89,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
     ) = {
         let app = state.read();
         (
-            app.authoring.active_tool,
+            sel_state.active_tool,
             app.authoring.pending_start,
             app.authoring.preview_cursor,
             app.authoring.last_snap,
@@ -85,15 +100,15 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
             app.civil_summary.clone(),
             app.show_electrical,
             app.show_thermal_envelope,
-            app.section_enabled,
-            app.section_box,
-            app.camera,
-            app.navigation_mode,
+            cam_state.section_enabled,
+            cam_state.section_box,
+            cam_state.camera,
+            cam_state.navigation_mode,
             app.appearance_profile,
             app.measure,
             app.typed_dim.clone(),
             app.theme,
-            app.viewport_size,
+            cam_state.viewport_size,
         )
     };
 
@@ -200,19 +215,22 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
     };
 
     let mut set_preset_view = move |azimuth: f64, elevation: f64, label: &'static str| {
-        let mut app = state.write();
-        if let Ok(cam) = OrbitCamera::new(
-            app.camera.target,
-            azimuth,
-            elevation,
-            app.camera.distance,
-            app.camera.projection,
-        ) {
-            app.camera = cam;
-            app.status_message = format!("Camera preset: {label}");
-            app.bump_overlay_revision_pub();
-        }
-        sync_bridge(&bridge.read(), &app);
+        let next_cam = with_silent_app_mut(&mut state, |app| {
+            if let Ok(cam) = OrbitCamera::new(
+                app.camera.target,
+                azimuth,
+                elevation,
+                app.camera.distance,
+                app.camera.projection,
+            ) {
+                app.camera = cam;
+                app.status_message = format!("Camera preset: {label}");
+                app.bump_camera_revision();
+            }
+            sync_bridge(&bridge.read(), app);
+            app.camera_signal_state()
+        });
+        camera_signal.set(next_cam);
     };
 
     rsx! {
@@ -224,15 +242,21 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                     let btn = evt.trigger_button();
                     let shift = evt.modifiers().shift();
                     if let Some((w, h)) = bridge_size(&bridge.read()) {
-                        state.write().set_viewport_size(w, h);
+                        let next_cam = with_silent_app_mut(&mut state, |app| {
+                            app.set_viewport_size(w, h);
+                            app.camera_signal_state()
+                        });
+                        if *camera_signal.peek() != next_cam {
+                            camera_signal.set(next_cam);
+                        }
                     }
                     let (cur_section_on, cur_section_box, cur_cam, cur_vp) = {
-                        let app = state.read();
+                        let cam = camera_signal.peek();
                         (
-                            app.section_enabled,
-                            app.section_box,
-                            app.camera,
-                            app.viewport_size,
+                            cam.section_enabled,
+                            cam.section_box,
+                            cam.camera,
+                            cam.viewport_size,
                         )
                     };
                     let handle_hit = if !compact
@@ -272,10 +296,25 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                     let current_drag = *drag.read();
                     let coords = evt.element_coordinates();
                     if current_drag.kind == DragKind::None {
-                        if active_tool == AuthoringTool::PlaceFamily {
-                            let mut app = state.write();
-                            if app.update_family_preview_cursor(coords.x, coords.y).is_some() {
-                                sync_bridge(&bridge.read(), &app);
+                        let cur_tool = selection_signal.peek().active_tool;
+                        if cur_tool == AuthoringTool::PlaceFamily {
+                            let next_cam = with_silent_app_mut(&mut state, |app| {
+                                if app.update_family_preview_cursor(coords.x, coords.y).is_some() {
+                                    sync_bridge(&bridge.read(), app);
+                                    Some(app.camera_signal_state())
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(cam) = next_cam {
+                                camera_signal.set(cam);
+                            }
+                        } else if cur_tool == AuthoringTool::Select {
+                            let next_hover = with_silent_app_mut(&mut state, |app| {
+                                app.hover_at(coords.x, coords.y)
+                            });
+                            if selection_signal.peek().hovered_id != next_hover {
+                                selection_signal.write().hovered_id = next_hover;
                             }
                         }
                         return;
@@ -291,71 +330,92 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                         moved_px: current_drag.moved_px + step,
                     });
 
-                    let mut app = state.write();
-                    let res = match current_drag.kind {
-                        DragKind::Orbit => {
-                            if app.navigation_mode == NavigationMode::Orbit {
-                                app.orbit_by(dx, dy)
-                            } else {
-                                app.step_camera_walk_fly(0.0, 0.0, 0.0, -dx * 0.006, dy * 0.006)
+                    // High-frequency camera/section drag mutates AppState silently and notifies
+                    // only `camera_signal` so sidebar, schedule, and inspector never re-render.
+                    let next_cam = with_silent_app_mut(&mut state, |app| {
+                        let res = match current_drag.kind {
+                            DragKind::Orbit => {
+                                if app.navigation_mode == NavigationMode::Orbit {
+                                    app.orbit_by(dx, dy)
+                                } else {
+                                    app.step_camera_walk_fly(0.0, 0.0, 0.0, -dx * 0.006, dy * 0.006)
+                                }
                             }
-                        }
-                        DragKind::Pan => app.pan_by(dx, dy),
-                        DragKind::SectionHandle(axis) => {
-                            let (w, h) = bridge_size(&bridge.read()).unwrap_or(app.viewport_size);
-                            let handles = project_section_handles(
-                                &app.camera,
-                                &app.section_box,
-                                f64::from(w.max(1)),
-                                f64::from(h.max(1)),
-                            );
-                            if let Some(hnd) = handles.into_iter().find(|h| h.axis == axis) {
-                                let delta_m = (dx * hnd.axis_ux + dy * hnd.axis_uy)
-                                    / hnd.px_per_meter.max(4.0);
-                                app.adjust_section_face_max(axis, delta_m).map(|_| ())
-                            } else {
-                                Ok(())
+                            DragKind::Pan => app.pan_by(dx, dy),
+                            DragKind::SectionHandle(axis) => {
+                                let (w, h) =
+                                    bridge_size(&bridge.read()).unwrap_or(app.viewport_size);
+                                let handles = project_section_handles(
+                                    &app.camera,
+                                    &app.section_box,
+                                    f64::from(w.max(1)),
+                                    f64::from(h.max(1)),
+                                );
+                                if let Some(hnd) = handles.into_iter().find(|h| h.axis == axis) {
+                                    let delta_m = (dx * hnd.axis_ux + dy * hnd.axis_uy)
+                                        / hnd.px_per_meter.max(4.0);
+                                    app.adjust_section_face_max(axis, delta_m).map(|_| ())
+                                } else {
+                                    Ok(())
+                                }
                             }
+                            DragKind::None => Ok(()),
+                        };
+                        if let Err(err) = res {
+                            app.status_message = format!("Viewport error: {err}");
                         }
-                        DragKind::None => Ok(()),
-                    };
-                    if let Err(err) = res {
-                        app.status_message = format!("Viewport error: {err}");
-                    }
-                    sync_bridge(&bridge.read(), &app);
+                        sync_bridge(&bridge.read(), app);
+                        app.camera_signal_state()
+                    });
+                    camera_signal.set(next_cam);
                 },
                 onmouseup: move |evt| {
                     let current_drag = *drag.read();
                     drag.set(PointerDragState::default());
                     if current_drag.kind == DragKind::Orbit && current_drag.moved_px < 4.0 {
                         let coords = evt.element_coordinates();
-                        let mut app = state.write();
-                        if let Some((w, h)) = bridge_size(&bridge.read()) {
-                            app.set_viewport_size(w, h);
-                        }
-                        if app.measure.active {
-                            if let Err(err) = app.pick_measure_at(coords.x, coords.y) {
-                                app.status_message = format!("Measure error: {err}");
+                        let (next_cam, next_sel) = {
+                            let mut app = state.write();
+                            if let Some((w, h)) = bridge_size(&bridge.read()) {
+                                app.set_viewport_size(w, h);
                             }
-                        } else if app.authoring.active_tool == AuthoringTool::Select {
-                            let shift = evt.modifiers().shift();
-                            if let Err(err) = app.pick_at_with_modifiers(coords.x, coords.y, shift)
+                            if app.measure.active {
+                                if let Err(err) = app.pick_measure_at(coords.x, coords.y) {
+                                    app.status_message = format!("Measure error: {err}");
+                                }
+                            } else if app.authoring.active_tool == AuthoringTool::Select {
+                                let shift = evt.modifiers().shift();
+                                if let Err(err) =
+                                    app.pick_at_with_modifiers(coords.x, coords.y, shift)
+                                {
+                                    app.status_message = format!("Pick error: {err}");
+                                }
+                            } else if let Err(err) =
+                                app.handle_viewport_pixel_click(coords.x, coords.y)
                             {
-                                app.status_message = format!("Pick error: {err}");
+                                app.status_message = format!("Authoring error: {err}");
                             }
-                        } else if let Err(err) = app.handle_viewport_pixel_click(coords.x, coords.y) {
-                            app.status_message = format!("Authoring error: {err}");
+                            sync_bridge(&bridge.read(), &app);
+                            (app.camera_signal_state(), app.selection_signal_state())
+                        };
+                        if *camera_signal.peek() != next_cam {
+                            camera_signal.set(next_cam);
                         }
-                        sync_bridge(&bridge.read(), &app);
+                        if *selection_signal.peek() != next_sel {
+                            selection_signal.set(next_sel);
+                        }
                     }
                 },
                 onwheel: move |evt| {
                     let delta_y = evt.delta().strip_units().y;
-                    let mut app = state.write();
-                    if let Err(err) = app.zoom_by(delta_y) {
-                        app.status_message = format!("Zoom error: {err}");
-                    }
-                    sync_bridge(&bridge.read(), &app);
+                    let next_cam = with_silent_app_mut(&mut state, |app| {
+                        if let Err(err) = app.zoom_by(delta_y) {
+                            app.status_message = format!("Zoom error: {err}");
+                        }
+                        sync_bridge(&bridge.read(), app);
+                        app.camera_signal_state()
+                    });
+                    camera_signal.set(next_cam);
                 },
                 object {
                     class: "viewport-surface",

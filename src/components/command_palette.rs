@@ -81,6 +81,8 @@ enum PaletteAction {
     SetLightingPreset(LightingPreset),
     ToggleMeasure3D,
     ToggleSectionBox,
+    LoadDemoDxfUnderlay,
+    ToggleDxfUnderlay,
     ToggleTheme,
     RunTier2Physics,
     ExportBoqXlsx,
@@ -342,6 +344,22 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         shortcut: Some("X"),
         icon: PaletteIcon::SectionBox,
         action: PaletteAction::ToggleSectionBox,
+    },
+    PaletteEntry {
+        id: "act-load-demo-dxf",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Load Demo DXF Underlay",
+        shortcut: None,
+        icon: PaletteIcon::Layers,
+        action: PaletteAction::LoadDemoDxfUnderlay,
+    },
+    PaletteEntry {
+        id: "act-toggle-dxf",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Toggle DXF Underlay",
+        shortcut: None,
+        icon: PaletteIcon::Layers,
+        action: PaletteAction::ToggleDxfUnderlay,
     },
     PaletteEntry {
         id: "act-theme",
@@ -701,6 +719,14 @@ fn execute_palette_action(app: &mut AppState, action: PaletteAction) {
         PaletteAction::ToggleSectionBox => {
             app.toggle_section_box();
         }
+        PaletteAction::LoadDemoDxfUnderlay => {
+            if let Err(err) = app.load_demo_dxf_underlay() {
+                app.status_message = format!("DXF underlay error: {err}");
+            }
+        }
+        PaletteAction::ToggleDxfUnderlay => {
+            let _ = app.toggle_dxf_underlay();
+        }
         PaletteAction::CopySelected => {
             if let Err(err) = app.copy_selected_to_clipboard() {
                 app.status_message = format!("Copy error: {err}");
@@ -820,7 +846,17 @@ mod tests {
 
     #[test]
     fn palette_entries_cover_all_commands() {
-        assert_eq!(PALETTE_ENTRIES.len(), 42);
+        assert_eq!(PALETTE_ENTRIES.len(), 44);
+        assert!(
+            PALETTE_ENTRIES
+                .iter()
+                .any(|e| e.label == "Load Demo DXF Underlay")
+        );
+        assert!(
+            PALETTE_ENTRIES
+                .iter()
+                .any(|e| e.label == "Toggle DXF Underlay")
+        );
         assert!(
             PALETTE_ENTRIES
                 .iter()

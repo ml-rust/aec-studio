@@ -23,6 +23,7 @@ use crate::components::ai_panel::AiPanel;
 use crate::components::cde_panel::CdePanel;
 use crate::components::icons::{IconPlay, IconRedo, IconUndo};
 use crate::components::viewport::Viewport;
+use crate::dxf_underlay::DxfUnderlay;
 use crate::io::{
     SheetExportFormat, compile_pavilion_bbs, export_bbs_csv, export_bcf3_file, export_boq_csv,
     export_boq_xlsx, export_dossier_pdf, export_saf_file, export_sheet_file, export_sld_svg_file,
@@ -495,8 +496,18 @@ struct PlanCalloutSvg {
 }
 
 #[derive(Debug, Clone)]
+struct PlanUnderlaySegmentSvg {
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+}
+
+#[derive(Debug, Clone)]
 struct PlanViewportScene {
     level_name: String,
+    underlay_segments: Vec<PlanUnderlaySegmentSvg>,
+    underlay_opacity: f32,
     grids: Vec<PlanGridSvg>,
     slabs: Vec<PlanPolySvg>,
     beams: Vec<PlanPolySvg>,
@@ -790,7 +801,16 @@ fn format_svg_points(pts: &[[f64; 2]]) -> String {
     out
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn extract_plan_viewport_scene(graph: &PigGraph, selected: &BTreeSet<NodeId>) -> PlanViewportScene {
+    extract_plan_viewport_scene_with_underlay(graph, selected, None)
+}
+
+fn extract_plan_viewport_scene_with_underlay(
+    graph: &PigGraph,
+    selected: &BTreeSet<NodeId>,
+    underlay: Option<&DxfUnderlay>,
+) -> PlanViewportScene {
     let (level_id, level_name, level_elev) = resolve_active_plan_level(graph, selected);
     let all_level_ids: BTreeSet<NodeId> = graph
         .nodes()
@@ -856,9 +876,16 @@ fn extract_plan_viewport_scene(graph: &PigGraph, selected: &BTreeSet<NodeId>) ->
         }
     }
 
-    if raw_grids.is_empty() && raw_elements.is_empty() {
+    let raw_underlay: Vec<([f64; 2], [f64; 2])> = underlay
+        .map(|u| u.visible_segments().map(|s| (s.start, s.end)).collect())
+        .unwrap_or_default();
+    let underlay_opacity = underlay.map_or(0.45, |u| u.opacity);
+
+    if raw_grids.is_empty() && raw_elements.is_empty() && raw_underlay.is_empty() {
         return PlanViewportScene {
             level_name,
+            underlay_segments: Vec::new(),
+            underlay_opacity,
             grids: Vec::new(),
             slabs: Vec::new(),
             beams: Vec::new(),
@@ -909,6 +936,11 @@ fn extract_plan_viewport_scene(graph: &PigGraph, selected: &BTreeSet<NodeId>) ->
                 include_world(center[0] + radius, center[1] + radius, true);
             }
         }
+    }
+
+    for &(s, e) in &raw_underlay {
+        include_world(s[0], s[1], false);
+        include_world(e[0], e[1], false);
     }
 
     // Uniform scale preserving aspect ratio with safe margins for bubbles (left/top) and dims (right/bottom).
@@ -1160,8 +1192,24 @@ fn extract_plan_viewport_scene(graph: &PigGraph, selected: &BTreeSet<NodeId>) ->
         }
     }
 
+    let underlay_segments: Vec<PlanUnderlaySegmentSvg> = raw_underlay
+        .iter()
+        .map(|&(s, e)| {
+            let p0 = map_pt(s[0], s[1]);
+            let p1 = map_pt(e[0], e[1]);
+            PlanUnderlaySegmentSvg {
+                x1: p0[0],
+                y1: p0[1],
+                x2: p1[0],
+                y2: p1[1],
+            }
+        })
+        .collect();
+
     PlanViewportScene {
         level_name,
+        underlay_segments,
+        underlay_opacity,
         grids,
         slabs,
         beams,
@@ -1185,12 +1233,17 @@ pub fn PlanViewportPane() -> Element {
         let app = state.read();
         (
             app.theme,
-            extract_plan_viewport_scene(app.bus.graph(), &app.selected),
+            extract_plan_viewport_scene_with_underlay(
+                app.bus.graph(),
+                &app.selected,
+                app.dxf_underlay.as_ref(),
+            ),
         )
     };
     let is_dark = theme == ThemeMode::Dark;
 
     let bg = if is_dark { "#0d1117" } else { "#f8fafc" };
+    let underlay_stroke = if is_dark { "#5eead4" } else { "#0f766e" };
     let grid_stroke = if is_dark { "#334155" } else { "#94a3b8" };
     let slab_fill = if is_dark {
         "rgba(51, 65, 85, 0.25)"
@@ -1228,6 +1281,26 @@ pub fn PlanViewportPane() -> Element {
                         preserve_aspect_ratio: "none",
                         fill: "none",
                         rect { x: "0", y: "0", width: "430", height: "700", fill: "{bg}" }
+
+                        // 2D DXF tracing underlay (rendered behind live PIG elements)
+                        if !scene.underlay_segments.is_empty() {
+                            g {
+                                class: "dxf-underlay-layer",
+                                opacity: "{scene.underlay_opacity:.2}",
+                                for (idx, seg) in scene.underlay_segments.iter().enumerate() {
+                                    line {
+                                        key: "dxf-{idx}",
+                                        x1: "{seg.x1:.1}",
+                                        y1: "{seg.y1:.1}",
+                                        x2: "{seg.x2:.1}",
+                                        y2: "{seg.y2:.1}",
+                                        stroke: "{underlay_stroke}",
+                                        stroke_width: "0.9",
+                                        stroke_dasharray: "4 3",
+                                    }
+                                }
+                            }
+                        }
 
                         // Floor slabs
                         for slab in &scene.slabs {

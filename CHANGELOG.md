@@ -7,6 +7,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `authoring`: wire all 28 `AuthoringTool` variants (`Copy`, `Rotate`, `Mirror`, `Array`, `Align`, `Offset`, `Trim`, `Split`, `Pin`/`Unpin`, structural/datum/load tools) through `aecr_pig::modify` in single undoable transactions with zero no-ops.
+- `underlay`: add pure-Rust 2D DXF tracing underlay (`LINE`, `LWPOLYLINE`, `CIRCLE`, `ARC`, `$INSUNITS` auto-detection, per-layer visibility) rendered behind live `PigGraph` geometry in `PlanViewportPane`.
+
+### Changed
+
+- `performance`: split monolithic `Signal<AppState>` hot paths into fine-grained `Signal<CameraSignalState>` and `Signal<SelectionSignalState>` so 60fps viewport orbit, pan, zoom, walk/fly, and hover skip sidebar/schedule/inspector DOM diffs.
+
 ## [0.12.0] - 2026-12-07
 
 ### Added

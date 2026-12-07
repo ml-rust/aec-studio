@@ -1844,6 +1844,22 @@ fn tool_placement_defaults(
             "Level 02 (+3.6 m)",
             "0 mm",
         ),
+        AuthoringTool::Offset => (
+            "Offset",
+            "Modify · Parallel Copy",
+            "Wall Centerline",
+            "—",
+            "Active Work Plane",
+            "1,000 mm",
+        ),
+        AuthoringTool::Unpin => (
+            "Unpin",
+            "Modify · Unlock",
+            "Pin Registry",
+            "—",
+            "Selected Elements",
+            "0 mm",
+        ),
         AuthoringTool::Select => ("Select", "—", "—", "—", "—", "—"),
     }
 }
