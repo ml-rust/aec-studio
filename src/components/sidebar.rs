@@ -209,6 +209,14 @@ pub fn Sidebar() -> Element {
                                 }
                             }
                             button {
+                                class: nav_item_class(active_view == StudioView::VisualScript),
+                                onclick: move |_| select_view(StudioView::VisualScript),
+                                span { class: "nav-item-main",
+                                    IconGitBranch {}
+                                    span { "Visual Script" }
+                                }
+                            }
+                            button {
                                 class: nav_item_class(false),
                                 onclick: move |_| select_view(StudioView::CostBoq5D),
                                 span { class: "nav-item-main",

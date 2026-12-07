@@ -12,7 +12,9 @@ use crate::io::{
     export_bbs_csv, export_bcf3_file, export_boq_xlsx, export_dossier_pdf, export_saf_file,
     export_selected_rebar_ifc43, export_sld_svg_file, export_with_dialog_status,
 };
-use crate::state::{AppState, AppearanceProfile, NavigationMode, StudioView, ThemeMode};
+use crate::state::{
+    AppState, AppearanceProfile, LightingPreset, NavigationMode, StudioView, ThemeMode,
+};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +78,7 @@ enum PaletteAction {
     FitView,
     SetNavigationMode(NavigationMode),
     SetAppearanceProfile(AppearanceProfile),
+    SetLightingPreset(LightingPreset),
     ToggleMeasure3D,
     ToggleSectionBox,
     ToggleTheme,
@@ -213,6 +216,14 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         action: PaletteAction::Navigate(StudioView::TimeLiner),
     },
     PaletteEntry {
+        id: "nav-visual-script",
+        category: PaletteCategory::Navigation,
+        label: "Open Visual Scripting DAG",
+        shortcut: None,
+        icon: PaletteIcon::GitBranch,
+        action: PaletteAction::Navigate(StudioView::VisualScript),
+    },
+    PaletteEntry {
         id: "act-undo",
         category: PaletteCategory::AuthoringAndView,
         label: "Undo Last Command",
@@ -339,6 +350,30 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         shortcut: None,
         icon: PaletteIcon::Theme,
         action: PaletteAction::ToggleTheme,
+    },
+    PaletteEntry {
+        id: "act-light-daylight",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Lighting: Daylight Architectural",
+        shortcut: None,
+        icon: PaletteIcon::Theme,
+        action: PaletteAction::SetLightingPreset(LightingPreset::Daylight),
+    },
+    PaletteEntry {
+        id: "act-light-overcast",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Lighting: Overcast Studio",
+        shortcut: None,
+        icon: PaletteIcon::Theme,
+        action: PaletteAction::SetLightingPreset(LightingPreset::Overcast),
+    },
+    PaletteEntry {
+        id: "act-light-golden",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Lighting: Golden Hour",
+        shortcut: None,
+        icon: PaletteIcon::Theme,
+        action: PaletteAction::SetLightingPreset(LightingPreset::GoldenHour),
     },
     PaletteEntry {
         id: "eng-tier2-physics",
@@ -657,6 +692,9 @@ fn execute_palette_action(app: &mut AppState, action: PaletteAction) {
         PaletteAction::SetAppearanceProfile(profile) => {
             app.set_appearance_profile(profile);
         }
+        PaletteAction::SetLightingPreset(preset) => {
+            app.set_lighting_preset(preset);
+        }
         PaletteAction::ToggleMeasure3D => {
             app.toggle_measure_tool();
         }
@@ -782,11 +820,31 @@ mod tests {
 
     #[test]
     fn palette_entries_cover_all_commands() {
-        assert_eq!(PALETTE_ENTRIES.len(), 38);
+        assert_eq!(PALETTE_ENTRIES.len(), 42);
         assert!(
             PALETTE_ENTRIES
                 .iter()
                 .any(|e| e.label == "Open 4D/5D TimeLiner")
+        );
+        assert!(
+            PALETTE_ENTRIES
+                .iter()
+                .any(|e| e.label == "Open Visual Scripting DAG")
+        );
+        assert!(
+            PALETTE_ENTRIES
+                .iter()
+                .any(|e| e.label == "Lighting: Daylight Architectural")
+        );
+        assert!(
+            PALETTE_ENTRIES
+                .iter()
+                .any(|e| e.label == "Lighting: Overcast Studio")
+        );
+        assert!(
+            PALETTE_ENTRIES
+                .iter()
+                .any(|e| e.label == "Lighting: Golden Hour")
         );
         assert!(PALETTE_ENTRIES.iter().any(|e| e.label == "Copy Selected"));
         assert!(PALETTE_ENTRIES.iter().any(|e| e.label == "Paste Selected"));

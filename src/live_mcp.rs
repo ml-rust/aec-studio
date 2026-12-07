@@ -77,6 +77,8 @@ pub fn live_studio_mcp_tools() -> Vec<Value> {
                             "ai-diff",
                             "sync-cde",
                             "clash-coord",
+                            "timeliner-4d",
+                            "visual-script",
                             "log",
                             "model-3d",
                             "plan-2d",
@@ -527,6 +529,7 @@ fn parse_studio_view(raw: &str) -> Option<StudioView> {
         "sync-cde" => Some(StudioView::SyncCde),
         "clash-coord" => Some(StudioView::ClashCoord),
         "timeliner" | "timeliner-4d" | "4d" => Some(StudioView::TimeLiner),
+        "visual-script" | "script" | "dag" => Some(StudioView::VisualScript),
         "log" | "command-log" => Some(StudioView::CommandLog),
         _ => None,
     }

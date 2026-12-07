@@ -11,8 +11,8 @@ use aecr_pig::{
     CadrGeometryCache, ElementGuid, NodeId, NodePayload, PigSnapshot, VerificationPipeline,
 };
 use aecr_view::{
-    FACE_MAX_X, FACE_MAX_Y, FACE_MAX_Z, OrbitCamera, OverlayState, RenderMode, SceneBuilder,
-    SceneMesh, SectionBox,
+    FACE_MAX_X, FACE_MAX_Y, FACE_MAX_Z, LightingConfig, OrbitCamera, OverlayState, RenderMode,
+    SceneBuilder, SceneMesh, SectionBox, evaluate_architectural_shading,
 };
 use anyrender::{AntiAliasing, Paint, PaintScene, RenderContext, ResourceId, Scene};
 use blitz_dom::node::ComputedStyles;
@@ -32,7 +32,7 @@ use crate::rebar_detail::{
     MemberRebarSchedule, build_member_rebar_schedule, cage_point_to_world,
     should_render_cage_for_node,
 };
-use crate::state::{AppState, AppearanceProfile, AppearanceRule, ThemeMode};
+use crate::state::{AppState, AppearanceProfile, AppearanceRule, LightingPreset, ThemeMode};
 use crate::thermal_detail::{
     ThermalOrientation, meridian_thermal_envelope, thermal_heat_gain_color,
 };
@@ -150,6 +150,8 @@ pub struct ViewportSnapshot {
     pub camera: OrbitCamera,
     /// Active viewport shading/overlay mode.
     pub render_mode: RenderMode,
+    /// Active architectural lighting preset (`Daylight`, `Overcast`, or `GoldenHour`).
+    pub lighting_preset: LightingPreset,
     /// Six-plane axis-aligned section box.
     pub section_box: SectionBox,
     /// Whether `section_box` clipping is enabled.
@@ -233,6 +235,7 @@ impl ViewportSnapshot {
             overlay_states: state.overlay_states.clone(),
             camera: state.camera,
             render_mode: state.render_mode,
+            lighting_preset: state.lighting_preset,
             section_box: state.section_box,
             section_enabled: state.section_enabled,
             analysis_overlay: state.analysis_overlay,
@@ -3104,8 +3107,9 @@ fn rasterize_cpu_scene(
         (eye_f64[1] - shift[1]) as f32,
         (eye_f64[2] - shift[2]) as f32,
     ];
-    let light_dir = normalize3_f32([0.48, -0.58, 0.66]);
-    let fill_dir = normalize3_f32([-0.58, 0.48, 0.42]);
+    let lighting = snap.lighting_preset.to_config();
+    let light_dir = normalize3_f32(lighting.sun_direction);
+    let fill_dir = normalize3_f32([-lighting.sun_direction[0], -lighting.sun_direction[1], 0.42]);
 
     // Ground contact shadow beneath the building footprint (`0..18m x 0..12m`) before solids.
     if !snap.show_civil_site && shift == [0.0; 3] {
@@ -3119,6 +3123,7 @@ fn rasterize_cpu_scene(
         eye,
         light_dir,
         fill_dir,
+        lighting,
         section_planes,
         section_enabled: snap.section_enabled,
         analysis_overlay: snap.analysis_overlay,
@@ -3811,6 +3816,7 @@ struct RasterContext<'a> {
     eye: [f32; 3],
     light_dir: [f32; 3],
     fill_dir: [f32; 3],
+    lighting: LightingConfig,
     section_planes: [[f32; 4]; 6],
     section_enabled: bool,
     analysis_overlay: bool,
@@ -4201,11 +4207,7 @@ fn rasterize_triangle(
                     } else {
                         clay
                     };
-                    [
-                        col[0] * light_rgb[0],
-                        col[1] * light_rgb[1],
-                        col[2] * light_rgb[2],
-                    ]
+                    evaluate_architectural_shading(nrm, world_pos, col, &ctx.lighting)
                 }
                 RenderMode::PbrLite => {
                     if ctx.analysis_overlay {
@@ -4222,22 +4224,7 @@ fn rasterize_triangle(
                         } else {
                             base_rgb
                         };
-                        let view_dir = normalize3_f32([
-                            ctx.eye[0] - world_pos[0],
-                            ctx.eye[1] - world_pos[1],
-                            ctx.eye[2] - world_pos[2],
-                        ]);
-                        let half_vec = normalize3_f32([
-                            ctx.light_dir[0] + view_dir[0],
-                            ctx.light_dir[1] + view_dir[1],
-                            ctx.light_dir[2] + view_dir[2],
-                        ]);
-                        let spec = dot3_f32(nrm, half_vec).max(0.0).powf(32.0) * 0.14;
-                        [
-                            surface_rgb[0] * light_rgb[0] + spec,
-                            surface_rgb[1] * light_rgb[1] + spec,
-                            surface_rgb[2] * light_rgb[2] + spec,
-                        ]
+                        evaluate_architectural_shading(nrm, world_pos, surface_rgb, &ctx.lighting)
                     }
                 }
             };

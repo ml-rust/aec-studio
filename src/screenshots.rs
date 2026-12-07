@@ -106,11 +106,11 @@ impl ScreenshotSpec {
     }
 }
 
-/// Returns the two-part 20-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
-/// themes at `1440 x 900` (`40 PNGs` total).
+/// Returns the two-part 21-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
+/// themes at `1440 x 900` (`42 PNGs` total).
 #[must_use]
 pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
-    let mut shots = Vec::with_capacity(40);
+    let mut shots = Vec::with_capacity(42);
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
         // Part 1 (Hero — 6 shots)
         let mut beam = ScreenshotSpec::new(
@@ -342,6 +342,17 @@ pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
         timeliner.browser_tab = BrowserTab::Views;
         timeliner.selected_name = None;
         shots.push(timeliner);
+
+        let mut visual_script = ScreenshotSpec::new(
+            "studio-visual-script",
+            StudioView::VisualScript,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        visual_script.browser_tab = BrowserTab::Views;
+        visual_script.selected_name = None;
+        shots.push(visual_script);
     }
     shots
 }
@@ -498,18 +509,18 @@ mod tests {
     #[test]
     fn default_studio_shots_covers_eighteen_views_in_both_themes() {
         let shots = default_studio_shots();
-        assert_eq!(shots.len(), 40);
+        assert_eq!(shots.len(), 42);
         let dark_count = shots.iter().filter(|s| s.theme == ThemeMode::Dark).count();
         let light_count = shots.iter().filter(|s| s.theme == ThemeMode::Light).count();
-        assert_eq!(dark_count, 20);
-        assert_eq!(light_count, 20);
+        assert_eq!(dark_count, 21);
+        assert_eq!(light_count, 21);
 
         let dark_slugs: HashSet<&str> = shots
             .iter()
             .filter(|s| s.theme == ThemeMode::Dark)
             .map(|s| s.slug)
             .collect();
-        assert_eq!(dark_slugs.len(), 20);
+        assert_eq!(dark_slugs.len(), 21);
         assert!(dark_slugs.contains("studio-authoring-beam"));
         assert!(dark_slugs.contains("studio-fea-results"));
         assert!(dark_slugs.contains("studio-2d-sheet"));
@@ -530,6 +541,7 @@ mod tests {
         assert!(dark_slugs.contains("studio-electrical-sld"));
         assert!(dark_slugs.contains("studio-thermal-envelope"));
         assert!(dark_slugs.contains("studio-timeliner-4d"));
+        assert!(dark_slugs.contains("studio-visual-script"));
 
         let rebar_shots = shots
             .iter()

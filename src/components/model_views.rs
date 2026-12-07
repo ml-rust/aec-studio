@@ -6,6 +6,7 @@ use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
 
 use aecr::coordination::{ClashKind, ClashRecord, ClashStatus, DisciplineTag, LinkedModel};
+use aecr::script::{ScriptNodeKind, ScriptValue};
 use aecr_ai::DiffReviewStatus;
 use aecr_arch::{SlabSpec, WallSpec};
 use aecr_cost::{BoqLineItem, format_minor_units};
@@ -4288,6 +4289,658 @@ pub fn TimeLinerView() -> Element {
                                 span { class: "scurve-stat-val", "MYR {total_m:.2}M" }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct VisualNodeCardVm {
+    id: String,
+    label: String,
+    category_tag: &'static str,
+    header_class: &'static str,
+    accent_hex: &'static str,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    inputs: Vec<&'static str>,
+    params: Vec<(String, String)>,
+    output_summary: String,
+}
+
+struct VisualWireVm {
+    key: String,
+    path_d: String,
+    stroke_hex: &'static str,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+struct TopoRowVm {
+    step: usize,
+    node_id: String,
+    category_tag: &'static str,
+    badge_class: &'static str,
+    output_text: String,
+}
+
+fn format_script_value_short(val: &ScriptValue) -> String {
+    match val {
+        ScriptValue::Number(v) => format!("{v:.2}"),
+        ScriptValue::Text(s) => format!("\"{s}\""),
+        ScriptValue::Bool(b) => b.to_string(),
+        ScriptValue::Point3(p) => format!("({:.1}, {:.1}, {:.1})", p[0], p[1], p[2]),
+        ScriptValue::List(items) => {
+            if items
+                .first()
+                .is_some_and(|v| matches!(v, ScriptValue::Point3(_)))
+            {
+                format!("{} Point3", items.len())
+            } else {
+                format!("List[{}]", items.len())
+            }
+        }
+        ScriptValue::ElementSpecList(specs) => {
+            if let Some(first) = specs.first()
+                && specs.iter().all(|s| s.category == first.category)
+            {
+                format!("{} {}", specs.len(), first.category)
+            } else {
+                format!("{} Elements", specs.len())
+            }
+        }
+    }
+}
+
+struct ScriptNodeMeta {
+    category_tag: &'static str,
+    header_class: &'static str,
+    badge_class: &'static str,
+    accent_hex: &'static str,
+    inputs: Vec<&'static str>,
+    params: Vec<(String, String)>,
+}
+
+struct NodeLayoutRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    inputs: Vec<&'static str>,
+    accent_hex: &'static str,
+}
+
+fn script_node_meta(kind: &ScriptNodeKind) -> ScriptNodeMeta {
+    let (category_tag, header_class, badge_class, accent_hex, inputs, params) = match kind {
+        ScriptNodeKind::ConstantNumber(v) => (
+            "INPUT",
+            "vscript-hdr-input",
+            "badge-accent",
+            "#3b82f6",
+            Vec::new(),
+            vec![("value".to_owned(), format!("{v:.2} m"))],
+        ),
+        ScriptNodeKind::ConstantText(s) => (
+            "INPUT",
+            "vscript-hdr-input",
+            "badge-accent",
+            "#3b82f6",
+            Vec::new(),
+            vec![("text".to_owned(), s.clone())],
+        ),
+        ScriptNodeKind::Range { start, step, count } => (
+            "INPUT",
+            "vscript-hdr-input",
+            "badge-accent",
+            "#3b82f6",
+            vec!["start", "step"],
+            vec![
+                ("start / step".to_owned(), format!("{start:.1} / {step:.1}")),
+                ("count".to_owned(), count.to_string()),
+            ],
+        ),
+        ScriptNodeKind::Math { op } => (
+            "FORMULA",
+            "vscript-hdr-formula",
+            "badge-warning",
+            "#f59e0b",
+            vec!["a", "b"],
+            vec![("op".to_owned(), format!("{op:?}"))],
+        ),
+        ScriptNodeKind::Formula { expr } => (
+            "FORMULA",
+            "vscript-hdr-formula",
+            "badge-warning",
+            "#f59e0b",
+            vec!["span"],
+            vec![("expr".to_owned(), expr.clone())],
+        ),
+        ScriptNodeKind::PointGrid {
+            x_count,
+            y_count,
+            dx_m,
+            dy_m,
+            z_m,
+        } => (
+            "GEOMETRY",
+            "vscript-hdr-geometry",
+            "badge-success",
+            "#10b981",
+            vec!["dx_m"],
+            vec![
+                ("grid".to_owned(), format!("{x_count} × {y_count} pts")),
+                ("spacing".to_owned(), format!("{dx_m:.1} × {dy_m:.1} m")),
+                ("elev z".to_owned(), format!("{z_m:.1} m")),
+            ],
+        ),
+        ScriptNodeKind::ColumnArray {
+            width_m,
+            depth_m,
+            height_m,
+            category,
+        } => (
+            "BIM",
+            "vscript-hdr-bim",
+            "badge-muted",
+            "#8b5cf6",
+            vec!["points", "height_m"],
+            vec![
+                (
+                    "section".to_owned(),
+                    format!("{:.0}×{:.0} mm", width_m * 1000.0, depth_m * 1000.0),
+                ),
+                ("height".to_owned(), format!("{height_m:.2} m")),
+                ("cat".to_owned(), category.clone()),
+            ],
+        ),
+        ScriptNodeKind::BeamSpan {
+            width_m,
+            depth_m,
+            category,
+        } => (
+            "BIM",
+            "vscript-hdr-bim",
+            "badge-muted",
+            "#8b5cf6",
+            vec!["points"],
+            vec![
+                (
+                    "section".to_owned(),
+                    format!("{:.0}×{:.0} mm", width_m * 1000.0, depth_m * 1000.0),
+                ),
+                ("cat".to_owned(), category.clone()),
+            ],
+        ),
+        ScriptNodeKind::FilterByElevation { min_z_m, max_z_m } => (
+            "GEOMETRY",
+            "vscript-hdr-geometry",
+            "badge-success",
+            "#10b981",
+            vec!["in"],
+            vec![(
+                "range z".to_owned(),
+                format!("{min_z_m:.1}..{max_z_m:.1} m"),
+            )],
+        ),
+        ScriptNodeKind::Collect => (
+            "BIM",
+            "vscript-hdr-bim",
+            "badge-muted",
+            "#8b5cf6",
+            vec!["in_a", "in_b"],
+            vec![("mode".to_owned(), "Merge Streams".to_owned())],
+        ),
+    };
+    ScriptNodeMeta {
+        category_tag,
+        header_class,
+        badge_class,
+        accent_hex,
+        inputs,
+        params,
+    }
+}
+
+/// Interactive node-based Visual Scripting Studio powered by `aecr::script`.
+#[component]
+pub fn VisualScriptView() -> Element {
+    let mut state = use_context::<Signal<AppState>>();
+    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+
+    let (
+        node_count,
+        edge_count,
+        is_valid,
+        emitted_count,
+        column_count,
+        beam_count,
+        node_vms,
+        wire_vms,
+        topo_rows,
+        emitted_preview,
+        json_preview,
+        theme,
+    ) = {
+        let app = state.read();
+        let graph = &app.script_graph;
+        let eval = app.script_eval.as_ref();
+
+        let canvas_w = 840.0_f64;
+        let canvas_h = 560.0_f64;
+
+        // Deterministic commercial Dynamo/Grasshopper layout coordinates in `840 x 560` space.
+        let mut rect_by_id: std::collections::BTreeMap<String, NodeLayoutRect> =
+            std::collections::BTreeMap::new();
+        let mut cards = Vec::with_capacity(graph.nodes.len());
+
+        for (idx, node) in graph.nodes.iter().enumerate() {
+            let meta = script_node_meta(&node.kind);
+            let (x, y, w, h) = match node.id.as_str() {
+                "bay_span" => (20.0, 206.0, 174.0, 114.0),
+                "point_grid" => (230.0, 62.0, 178.0, 152.0),
+                "clear_height" => (230.0, 326.0, 178.0, 126.0),
+                "column_array" => (444.0, 54.0, 178.0, 160.0),
+                "beam_span" => (444.0, 316.0, 178.0, 146.0),
+                "collect_bay" => (654.0, 190.0, 168.0, 134.0),
+                _ => {
+                    let col = (idx % 4) as f64;
+                    let row = (idx / 4) as f64;
+                    (24.0 + col * 204.0, 48.0 + row * 190.0, 174.0, 136.0)
+                }
+            };
+            let out_summary = eval
+                .and_then(|res| res.outputs.get(&node.id))
+                .map_or_else(|| "pending".to_owned(), format_script_value_short);
+
+            rect_by_id.insert(
+                node.id.clone(),
+                NodeLayoutRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    inputs: meta.inputs.clone(),
+                    accent_hex: meta.accent_hex,
+                },
+            );
+            cards.push(VisualNodeCardVm {
+                id: node.id.clone(),
+                label: node.label.clone(),
+                category_tag: meta.category_tag,
+                header_class: meta.header_class,
+                accent_hex: meta.accent_hex,
+                x: x / canvas_w * 100.0,
+                y: y / canvas_h * 100.0,
+                w: w / canvas_w * 100.0,
+                h: h / canvas_h * 100.0,
+                inputs: meta.inputs,
+                params: meta.params,
+                output_summary: out_summary,
+            });
+        }
+
+        let mut wires = Vec::with_capacity(graph.edges.len());
+        for (idx, edge) in graph.edges.iter().enumerate() {
+            if let (Some(from_rect), Some(to_rect)) = (
+                rect_by_id.get(&edge.from_node),
+                rect_by_id.get(&edge.to_node),
+            ) {
+                let x0 = from_rect.x + from_rect.w;
+                let y0 = from_rect.y + from_rect.h * 0.56;
+                let port_idx = to_rect
+                    .inputs
+                    .iter()
+                    .position(|p| *p == edge.to_port.as_str())
+                    .unwrap_or(0);
+                let port_count = to_rect.inputs.len().max(1);
+                let frac = if port_count == 1 {
+                    0.52
+                } else {
+                    0.38 + (port_idx as f64 / (port_count - 1) as f64) * 0.34
+                };
+                let x1 = to_rect.x;
+                let y1 = to_rect.y + to_rect.h * frac;
+                let ctrl = ((x1 - x0).abs() * 0.52).max(28.0);
+                let path_d = format!(
+                    "M {x0:.1} {y0:.1} C {:.1} {y0:.1}, {:.1} {y1:.1}, {x1:.1} {y1:.1}",
+                    x0 + ctrl,
+                    x1 - ctrl
+                );
+                wires.push(VisualWireVm {
+                    key: format!("w-{idx}-{}-{}", edge.from_node, edge.to_node),
+                    path_d,
+                    stroke_hex: from_rect.accent_hex,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                });
+            }
+        }
+
+        let mut topo = Vec::new();
+        if let Some(res) = eval {
+            for (i, nid) in res.eval_order.iter().enumerate() {
+                let (cat_tag, badge_cls) = graph.nodes.iter().find(|n| &n.id == nid).map_or(
+                    ("NODE", "badge-muted"),
+                    |n| {
+                        let meta = script_node_meta(&n.kind);
+                        (meta.category_tag, meta.badge_class)
+                    },
+                );
+                let output_text = res
+                    .outputs
+                    .get(nid)
+                    .map_or_else(|| "—".to_owned(), format_script_value_short);
+                topo.push(TopoRowVm {
+                    step: i + 1,
+                    node_id: nid.clone(),
+                    category_tag: cat_tag,
+                    badge_class: badge_cls,
+                    output_text,
+                });
+            }
+        }
+
+        let emitted = eval.map_or(&[][..], |r| r.emitted_elements.as_slice());
+        let cols = emitted
+            .iter()
+            .filter(|e| e.category.to_ascii_lowercase().contains("column"))
+            .count();
+        let beams = emitted
+            .iter()
+            .filter(|e| e.category.to_ascii_lowercase().contains("beam"))
+            .count();
+        let preview_items: Vec<(String, String, String)> = emitted
+            .iter()
+            .take(5)
+            .map(|e| {
+                (
+                    e.name.clone(),
+                    e.category.clone(),
+                    format!("{:.2}×{:.2}×{:.2} m", e.size_m[0], e.size_m[1], e.size_m[2]),
+                )
+            })
+            .collect();
+
+        let raw_json = graph.to_json_pretty().unwrap_or_else(|_| "{}".to_owned());
+        let json_lines: String = raw_json.lines().take(16).collect::<Vec<_>>().join("\n");
+
+        (
+            graph.nodes.len(),
+            graph.edges.len(),
+            eval.is_some(),
+            emitted.len(),
+            cols,
+            beams,
+            cards,
+            wires,
+            topo,
+            preview_items,
+            json_lines,
+            app.theme,
+        )
+    };
+
+    let (grid_minor, grid_major, wire_glow) = match theme {
+        ThemeMode::Dark => (
+            "rgba(148,163,184,0.08)",
+            "rgba(148,163,184,0.16)",
+            "rgba(15,23,42,0.75)",
+        ),
+        ThemeMode::Light => (
+            "rgba(51,65,85,0.07)",
+            "rgba(51,65,85,0.15)",
+            "rgba(255,255,255,0.85)",
+        ),
+    };
+
+    rsx! {
+        div { class: "vscript-workspace",
+            // Top bar: Script title, DAG status badge, Evaluate & Apply to Model actions.
+            div { class: "vscript-topbar",
+                div { class: "vscript-topbar-left",
+                    span { class: "vscript-title",
+                        "Parametric Bay Generator · {node_count} nodes · {edge_count} wires"
+                    }
+                    if is_valid {
+                        span { class: "pill-badge badge-success tabular-nums",
+                            "DAG VALID · 0 cycles · {emitted_count} elements ready"
+                        }
+                    } else {
+                        span { class: "pill-badge badge-danger",
+                            "DAG ERROR · Check inputs"
+                        }
+                    }
+                }
+                div { class: "vscript-topbar-actions",
+                    button {
+                        class: "btn-secondary vscript-action-btn",
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            if let Err(err) = app.evaluate_visual_script() {
+                                app.status_message = format!("Evaluate error: {err}");
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        IconPlay {}
+                        span { "Evaluate" }
+                    }
+                    button {
+                        class: "btn-primary vscript-action-btn",
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            if let Err(err) = app.apply_visual_script_to_model() {
+                                app.status_message = format!("Apply error: {err}");
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        span { "Apply to Model" }
+                    }
+                }
+            }
+
+            // Main split: Node-Graph Canvas (Left/Center) + Live Evaluation Inspector (Right).
+            div { class: "vscript-body-grid",
+                div { class: "studio-card vscript-canvas-card",
+                    div { class: "card-header",
+                        span { class: "card-title", "Parametric DAG Canvas" }
+                        div { class: "vscript-legend",
+                            span { class: "vscript-legend-item",
+                                span { class: "vscript-dot", style: "background: #3b82f6;" }
+                                "Input"
+                            }
+                            span { class: "vscript-legend-item",
+                                span { class: "vscript-dot", style: "background: #f59e0b;" }
+                                "Formula"
+                            }
+                            span { class: "vscript-legend-item",
+                                span { class: "vscript-dot", style: "background: #10b981;" }
+                                "Geometry"
+                            }
+                            span { class: "vscript-legend-item",
+                                span { class: "vscript-dot", style: "background: #8b5cf6;" }
+                                "BIM"
+                            }
+                        }
+                    }
+
+                    div { class: "vscript-stage",
+                        // SVG Grid + Cubic Bezier Wires Layer (`840 x 560` logical space).
+                        svg {
+                            class: "vscript-svg-layer",
+                            view_box: "0 0 840 560",
+                            preserve_aspect_ratio: "none",
+                            // Vertical grid lines
+                            for gx in (40..840).step_by(40) {
+                                line {
+                                    key: "vg-{gx}",
+                                    x1: "{gx}",
+                                    y1: "0",
+                                    x2: "{gx}",
+                                    y2: "560",
+                                    stroke: if gx % 160 == 0 { grid_major } else { grid_minor },
+                                    stroke_width: "1",
+                                }
+                            }
+                            // Horizontal grid lines
+                            for gy in (40..560).step_by(40) {
+                                line {
+                                    key: "hg-{gy}",
+                                    x1: "0",
+                                    y1: "{gy}",
+                                    x2: "840",
+                                    y2: "{gy}",
+                                    stroke: if gy % 160 == 0 { grid_major } else { grid_minor },
+                                    stroke_width: "1",
+                                }
+                            }
+                            // Cubic Bezier wires with halo + crisp foreground + port dots
+                            for wire in wire_vms {
+                                g { key: "{wire.key}",
+                                    path {
+                                        d: "{wire.path_d}",
+                                        fill: "none",
+                                        stroke: "{wire_glow}",
+                                        stroke_width: "5",
+                                        stroke_linecap: "round",
+                                    }
+                                    path {
+                                        d: "{wire.path_d}",
+                                        fill: "none",
+                                        stroke: "{wire.stroke_hex}",
+                                        stroke_width: "2.2",
+                                        stroke_linecap: "round",
+                                    }
+                                    circle {
+                                        cx: "{wire.x0:.1}",
+                                        cy: "{wire.y0:.1}",
+                                        r: "4.2",
+                                        fill: "{wire.stroke_hex}",
+                                        stroke: "{wire_glow}",
+                                        stroke_width: "1.5",
+                                    }
+                                    circle {
+                                        cx: "{wire.x1:.1}",
+                                        cy: "{wire.y1:.1}",
+                                        r: "4.2",
+                                        fill: "{wire.stroke_hex}",
+                                        stroke: "{wire_glow}",
+                                        stroke_width: "1.5",
+                                    }
+                                }
+                            }
+                        }
+
+                        // Positioned Node Cards Layer
+                        for card in node_vms {
+                            {
+                                let card_style = format!(
+                                    "left: {:.2}%; top: {:.2}%; width: {:.2}%; min-height: {:.2}%;",
+                                    card.x, card.y, card.w, card.h
+                                );
+                                let out_dot_style = format!("background: {};", card.accent_hex);
+                                rsx! {
+                                    div {
+                                        key: "{card.id}",
+                                        class: "vscript-node",
+                                        style: "{card_style}",
+                                        div { class: "vscript-node-header {card.header_class}",
+                                            span { class: "vscript-node-cat", "{card.category_tag}" }
+                                            span { class: "vscript-node-title", "{card.label}" }
+                                        }
+                                        div { class: "vscript-node-body",
+                                            if !card.inputs.is_empty() {
+                                                div { class: "vscript-port-row",
+                                                    for port in card.inputs {
+                                                        span { class: "vscript-port-chip", "▸ {port}" }
+                                                    }
+                                                }
+                                            }
+                                            for (k, v) in card.params {
+                                                div { class: "vscript-param-row",
+                                                    span { class: "vscript-param-key", "{k}" }
+                                                    span { class: "vscript-param-val tabular-nums", "{v}" }
+                                                }
+                                            }
+                                        }
+                                        div { class: "vscript-node-footer",
+                                            span { class: "vscript-out-val tabular-nums", "→ {card.output_summary}" }
+                                            span { class: "vscript-out-port",
+                                                "out"
+                                                span { class: "vscript-port-dot", style: "{out_dot_style}" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Right: Live Evaluation Inspector
+                div { class: "vscript-inspector-col",
+                    // 1. Topological Execution Order
+                    div { class: "studio-card vscript-insp-card",
+                        div { class: "card-header",
+                            span { class: "card-title", "Topological Execution" }
+                            span { class: "pill-badge badge-success tabular-nums", "Kahn · {topo_rows.len()}" }
+                        }
+                        div { class: "vscript-topo-list",
+                            for row in topo_rows {
+                                div { key: "topo-{row.node_id}", class: "vscript-topo-row",
+                                    span { class: "vscript-topo-step tabular-nums", "{row.step}" }
+                                    span { class: "vscript-topo-id", "{row.node_id}" }
+                                    span { class: "pill-badge {row.badge_class} vscript-topo-cat", "{row.category_tag}" }
+                                    span { class: "vscript-topo-out tabular-nums", "{row.output_text}" }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Emitted BIM Elements Summary
+                    div { class: "studio-card vscript-insp-card",
+                        div { class: "card-header",
+                            span { class: "card-title", "Evaluated BIM Output" }
+                            span { class: "pill-badge badge-accent tabular-nums", "{emitted_count} specs" }
+                        }
+                        div { class: "vscript-kpi-strip",
+                            div { class: "vscript-kpi",
+                                span { class: "vscript-kpi-label", "Columns" }
+                                span { class: "vscript-kpi-val tabular-nums", "{column_count}" }
+                            }
+                            div { class: "vscript-kpi",
+                                span { class: "vscript-kpi-label", "Beams" }
+                                span { class: "vscript-kpi-val tabular-nums", "{beam_count}" }
+                            }
+                            div { class: "vscript-kpi",
+                                span { class: "vscript-kpi-label", "Atomic Tx" }
+                                span { class: "vscript-kpi-val tabular-nums", "{emitted_count}" }
+                            }
+                        }
+                        div { class: "vscript-emit-list",
+                            for (name, cat, dims) in emitted_preview {
+                                div { key: "emit-{name}", class: "vscript-emit-row",
+                                    span { class: "vscript-emit-name", "{name}" }
+                                    span { class: "vscript-emit-cat", "{cat}" }
+                                    span { class: "vscript-emit-dims tabular-nums", "{dims}" }
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. JSON Graph Export Preview
+                    div { class: "studio-card vscript-insp-card vscript-json-card",
+                        div { class: "card-header",
+                            span { class: "card-title", "Graph JSON (.aecr-script.json)" }
+                            span { class: "pill-badge badge-muted", "UTF-8" }
+                        }
+                        pre { class: "vscript-json-pre", "{json_preview}" }
                     }
                 }
             }

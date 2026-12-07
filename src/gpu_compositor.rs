@@ -36,17 +36,19 @@ const LIGHT_BASE_COLOR: [f32; 4] = [0.72, 0.71, 0.68, 1.0];
 const DARK_WIRE_COLOR: [f32; 4] = [0.48, 0.68, 0.94, 1.0];
 const LIGHT_WIRE_COLOR: [f32; 4] = [0.15, 0.28, 0.48, 1.0];
 
-const DEFAULT_LIGHT_DIR: [f32; 3] = [0.42, -0.52, 0.74];
-const DEFAULT_AMBIENT: f32 = 0.40;
 const DEFAULT_WIRE_WIDTH_PX: f32 = 1.25;
 
-/// Vertex-pulling WGSL shader with 6 section planes, 4 render modes, per-instance RGBA colors,
-/// and selection highlights.
+/// Vertex-pulling WGSL shader with 6 section planes, 4 render modes, architectural lighting
+/// (hemisphere IBL, GGX-lite specular, contact AO, ACES filmic tone map), per-instance RGBA
+/// colors, and selection highlights.
 const AECR_WGSL_SHADER: &str = r"
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
     section_planes: array<vec4<f32>, 6>,
-    light_dir_ambient: vec4<f32>,
+    sun_dir_intensity: vec4<f32>,
+    sun_color_ao: vec4<f32>,
+    sky_color_exposure: vec4<f32>,
+    ground_color_pad: vec4<f32>,
     base_color: vec4<f32>,
     wire_color: vec4<f32>,
     render_mode: u32,
@@ -149,6 +151,53 @@ fn overlay_state_color(state: u32, base_rgb: vec3<f32>) -> vec3<f32> {
     }
 }
 
+fn aces_tonemap(hdr: vec3<f32>) -> vec3<f32> {
+    let v = max(hdr, vec3<f32>(0.0));
+    let num = v * (2.51 * v + vec3<f32>(0.03));
+    let den = v * (2.43 * v + vec3<f32>(0.59)) + vec3<f32>(0.14);
+    return clamp(num / den, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn evaluate_architectural_shading(
+    normal: vec3<f32>,
+    world_pos: vec3<f32>,
+    base_rgb: vec3<f32>,
+) -> vec3<f32> {
+    let l_raw = frame.sun_dir_intensity.xyz;
+    let l_len = length(l_raw);
+    let l_dir = select(vec3<f32>(0.42, 0.56, 0.71), l_raw / l_len, l_len > 1e-6);
+    let v_dir = vec3<f32>(0.0, 0.0, 1.0);
+    let h_raw = l_dir + v_dir;
+    let h_len = length(h_raw);
+    let h_dir = select(v_dir, h_raw / h_len, h_len > 1e-6);
+
+    let hemi_t = clamp(0.5 * normal.z + 0.5, 0.0, 1.0);
+    let hemi_ibl = mix(frame.ground_color_pad.xyz, frame.sky_color_exposure.xyz, hemi_t);
+
+    let ao_strength = clamp(frame.sun_color_ao.w, 0.0, 1.0);
+    let ground_contact = smoothstep(0.0, 1.5, max(world_pos.z, 0.0));
+    let sky_openness = clamp(0.35 + 0.65 * hemi_t, 0.0, 1.0);
+    let contact_factor = mix(0.45, 1.0, ground_contact) * mix(0.65, 1.0, sky_openness);
+    let ao = mix(1.0, contact_factor, ao_strength);
+
+    let ndotl = max(dot(normal, l_dir), 0.0);
+    let ndoth = max(dot(normal, h_dir), 0.0);
+    let vdoth = max(dot(v_dir, h_dir), 0.0);
+
+    let sun_rad = max(frame.sun_color_ao.xyz, vec3<f32>(0.0)) * max(frame.sun_dir_intensity.w, 0.0);
+    let alpha = 0.45 * 0.45;
+    let alpha2 = alpha * alpha;
+    let denom = ndoth * ndoth * (alpha2 - 1.0) + 1.0;
+    let d_ggx = alpha2 / max(3.14159265 * denom * denom, 1e-6);
+    let f_schlick = 0.04 + 0.96 * pow(clamp(1.0 - vdoth, 0.0, 1.0), 5.0);
+    let spec_weight = d_ggx * f_schlick * 0.25 * ndotl;
+
+    let exposure = max(frame.sky_color_exposure.w, 0.0);
+    let hdr = (max(base_rgb, vec3<f32>(0.0)) * (max(hemi_ibl, vec3<f32>(0.0)) * ao + sun_rad * ndotl)
+        + sun_rad * spec_weight) * exposure;
+    return aces_tonemap(hdr);
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let bary_fw = fwidth(in.bary);
@@ -170,14 +219,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
         nrm = -nrm;
     }
 
-    let l_raw = frame.light_dir_ambient.xyz;
-    let l_len = length(l_raw);
-    let l_dir = select(vec3<f32>(0.42, -0.52, 0.74), l_raw / l_len, l_len > 1e-6);
-    let ambient = clamp(frame.light_dir_ambient.w, 0.0, 1.0);
-
-    let ndotl = max(dot(nrm, l_dir), 0.0);
     let hemi = 0.5 + 0.5 * nrm.z;
-    let diffuse_term = ambient * (0.65 + 0.35 * hemi) + (1.0 - ambient) * ndotl;
 
     let edge_width = max(bary_fw * max(frame.wire_width_px, 0.5), vec3<f32>(1e-5));
     let a3 = smoothstep(vec3<f32>(0.0), edge_width, in.bary);
@@ -199,7 +241,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
 
     if (frame.render_mode == 3u) {
         let state_rgb = overlay_state_color(in.state, inst_rgb);
-        let shaded = state_rgb * diffuse_term;
+        let shaded = evaluate_architectural_shading(nrm, in.world_pos, state_rgb);
         let outlined = mix(shaded, frame.wire_color.rgb, edge_factor * 0.25);
         return vec4<f32>(outlined, alpha);
     }
@@ -210,9 +252,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
             overlay_state_color(in.state, inst_rgb),
             in.state == 4u || in.state == 5u,
         );
-        let half_vec = normalize(l_dir + vec3<f32>(0.0, 0.0, 1.0));
-        let spec = pow(max(dot(nrm, half_vec), 0.0), 28.0) * 0.18;
-        let lit = surface_rgb * diffuse_term + vec3<f32>(spec);
+        let lit = evaluate_architectural_shading(nrm, in.world_pos, surface_rgb);
         let pbr_rgb = mix(lit, frame.wire_color.rgb, edge_factor * 0.12);
         return vec4<f32>(pbr_rgb, alpha);
     }
@@ -223,7 +263,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
         overlay_state_color(in.state, frame.base_color.rgb),
         in.state == 4u,
     );
-    let clay_rgb = clay_base * diffuse_term;
+    let clay_rgb = evaluate_architectural_shading(nrm, in.world_pos, clay_base);
     return vec4<f32>(clay_rgb, alpha);
 }
 ";
@@ -236,8 +276,14 @@ pub struct FrameUniforms {
     pub view_proj: [[f32; 4]; 4],
     /// Six section box clipping planes `(nx, ny, nz, d)` in shifted coordinates.
     pub section_planes: [[f32; 4]; 6],
-    /// Key light direction (`xyz`) and ambient factor (`w`).
-    pub light_dir_ambient: [f32; 4],
+    /// Directional sun vector (`xyz`) and intensity (`w`).
+    pub sun_dir_intensity: [f32; 4],
+    /// Linear sun RGB color (`xyz`) and contact AO strength (`w`).
+    pub sun_color_ao: [f32; 4],
+    /// Linear sky-dome RGB color (`xyz`) and pre-tonemap exposure (`w`).
+    pub sky_color_exposure: [f32; 4],
+    /// Linear ground-bounce RGB color (`xyz`) and alignment padding (`w`).
+    pub ground_color_pad: [f32; 4],
     /// Base clay/material RGBA color.
     pub base_color: [f32; 4],
     /// Wireframe edge RGBA color.
@@ -270,14 +316,33 @@ impl FrameUniforms {
             ThemeMode::Dark => (DARK_BASE_COLOR, DARK_WIRE_COLOR),
             ThemeMode::Light => (LIGHT_BASE_COLOR, LIGHT_WIRE_COLOR),
         };
+        let lighting = snap.lighting_preset.to_config();
         Some(Self {
             view_proj,
             section_planes,
-            light_dir_ambient: [
-                DEFAULT_LIGHT_DIR[0],
-                DEFAULT_LIGHT_DIR[1],
-                DEFAULT_LIGHT_DIR[2],
-                DEFAULT_AMBIENT,
+            sun_dir_intensity: [
+                lighting.sun_direction[0],
+                lighting.sun_direction[1],
+                lighting.sun_direction[2],
+                lighting.sun_intensity,
+            ],
+            sun_color_ao: [
+                lighting.sun_color[0],
+                lighting.sun_color[1],
+                lighting.sun_color[2],
+                lighting.ao_strength,
+            ],
+            sky_color_exposure: [
+                lighting.sky_color[0],
+                lighting.sky_color[1],
+                lighting.sky_color[2],
+                lighting.exposure,
+            ],
+            ground_color_pad: [
+                lighting.ground_color[0],
+                lighting.ground_color[1],
+                lighting.ground_color[2],
+                0.0,
             ],
             base_color,
             wire_color,

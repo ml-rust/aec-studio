@@ -8,6 +8,10 @@ use aecr::coordination::{
     ClashReconcileReport, ClashRecord, ClashRule, ClashSession, ClashStatus, DisciplineTag,
     LinkedElement, LinkedModel,
 };
+use aecr::script::{
+    DEFAULT_OUT_PORT, ScriptEdge, ScriptEngine, ScriptEvalResult, ScriptGraph, ScriptNode,
+    ScriptNodeKind,
+};
 use aecr::timeliner::{
     AutoAttachRule, CpmScheduleResult, DependencyKind, SCurvePoint, ScheduleTask, TaskDependency,
     TaskKind, TimeLinerFrame, TimeLinerSchedule,
@@ -32,7 +36,8 @@ use aecr_pig::{
 };
 use aecr_sync::CdeState;
 use aecr_view::{
-    OrbitCamera, OverlayState, ProjectionMode, RenderMode, SceneBuilder, SceneBvh, SectionBox,
+    LightingConfig, OrbitCamera, OverlayState, ProjectionMode, RenderMode, SceneBuilder, SceneBvh,
+    SectionBox,
 };
 use cadr::hlr::Aabb3;
 use numr::runtime::cpu::{CpuDevice, CpuRuntime};
@@ -176,6 +181,43 @@ impl ThemeMode {
     }
 }
 
+/// Architectural lighting preset mapped to [`aecr_view::LightingConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LightingPreset {
+    /// Crisp afternoon architectural daylight with cool sky fill and warm-neutral sun.
+    #[default]
+    Daylight,
+    /// Soft, diffused overcast studio lighting for neutral clay and material review.
+    Overcast,
+    /// Low-angle warm golden-hour sunlight paired with cool twilight sky fill.
+    GoldenHour,
+}
+
+impl LightingPreset {
+    /// All supported architectural lighting presets in canonical UI order.
+    pub const ALL: [Self; 3] = [Self::Daylight, Self::Overcast, Self::GoldenHour];
+
+    /// Human-readable display label for toolbar controls, status bar, and `Cmd+K`.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Daylight => "Daylight",
+            Self::Overcast => "Overcast",
+            Self::GoldenHour => "Golden Hour",
+        }
+    }
+
+    /// Converts this preset into its canonical [`aecr_view::LightingConfig`].
+    #[must_use]
+    pub const fn to_config(self) -> LightingConfig {
+        match self {
+            Self::Daylight => LightingConfig::daylight_architectural(),
+            Self::Overcast => LightingConfig::overcast_studio(),
+            Self::GoldenHour => LightingConfig::golden_hour(),
+        }
+    }
+}
+
 /// Active primary workspace view selected in the AECR Studio navigation rail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum StudioView {
@@ -198,13 +240,15 @@ pub enum StudioView {
     ClashCoord,
     /// Interactive 4D/5D construction TimeLiner with CPM Gantt, 5D cost S-curve, and 4D viewport.
     TimeLiner,
+    /// Interactive node-based parametric Visual Scripting Studio powered by `aecr::script`.
+    VisualScript,
     /// Immutable transactional Command Bus audit trail with revision hashes and undo/redo.
     CommandLog,
 }
 
 impl StudioView {
     /// All supported studio views in canonical navigation order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Model3D,
         Self::PlanSheet2D,
         Self::CostBoq5D,
@@ -214,6 +258,7 @@ impl StudioView {
         Self::SyncCde,
         Self::ClashCoord,
         Self::TimeLiner,
+        Self::VisualScript,
         Self::CommandLog,
     ];
 
@@ -230,6 +275,7 @@ impl StudioView {
             Self::SyncCde => "Sync & CDE",
             Self::ClashCoord => "Clash & Links",
             Self::TimeLiner => "4D TimeLiner",
+            Self::VisualScript => "Visual Script",
             Self::CommandLog => "Command Log",
         }
     }
@@ -247,6 +293,7 @@ impl StudioView {
             Self::SyncCde => "sync-cde",
             Self::ClashCoord => "clash-coord",
             Self::TimeLiner => "timeliner-4d",
+            Self::VisualScript => "visual-script",
             Self::CommandLog => "command-log",
         }
     }
@@ -561,6 +608,12 @@ pub struct AppState {
     pub timeliner_scurve: Vec<SCurvePoint>,
     /// Live `aecr-civil` corridor sweep, pad grading, and gravity stormwater pipe network summary.
     pub civil_summary: Option<CivilSiteSummary>,
+    /// Active parametric Visual Scripting DAG evaluated via [`aecr::script::ScriptEngine`].
+    pub script_graph: ScriptGraph,
+    /// Latest deterministic evaluation result for [`Self::script_graph`].
+    pub script_eval: Option<ScriptEvalResult>,
+    /// Active architectural lighting preset (`Daylight`, `Overcast`, or `GoldenHour`).
+    pub lighting_preset: LightingPreset,
     /// Chronological log of Sovereign AI MCP tool invocations and results.
     pub ai_log: Vec<AiLogEntry>,
     /// Active Sovereign AI (`blazr` / OpenAI-compatible) endpoint configuration.
@@ -1191,6 +1244,8 @@ impl AppState {
         )?;
 
         let cde = CdeSession::new_default(bus.graph().revision(), bus.graph().root_hash())?;
+        let script_graph = default_parametric_bay_script();
+        let script_eval = ScriptEngine::evaluate(&script_graph).ok();
 
         let mut state = Self {
             bus,
@@ -1219,6 +1274,9 @@ impl AppState {
             timeliner_cpm: None,
             timeliner_scurve: Vec::new(),
             civil_summary: meridian_civil_site().ok().map(|s| s.summary()),
+            script_graph,
+            script_eval,
+            lighting_preset: LightingPreset::Daylight,
             ai_log: Vec::new(),
             ai_endpoint: AiEndpointConfig::default(),
             rate_book,
@@ -2365,6 +2423,61 @@ impl AppState {
         self.civil_summary
             .as_ref()
             .ok_or_else(|| AppError::InvalidInput("civil site summary unavailable".to_owned()))
+    }
+
+    /// Switches the active architectural [`LightingPreset`] and triggers a 3D viewport repaint.
+    pub fn set_lighting_preset(&mut self, preset: LightingPreset) {
+        if self.lighting_preset != preset {
+            self.lighting_preset = preset;
+            self.status_message = format!("Lighting: {}", preset.label());
+            self.bump_overlay_revision();
+        }
+    }
+
+    /// Evaluates [`Self::script_graph`] deterministically via [`ScriptEngine::evaluate`], caches
+    /// the output in [`Self::script_eval`], and updates the status readout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::InvalidInput`] if the DAG contains a cycle, missing input, or formula
+    /// evaluation error.
+    pub fn evaluate_visual_script(&mut self) -> Result<ScriptEvalResult, AppError> {
+        let result = ScriptEngine::evaluate(&self.script_graph)
+            .map_err(|err| AppError::InvalidInput(format!("visual script error: {err}")))?;
+        let elem_count = result.emitted_elements.len();
+        let node_count = result.eval_order.len();
+        self.script_eval = Some(result.clone());
+        self.status_message =
+            format!("Visual Script evaluated: {node_count} nodes · {elem_count} elements ready");
+        self.bump_scene_revision();
+        Ok(result)
+    }
+
+    /// Evaluates [`Self::script_graph`] and emits all generated elements atomically into
+    /// [`Self::bus`] via [`ScriptEngine::apply_to_command_bus`] as a single undoable transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::InvalidInput`] if DAG evaluation or `CommandBus` emission fails.
+    pub fn apply_visual_script_to_model(&mut self) -> Result<Vec<NodeId>, AppError> {
+        let result = self.evaluate_visual_script()?;
+        let ts = self.next_timestamp();
+        let created_ids = ScriptEngine::apply_to_command_bus(
+            &result,
+            &mut self.bus,
+            ActorId::new("visual-script"),
+            ts,
+        )
+        .map_err(|err| AppError::InvalidInput(format!("visual script apply error: {err}")))?;
+        if !created_ids.is_empty() {
+            self.record_bus_commit(1);
+            self.after_graph_mutation(&created_ids)?;
+        }
+        self.status_message = format!(
+            "Applied Visual Script: {} parametric element(s) committed to PIG graph",
+            created_ids.len()
+        );
+        Ok(created_ids)
     }
 
     /// Selects clash `clash_id`, highlights any matching host PIG element, and focuses the camera
@@ -4662,6 +4775,112 @@ fn normalize3_f64_or(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
     }
 }
 
+/// Seeds the default parametric **Canopy / Structural Bay Generator** visual programming DAG.
+///
+/// Nodes (`6`): `bay_span` (`ConstantNumber`) -> `clear_height` (`Formula`) & `point_grid`
+/// (`PointGrid`) -> `column_array` (`ColumnArray`) + `beam_span` (`BeamSpan`) -> `collect_bay`
+/// (`Collect`).
+fn default_parametric_bay_script() -> ScriptGraph {
+    let mut graph = ScriptGraph::new();
+    graph
+        .add_node(ScriptNode {
+            id: "bay_span".to_owned(),
+            label: "Bay Span Input".to_owned(),
+            kind: ScriptNodeKind::ConstantNumber(6.0),
+            position_xy: [36.0, 96.0],
+        })
+        .add_node(ScriptNode {
+            id: "clear_height".to_owned(),
+            label: "Clear Height Formula".to_owned(),
+            kind: ScriptNodeKind::Formula {
+                expr: "span * 0.6".to_owned(),
+            },
+            position_xy: [286.0, 272.0],
+        })
+        .add_node(ScriptNode {
+            id: "point_grid".to_owned(),
+            label: "Canopy Point Grid".to_owned(),
+            kind: ScriptNodeKind::PointGrid {
+                x_count: 3,
+                y_count: 2,
+                dx_m: 6.0,
+                dy_m: 6.0,
+                z_m: 0.0,
+            },
+            position_xy: [286.0, 62.0],
+        })
+        .add_node(ScriptNode {
+            id: "column_array".to_owned(),
+            label: "Canopy Column Array".to_owned(),
+            kind: ScriptNodeKind::ColumnArray {
+                width_m: 0.40,
+                depth_m: 0.40,
+                height_m: 3.6,
+                category: "CanopyColumn".to_owned(),
+            },
+            position_xy: [558.0, 56.0],
+        })
+        .add_node(ScriptNode {
+            id: "beam_span".to_owned(),
+            label: "Canopy Beam Spans".to_owned(),
+            kind: ScriptNodeKind::BeamSpan {
+                width_m: 0.30,
+                depth_m: 0.50,
+                category: "CanopyBeam".to_owned(),
+            },
+            position_xy: [558.0, 268.0],
+        })
+        .add_node(ScriptNode {
+            id: "collect_bay".to_owned(),
+            label: "Collect Bay Elements".to_owned(),
+            kind: ScriptNodeKind::Collect,
+            position_xy: [824.0, 162.0],
+        })
+        .add_edge(ScriptEdge {
+            from_node: "bay_span".to_owned(),
+            from_port: DEFAULT_OUT_PORT.to_owned(),
+            to_node: "point_grid".to_owned(),
+            to_port: "dx_m".to_owned(),
+        })
+        .add_edge(ScriptEdge {
+            from_node: "bay_span".to_owned(),
+            from_port: DEFAULT_OUT_PORT.to_owned(),
+            to_node: "clear_height".to_owned(),
+            to_port: "span".to_owned(),
+        })
+        .add_edge(ScriptEdge {
+            from_node: "point_grid".to_owned(),
+            from_port: DEFAULT_OUT_PORT.to_owned(),
+            to_node: "column_array".to_owned(),
+            to_port: "points".to_owned(),
+        })
+        .add_edge(ScriptEdge {
+            from_node: "clear_height".to_owned(),
+            from_port: DEFAULT_OUT_PORT.to_owned(),
+            to_node: "column_array".to_owned(),
+            to_port: "height_m".to_owned(),
+        })
+        .add_edge(ScriptEdge {
+            from_node: "point_grid".to_owned(),
+            from_port: DEFAULT_OUT_PORT.to_owned(),
+            to_node: "beam_span".to_owned(),
+            to_port: "points".to_owned(),
+        })
+        .add_edge(ScriptEdge {
+            from_node: "column_array".to_owned(),
+            from_port: DEFAULT_OUT_PORT.to_owned(),
+            to_node: "collect_bay".to_owned(),
+            to_port: "in_a".to_owned(),
+        })
+        .add_edge(ScriptEdge {
+            from_node: "beam_span".to_owned(),
+            from_port: DEFAULT_OUT_PORT.to_owned(),
+            to_node: "collect_bay".to_owned(),
+            to_port: "in_b".to_owned(),
+        });
+    graph
+}
+
 #[cfg(test)]
 mod tests {
     use aecr_pig::{NodeId, NodePayload};
@@ -5546,6 +5765,90 @@ mod tests {
         assert!(state.timeliner_playing);
         state.set_timeliner_playing(false);
         assert!(!state.timeliner_playing);
+        Ok(())
+    }
+
+    #[test]
+    fn visual_script_evaluates_and_applies_atomically_to_pig_graph_with_undo()
+    -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let initial_node_count = state.bus.graph().nodes().len();
+
+        let eval = state.evaluate_visual_script()?;
+        assert_eq!(eval.eval_order.len(), 6);
+        assert_eq!(
+            eval.emitted_elements.len(),
+            11,
+            "expected 6 canopy columns + 5 canopy beams from seeded parametric bay DAG"
+        );
+        assert_eq!(state.script_eval.as_ref(), Some(&eval));
+
+        let created_ids = state.apply_visual_script_to_model()?;
+        assert_eq!(created_ids.len(), 11);
+        assert_eq!(state.bus.graph().nodes().len(), initial_node_count + 11);
+        for id in &created_ids {
+            assert!(
+                state.bus.graph().nodes().contains_key(id),
+                "expected emitted NodeId {id:?} to exist in PigGraph"
+            );
+        }
+
+        // Single undo reverses the entire atomic visual script batch.
+        state.undo()?;
+        assert_eq!(state.bus.graph().nodes().len(), initial_node_count);
+        for id in &created_ids {
+            assert!(!state.bus.graph().nodes().contains_key(id));
+        }
+
+        // Single redo restores all 11 parametric elements.
+        state.redo()?;
+        assert_eq!(state.bus.graph().nodes().len(), initial_node_count + 11);
+        Ok(())
+    }
+
+    #[test]
+    fn lighting_preset_switches_between_daylight_overcast_and_golden_hour() -> Result<(), AppError>
+    {
+        use super::LightingPreset;
+
+        let mut state = AppState::with_demo_scene()?;
+        assert_eq!(state.lighting_preset, LightingPreset::Daylight);
+        assert_eq!(
+            state.lighting_preset.to_config(),
+            aecr_view::LightingConfig::daylight_architectural()
+        );
+
+        let rev0 = state.overlay_revision;
+        state.set_lighting_preset(LightingPreset::Overcast);
+        assert_eq!(state.lighting_preset, LightingPreset::Overcast);
+        assert_eq!(
+            state.lighting_preset.to_config(),
+            aecr_view::LightingConfig::overcast_studio()
+        );
+        assert!(state.overlay_revision > rev0);
+        assert!(state.status_message.contains("Overcast"));
+
+        let rev1 = state.overlay_revision;
+        state.set_lighting_preset(LightingPreset::GoldenHour);
+        assert_eq!(state.lighting_preset, LightingPreset::GoldenHour);
+        assert_eq!(
+            state.lighting_preset.to_config(),
+            aecr_view::LightingConfig::golden_hour()
+        );
+        assert!(state.overlay_revision > rev1);
+        assert!(state.status_message.contains("Golden Hour"));
+
+        // Golden Hour sun is warmer and lower than Daylight.
+        let golden = LightingPreset::GoldenHour.to_config();
+        let daylight = LightingPreset::Daylight.to_config();
+        assert!(golden.sun_direction[2] < daylight.sun_direction[2]);
+        assert!(
+            golden.sun_color[0] / golden.sun_color[2]
+                > daylight.sun_color[0] / daylight.sun_color[2]
+        );
+
+        state.set_lighting_preset(LightingPreset::Daylight);
+        assert_eq!(state.lighting_preset, LightingPreset::Daylight);
         Ok(())
     }
 }
