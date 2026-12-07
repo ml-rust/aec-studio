@@ -526,6 +526,7 @@ fn parse_studio_view(raw: &str) -> Option<StudioView> {
         "ai-diff" => Some(StudioView::AiDiff),
         "sync-cde" => Some(StudioView::SyncCde),
         "clash-coord" => Some(StudioView::ClashCoord),
+        "timeliner" | "timeliner-4d" | "4d" => Some(StudioView::TimeLiner),
         "log" | "command-log" => Some(StudioView::CommandLog),
         _ => None,
     }

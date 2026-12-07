@@ -24,7 +24,7 @@ use crate::components::header::Header;
 use crate::components::inspector::Inspector;
 use crate::components::model_views::{
     AiDiffView, ClashCoordView, CodeAuditView, CommandLogView, CostBoq5DView, PlanSheet2DView,
-    PlanViewportPane, ScheduleView, SyncCdeView,
+    PlanViewportPane, ScheduleView, SyncCdeView, TimeLinerView,
 };
 use crate::components::sidebar::Sidebar;
 use crate::components::status_bar::StatusBar;
@@ -172,6 +172,9 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 if initial_multiview_split {
                     s.camera.distance = 42.0;
                     s.bump_overlay_revision_pub();
+                }
+                if initial_view == StudioView::TimeLiner && initial_selected_name.is_none() {
+                    s.select_node(None);
                 }
                 if let Some(target_name) = initial_selected_name
                     && let Some(found_id) = s
@@ -502,6 +505,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                             StudioView::AiDiff => rsx! { AiDiffView {} },
                             StudioView::SyncCde => rsx! { SyncCdeView {} },
                             StudioView::ClashCoord => rsx! { ClashCoordView {} },
+                            StudioView::TimeLiner => rsx! { TimeLinerView {} },
                             StudioView::CommandLog => rsx! { CommandLogView {} },
                         }
                     }

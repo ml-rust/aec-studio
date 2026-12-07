@@ -8,6 +8,10 @@ use aecr::coordination::{
     ClashReconcileReport, ClashRecord, ClashRule, ClashSession, ClashStatus, DisciplineTag,
     LinkedElement, LinkedModel,
 };
+use aecr::timeliner::{
+    AutoAttachRule, CpmScheduleResult, DependencyKind, SCurvePoint, ScheduleTask, TaskDependency,
+    TaskKind, TimeLinerFrame, TimeLinerSchedule,
+};
 use aecr_ai::{DiffReviewStatus, SpatialDiffSession};
 use aecr_arch::{LayerFunction, WallAssembly, WallLayer, WallSpec};
 use aecr_cost::rebar::bbs_to_quantity_items;
@@ -191,13 +195,15 @@ pub enum StudioView {
     SyncCde,
     /// Multi-discipline linked models, 3D clash matrix, issue decisions, and BCF 3.0 export.
     ClashCoord,
+    /// Interactive 4D/5D construction TimeLiner with CPM Gantt, 5D cost S-curve, and 4D viewport.
+    TimeLiner,
     /// Immutable transactional Command Bus audit trail with revision hashes and undo/redo.
     CommandLog,
 }
 
 impl StudioView {
     /// All supported studio views in canonical navigation order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Model3D,
         Self::PlanSheet2D,
         Self::CostBoq5D,
@@ -206,6 +212,7 @@ impl StudioView {
         Self::AiDiff,
         Self::SyncCde,
         Self::ClashCoord,
+        Self::TimeLiner,
         Self::CommandLog,
     ];
 
@@ -221,6 +228,7 @@ impl StudioView {
             Self::AiDiff => "AI Spatial Diff",
             Self::SyncCde => "Sync & CDE",
             Self::ClashCoord => "Clash & Links",
+            Self::TimeLiner => "4D TimeLiner",
             Self::CommandLog => "Command Log",
         }
     }
@@ -237,6 +245,7 @@ impl StudioView {
             Self::AiDiff => "ai-diff",
             Self::SyncCde => "sync-cde",
             Self::ClashCoord => "clash-coord",
+            Self::TimeLiner => "timeliner-4d",
             Self::CommandLog => "command-log",
         }
     }
@@ -539,6 +548,14 @@ pub struct AppState {
     pub clash_session: ClashSession,
     /// Currently selected / focused clash record identifier in [`Self::clash_session`].
     pub selected_clash_id: Option<String>,
+    /// 4D/5D construction TimeLiner schedule with CPM precedence, costs, and BIM element links.
+    pub timeliner: TimeLinerSchedule,
+    /// Active 4D TimeLiner simulation day (`0.0..=project_duration_days`).
+    pub timeliner_day: f64,
+    /// Solved Critical Path Method (CPM) metrics for [`Self::timeliner`].
+    pub timeliner_cpm: Option<CpmScheduleResult>,
+    /// Sampled 5D cumulative planned cash-flow S-curve points for [`Self::timeliner`].
+    pub timeliner_scurve: Vec<SCurvePoint>,
     /// Chronological log of Sovereign AI MCP tool invocations and results.
     pub ai_log: Vec<AiLogEntry>,
     /// Active Sovereign AI (`blazr` / OpenAI-compatible) endpoint configuration.
@@ -1077,6 +1094,7 @@ impl AppState {
             "Ready — Meridian Office 3-storey RC frame loaded",
         )?;
         state.init_demo_federation()?;
+        state.init_demo_timeliner();
         state.project_title = "Meridian Office".to_owned();
         state.project_dirty = false;
         state.select_node(Some(NodeId(14)));
@@ -1190,6 +1208,10 @@ impl AppState {
             linked_models: Vec::new(),
             clash_session: ClashSession::new(),
             selected_clash_id: None,
+            timeliner: TimeLinerSchedule::new("Construction Program"),
+            timeliner_day: 54.0,
+            timeliner_cpm: None,
+            timeliner_scurve: Vec::new(),
             ai_log: Vec::new(),
             ai_endpoint: AiEndpointConfig::default(),
             rate_book,
@@ -1303,6 +1325,11 @@ impl AppState {
                 ) {
                     self.camera = focused;
                 }
+            } else if view == StudioView::TimeLiner {
+                if !self.world_bounds.is_empty() && self.camera.distance < 12.0 {
+                    let _ = self.fit_view();
+                }
+                self.recompute_timeliner();
             }
             self.status_message = format!("View: {}", view.label());
             self.bump_scene_revision();
@@ -2005,6 +2032,303 @@ impl AppState {
     pub fn shows_clash_markers(&self) -> bool {
         self.studio_view == StudioView::ClashCoord
             || self.bottom_drawer_tab == Some(BottomDrawerTab::Clashes)
+    }
+
+    /// Returns whether the 3D viewport should apply 4D TimeLiner construction-phase coloring.
+    #[must_use]
+    pub fn shows_timeliner_4d(&self) -> bool {
+        self.studio_view == StudioView::TimeLiner
+    }
+
+    /// Seeds the Meridian Office multi-level 4D/5D structural & MEP construction schedule,
+    /// binds live `PigGraph` and linked elements via [`AutoAttachRule`], and solves CPM + S-curve.
+    fn init_demo_timeliner(&mut self) {
+        let mut schedule = TimeLinerSchedule::new("Meridian Office 4D/5D Master Program");
+        let tasks = [
+            ScheduleTask {
+                id: "T100".to_owned(),
+                wbs: "1.1".to_owned(),
+                name: "Substructure & L01 Slab".to_owned(),
+                duration_days: 18.0,
+                planned_start_day: 0.0,
+                planned_end_day: 18.0,
+                dependencies: Vec::new(),
+                task_kind: TaskKind::Construct,
+                planned_cost: 820_000.0,
+                attached_guids: Vec::new(),
+                rule_match: None,
+            },
+            ScheduleTask {
+                id: "T200".to_owned(),
+                wbs: "2.1".to_owned(),
+                name: "L01 Columns & Core Walls".to_owned(),
+                duration_days: 16.0,
+                planned_start_day: 18.0,
+                planned_end_day: 34.0,
+                dependencies: vec![TaskDependency {
+                    predecessor_id: "T100".to_owned(),
+                    kind: DependencyKind::FS,
+                    lag_days: 0.0,
+                }],
+                task_kind: TaskKind::Construct,
+                planned_cost: 740_000.0,
+                attached_guids: Vec::new(),
+                rule_match: None,
+            },
+            ScheduleTask {
+                id: "T300".to_owned(),
+                wbs: "2.2".to_owned(),
+                name: "L01-L02 Beams & Slab".to_owned(),
+                duration_days: 14.0,
+                planned_start_day: 34.0,
+                planned_end_day: 48.0,
+                dependencies: vec![TaskDependency {
+                    predecessor_id: "T200".to_owned(),
+                    kind: DependencyKind::FS,
+                    lag_days: 0.0,
+                }],
+                task_kind: TaskKind::Construct,
+                planned_cost: 680_000.0,
+                attached_guids: Vec::new(),
+                rule_match: None,
+            },
+            ScheduleTask {
+                id: "T400".to_owned(),
+                wbs: "3.1".to_owned(),
+                name: "L02 Columns & Core".to_owned(),
+                duration_days: 16.0,
+                planned_start_day: 48.0,
+                planned_end_day: 64.0,
+                dependencies: vec![TaskDependency {
+                    predecessor_id: "T300".to_owned(),
+                    kind: DependencyKind::FS,
+                    lag_days: 0.0,
+                }],
+                task_kind: TaskKind::Construct,
+                planned_cost: 620_000.0,
+                attached_guids: Vec::new(),
+                rule_match: None,
+            },
+            ScheduleTask {
+                id: "T500".to_owned(),
+                wbs: "3.2".to_owned(),
+                name: "L02-L03 Beams & Slab".to_owned(),
+                duration_days: 16.0,
+                planned_start_day: 64.0,
+                planned_end_day: 80.0,
+                dependencies: vec![TaskDependency {
+                    predecessor_id: "T400".to_owned(),
+                    kind: DependencyKind::FS,
+                    lag_days: 0.0,
+                }],
+                task_kind: TaskKind::Construct,
+                planned_cost: 690_000.0,
+                attached_guids: Vec::new(),
+                rule_match: None,
+            },
+            ScheduleTask {
+                id: "T600".to_owned(),
+                wbs: "4.1".to_owned(),
+                name: "L03 Columns & Roof Slab".to_owned(),
+                duration_days: 18.0,
+                planned_start_day: 80.0,
+                planned_end_day: 98.0,
+                dependencies: vec![TaskDependency {
+                    predecessor_id: "T500".to_owned(),
+                    kind: DependencyKind::FS,
+                    lag_days: 0.0,
+                }],
+                task_kind: TaskKind::Construct,
+                planned_cost: 780_000.0,
+                attached_guids: Vec::new(),
+                rule_match: None,
+            },
+            ScheduleTask {
+                id: "T700".to_owned(),
+                wbs: "5.1".to_owned(),
+                name: "MEP Rough-In & Risers".to_owned(),
+                duration_days: 18.0,
+                planned_start_day: 40.0,
+                planned_end_day: 58.0,
+                dependencies: vec![TaskDependency {
+                    predecessor_id: "T300".to_owned(),
+                    kind: DependencyKind::SS,
+                    lag_days: 6.0,
+                }],
+                task_kind: TaskKind::Construct,
+                planned_cost: 540_000.0,
+                attached_guids: Vec::new(),
+                rule_match: None,
+            },
+            ScheduleTask {
+                id: "T800".to_owned(),
+                wbs: "5.2".to_owned(),
+                name: "MEP & Envelope Fit-Out".to_owned(),
+                duration_days: 22.0,
+                planned_start_day: 98.0,
+                planned_end_day: 120.0,
+                dependencies: vec![
+                    TaskDependency {
+                        predecessor_id: "T600".to_owned(),
+                        kind: DependencyKind::FS,
+                        lag_days: 0.0,
+                    },
+                    TaskDependency {
+                        predecessor_id: "T700".to_owned(),
+                        kind: DependencyKind::FS,
+                        lag_days: 0.0,
+                    },
+                ],
+                task_kind: TaskKind::Construct,
+                planned_cost: 930_000.0,
+                attached_guids: Vec::new(),
+                rule_match: None,
+            },
+        ];
+
+        for task in tasks {
+            let _ = schedule.add_task(task);
+        }
+
+        let rules = [
+            AutoAttachRule {
+                task_id: Some("T100".to_owned()),
+                level: Some("Level 01".to_owned()),
+                name_contains: Some("Slab".to_owned()),
+                ..AutoAttachRule::default()
+            },
+            AutoAttachRule {
+                task_id: Some("T200".to_owned()),
+                level: Some("Level 01".to_owned()),
+                name_contains: Some("Column".to_owned()),
+                ..AutoAttachRule::default()
+            },
+            AutoAttachRule {
+                task_id: Some("T200".to_owned()),
+                level: Some("Level 01".to_owned()),
+                name_contains: Some("Core".to_owned()),
+                ..AutoAttachRule::default()
+            },
+            AutoAttachRule {
+                task_id: Some("T300".to_owned()),
+                level: Some("Level 02".to_owned()),
+                name_contains: Some("Beam".to_owned()),
+                ..AutoAttachRule::default()
+            },
+            AutoAttachRule {
+                task_id: Some("T300".to_owned()),
+                level: Some("Level 02".to_owned()),
+                name_contains: Some("Slab".to_owned()),
+                ..AutoAttachRule::default()
+            },
+            AutoAttachRule {
+                task_id: Some("T400".to_owned()),
+                level: Some("Level 02".to_owned()),
+                name_contains: Some("Column".to_owned()),
+                ..AutoAttachRule::default()
+            },
+            AutoAttachRule {
+                task_id: Some("T500".to_owned()),
+                level: Some("Level 03".to_owned()),
+                name_contains: Some("Beam".to_owned()),
+                ..AutoAttachRule::default()
+            },
+            AutoAttachRule {
+                task_id: Some("T500".to_owned()),
+                level: Some("Level 03".to_owned()),
+                name_contains: Some("Slab".to_owned()),
+                ..AutoAttachRule::default()
+            },
+            AutoAttachRule {
+                task_id: Some("T600".to_owned()),
+                level: Some("Level 03".to_owned()),
+                name_contains: Some("Column".to_owned()),
+                ..AutoAttachRule::default()
+            },
+            AutoAttachRule {
+                task_id: Some("T600".to_owned()),
+                level: Some("Roof".to_owned()),
+                name_contains: Some("Beam".to_owned()),
+                ..AutoAttachRule::default()
+            },
+            AutoAttachRule {
+                task_id: Some("T600".to_owned()),
+                level: Some("Roof".to_owned()),
+                name_contains: Some("Slab".to_owned()),
+                ..AutoAttachRule::default()
+            },
+            AutoAttachRule {
+                task_id: Some("T700".to_owned()),
+                discipline: Some(DisciplineTag::Mechanical),
+                ..AutoAttachRule::default()
+            },
+        ];
+
+        let _ = schedule.auto_attach_rules(&self.linked_models, &rules);
+        self.timeliner = schedule;
+        self.timeliner_day = 54.0;
+        self.recompute_timeliner();
+    }
+
+    /// Runs CPM topological scheduling and 5D S-curve sampling on [`Self::timeliner`].
+    pub fn recompute_timeliner(&mut self) {
+        if self.timeliner.tasks.is_empty() {
+            self.timeliner_cpm = None;
+            self.timeliner_scurve.clear();
+            self.timeliner_day = 0.0;
+            return;
+        }
+        if let Ok(cpm) = self.timeliner.apply_cpm() {
+            let max_day = cpm.project_duration_days.max(0.0);
+            self.timeliner_day = self.timeliner_day.clamp(0.0, max_day);
+            self.timeliner_cpm = Some(cpm);
+        } else {
+            self.timeliner_cpm = None;
+        }
+        self.timeliner_scurve = self.timeliner.compute_cost_s_curve(2.0);
+    }
+
+    /// Returns total project duration in days from the solved CPM schedule.
+    #[must_use]
+    pub fn timeliner_total_days(&self) -> f64 {
+        self.timeliner_cpm
+            .as_ref()
+            .map_or(120.0, |c| c.project_duration_days)
+            .max(1.0)
+    }
+
+    /// Evaluates the 4D element construction states and 5D cumulative cost at [`Self::timeliner_day`].
+    #[must_use]
+    pub fn evaluate_timeliner_frame(&self) -> TimeLinerFrame {
+        self.timeliner.evaluate_at_day(self.timeliner_day)
+    }
+
+    /// Sets the active 4D TimeLiner simulation day, clamping to `0.0..=total_days`, and triggers
+    /// a live 3D viewport overlay refresh.
+    pub fn set_timeliner_day(&mut self, day: f64) {
+        let max_day = self.timeliner_total_days();
+        let clamped = if day.is_finite() {
+            day.clamp(0.0, max_day)
+        } else {
+            0.0
+        };
+        if (self.timeliner_day - clamped).abs() > 1e-9 {
+            self.timeliner_day = clamped;
+            let frame = self.timeliner.evaluate_at_day(clamped);
+            self.status_message = format!(
+                "4D TimeLiner: Day {:.0} / {:.0} · MYR {:.2}M",
+                clamped,
+                max_day,
+                frame.cumulative_cost / 1_000_000.0,
+            );
+            self.bump_overlay_revision();
+        }
+    }
+
+    /// Advances or rewinds [`Self::timeliner_day`] by `delta` days.
+    pub fn step_timeliner_day(&mut self, delta: f64) {
+        let next = self.timeliner_day + delta;
+        self.set_timeliner_day(next);
     }
 
     /// Selects clash `clash_id`, highlights any matching host PIG element, and focuses the camera
@@ -3999,6 +4323,9 @@ fn default_clash_rules() -> Vec<ClashRule> {
             discipline_b: DisciplineTag::Mechanical,
             clearance_m: 0.15,
             tolerance_m: 0.005,
+            allow_self_clash: false,
+            include_categories: Vec::new(),
+            exclude_categories: Vec::new(),
         },
         ClashRule {
             name: "Arch vs MEP (Hard)".to_owned(),
@@ -4006,6 +4333,9 @@ fn default_clash_rules() -> Vec<ClashRule> {
             discipline_b: DisciplineTag::Mechanical,
             clearance_m: 0.0,
             tolerance_m: 0.005,
+            allow_self_clash: false,
+            include_categories: Vec::new(),
+            exclude_categories: Vec::new(),
         },
         ClashRule {
             name: "Arch vs Struct (Hard)".to_owned(),
@@ -4013,6 +4343,9 @@ fn default_clash_rules() -> Vec<ClashRule> {
             discipline_b: DisciplineTag::Structure,
             clearance_m: 0.0,
             tolerance_m: 0.005,
+            allow_self_clash: false,
+            include_categories: Vec::new(),
+            exclude_categories: Vec::new(),
         },
     ]
 }
@@ -4030,6 +4363,8 @@ fn linked_box_element(
         guid: ElementGuid::from_seed(seed),
         name: name.to_owned(),
         kind: NodeKind::SolidFeature,
+        category: None,
+        level: None,
         aabb_min,
         aabb_max,
         volume_m3: dx * dy * dz,
@@ -4038,6 +4373,7 @@ fn linked_box_element(
             0.5 * (aabb_min[1] + aabb_max[1]),
             0.5 * (aabb_min[2] + aabb_max[2]),
         ],
+        narrow_geometry: None,
     }
 }
 
@@ -5033,6 +5369,55 @@ mod tests {
         state.undo()?;
         state.undo()?;
         assert_eq!(state.bus.graph().root_hash(), hash_0);
+        Ok(())
+    }
+
+    #[test]
+    fn timeliner_cpm_and_scurve_initialize_and_attach_live_pig_elements() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        assert!(
+            state.timeliner.tasks.len() >= 7,
+            "expected multi-level structural schedule tasks"
+        );
+        let cpm = state
+            .timeliner_cpm
+            .as_ref()
+            .ok_or_else(|| AppError::InvalidInput("timeliner_cpm not solved".to_owned()))?;
+        assert!((cpm.project_duration_days - 120.0).abs() < 1e-6);
+        assert!(
+            !cpm.critical_path.is_empty(),
+            "expected non-empty critical path"
+        );
+
+        let attached_total: usize = state
+            .timeliner
+            .tasks
+            .iter()
+            .map(|t| t.attached_guids.len())
+            .sum();
+        assert!(
+            attached_total >= 40,
+            "expected auto_attach_rules to bind live PIG elements, got {attached_total}"
+        );
+
+        let total_cost = state.timeliner.total_planned_cost();
+        assert!(total_cost > 1_000_000.0);
+        let last_pt = state
+            .timeliner_scurve
+            .last()
+            .ok_or_else(|| AppError::InvalidInput("timeliner_scurve is empty".to_owned()))?;
+        assert!((last_pt.cumulative_cost - total_cost).abs() < 1e-3);
+        assert!((last_pt.percent_complete - 100.0).abs() < 1e-6);
+
+        let rev_before = state.overlay_revision;
+        state.step_timeliner_day(5.0);
+        assert!((state.timeliner_day - 59.0).abs() < 1e-6);
+        assert!(state.overlay_revision > rev_before);
+
+        state.set_timeliner_day(999.0);
+        assert!((state.timeliner_day - 120.0).abs() < 1e-6);
+        state.set_timeliner_day(-10.0);
+        assert!(state.timeliner_day.abs() < 1e-6);
         Ok(())
     }
 }

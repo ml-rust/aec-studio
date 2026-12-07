@@ -201,6 +201,14 @@ pub fn Sidebar() -> Element {
                                 }
                             }
                             button {
+                                class: nav_item_class(active_view == StudioView::TimeLiner),
+                                onclick: move |_| select_view(StudioView::TimeLiner),
+                                span { class: "nav-item-main",
+                                    IconCompass {}
+                                    span { "4D TimeLiner" }
+                                }
+                            }
+                            button {
                                 class: nav_item_class(false),
                                 onclick: move |_| select_view(StudioView::CostBoq5D),
                                 span { class: "nav-item-main",

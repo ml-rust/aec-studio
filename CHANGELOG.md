@@ -9,19 +9,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `timeliner`: add interactive 4D/5D `TimeLinerView` (`studio-timeliner-4d.png`) powered by `aecr::timeliner` with live day scrubber (`-5d`, `+5d`, `Reset`, slider), 3-state 4D viewport coloring (`Completed`, `Constructing`, `Not Started`), CPM Gantt table (`CRIT`/`FLOAT` badges, current-day cursor), and reconciled SVG 5D Cumulative Cost S-Curve.
 - `authoring`: add `Shift+Click` multi-select with batch `MULTI-SELECTION` Inspector actions (`Copy Selected`, `Shift Level (+3.6 m)`, `Delete Selected`), `Ctrl+C`/`Ctrl+V` atomic offset copy-paste, and mid-command typed dimensions (`Length` / `Angle`) for parametric walls, beams, and columns.
 - `schedule`: add live two-way editable `ScheduleView` (`studio-schedule.png`) committing inline name, width, and depth edits directly through `CommandBus` with instant 3D/2D/Merkle updates.
 - `viewport`: add `Orbit | Walk | Fly` navigation modes (`WASD`/`Q`/`E` + look-around drag with eye-height lock at `level + 1.65 m` in `Walk` mode), `AppearanceProfile` per-instance RGBA overrides (`Default`, `ByDiscipline`, `ByLevel`, `ByStructuralRole`, `ClashXRay`) shared across CPU and GPU pipelines, and 3D point-to-point `Measure` tool (`M` shortcut, `ΔX`/`ΔY`/`ΔZ`/`L` readout).
 
 ### Changed
 
-- `coordination`: upgrade Clash Inspection mode to dim non-clashing shells to `18%` opacity, highlight clashing Element A (red) and Element B (cyan), frame the active clash zone tightly, and project a 3D wireframe clash bounding box.
-
-### Changed
-
+- `deps`: upgrade workspace engine dependencies to `aecr 0.12` (parallel narrow-phase clash, 4D/5D `timeliner`, `aecr-civil` `TinSpatialIndex`/corridor/grading/pipe network, `aecr-pig` parametric formulas/`copy_elements_to_level`, `aecr-draw` `RevisionCloud`/DXF R2018).
+- `coordination`: bind `ClashCoordView` link counts, discipline badges, clash rows, and 3D clash framing directly to live `linked_models` and `clash_session` state, dimming non-clashing shells to `18%` opacity with Element A (red), Element B (cyan), and a 3D wireframe clash bounding box.
 - `viewport`: replace static `PlanViewportPane` SVG with live `PigGraph` extraction (active level slice, grid axes, bay dimensions, column/beam/wall/slab/family footprints, and synchronized 2D/3D selection highlights).
-- `coordination`: bind `ClashCoordView` link counts, discipline badges, clash rows, and 3D clash reticle framing directly to live `linked_models` and `clash_session` state with X-ray translucent shells.
-- `renderer`: unify `GpuCompositor::upload_geometry` on `CachedCpuScene::pack_unified_gpu_mesh` so `CustomJson` families, rebar cages, discipline overlays, and clash markers upload with `f64` `origin_shift_m` parity and per-instance color/alpha shading.
+- `renderer`: unify `GpuCompositor::upload_geometry` on `CachedCpuScene::pack_unified_gpu_mesh` so `CustomJson` families, rebar cages, discipline overlays, 4D TimeLiner states, and clash markers upload with `f64` `origin_shift_m` parity and per-instance color/alpha shading.
 
 ## [0.10.0] - 2026-12-06
 

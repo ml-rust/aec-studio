@@ -205,6 +205,14 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         action: PaletteAction::Navigate(StudioView::ClashCoord),
     },
     PaletteEntry {
+        id: "nav-timeliner-4d",
+        category: PaletteCategory::Navigation,
+        label: "Open 4D/5D TimeLiner",
+        shortcut: None,
+        icon: PaletteIcon::Play,
+        action: PaletteAction::Navigate(StudioView::TimeLiner),
+    },
+    PaletteEntry {
         id: "act-undo",
         category: PaletteCategory::AuthoringAndView,
         label: "Undo Last Command",
@@ -774,7 +782,12 @@ mod tests {
 
     #[test]
     fn palette_entries_cover_all_commands() {
-        assert_eq!(PALETTE_ENTRIES.len(), 37);
+        assert_eq!(PALETTE_ENTRIES.len(), 38);
+        assert!(
+            PALETTE_ENTRIES
+                .iter()
+                .any(|e| e.label == "Open 4D/5D TimeLiner")
+        );
         assert!(PALETTE_ENTRIES.iter().any(|e| e.label == "Copy Selected"));
         assert!(PALETTE_ENTRIES.iter().any(|e| e.label == "Paste Selected"));
         assert!(

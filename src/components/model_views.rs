@@ -1504,7 +1504,7 @@ fn render_sheet_primitive(idx: usize, prim: SheetPrimitive, sheet_height_mm: f64
                 }
             }
         }
-        SheetPrimitive::Text { .. } => rsx! {},
+        SheetPrimitive::Text { .. } | SheetPrimitive::RevisionCloud { .. } => rsx! {},
     }
 }
 
@@ -3556,6 +3556,491 @@ pub fn ScheduleView() -> Element {
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TimeLinerRowVm {
+    id: String,
+    name: String,
+    start_day: f64,
+    end_day: f64,
+    total_float: f64,
+    is_critical: bool,
+    planned_cost: f64,
+    left_pct: f64,
+    width_pct: f64,
+    bar_class: &'static str,
+    is_active: bool,
+}
+
+/// Interactive 4D/5D construction TimeLiner workspace with live 4D 3D viewport, CPM Gantt table,
+/// interactive day scrubber, and SVG 5D cumulative cost S-curve chart.
+#[component]
+pub fn TimeLinerView() -> Element {
+    let mut state = use_context::<Signal<AppState>>();
+    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+
+    let (
+        day,
+        total_days,
+        total_cost,
+        cum_cost,
+        active_task_count,
+        critical_count,
+        rows,
+        scurve_points,
+        theme,
+    ) = {
+        let app = state.read();
+        let total_d = app.timeliner_total_days();
+        let cur_day = app.timeliner_day.clamp(0.0, total_d);
+        let frame = app.evaluate_timeliner_frame();
+        let total_c = app.timeliner.total_planned_cost().max(1.0);
+        let cpm = app.timeliner_cpm.as_ref();
+
+        let mut crit_n = 0_usize;
+        let row_vms: Vec<TimeLinerRowVm> = app
+            .timeliner
+            .tasks
+            .iter()
+            .map(|task| {
+                let (es, ef, float_d, is_crit) = cpm.and_then(|c| c.tasks.get(&task.id)).map_or(
+                    (task.planned_start_day, task.planned_end_day, 0.0, true),
+                    |r| (r.early_start, r.early_finish, r.total_float, r.is_critical),
+                );
+                if is_crit {
+                    crit_n += 1;
+                }
+                let left_pct = (es / total_d * 100.0).clamp(0.0, 100.0);
+                let width_pct = ((ef - es).max(1.0) / total_d * 100.0).clamp(1.5, 100.0 - left_pct);
+                let is_active = cur_day >= es && cur_day < ef;
+                let bar_class = if cur_day >= ef {
+                    "gantt-bar gantt-bar-done"
+                } else if is_active {
+                    "gantt-bar gantt-bar-active"
+                } else if is_crit {
+                    "gantt-bar gantt-bar-crit"
+                } else {
+                    "gantt-bar gantt-bar-pending"
+                };
+                TimeLinerRowVm {
+                    id: task.id.clone(),
+                    name: task.name.clone(),
+                    start_day: es,
+                    end_day: ef,
+                    total_float: float_d,
+                    is_critical: is_crit,
+                    planned_cost: task.planned_cost,
+                    left_pct,
+                    width_pct,
+                    bar_class,
+                    is_active,
+                }
+            })
+            .collect();
+
+        (
+            cur_day,
+            total_d,
+            total_c,
+            frame.cumulative_cost,
+            frame.active_task_ids.len(),
+            crit_n,
+            row_vms,
+            app.timeliner_scurve.clone(),
+            app.theme,
+        )
+    };
+
+    let day_i = day.round() as i64;
+    let total_days_i = total_days.round() as i64;
+    let pct_complete = (day / total_days * 100.0).clamp(0.0, 100.0);
+    let cost_pct = (cum_cost / total_cost * 100.0).clamp(0.0, 100.0);
+    let cum_m = cum_cost / 1_000_000.0;
+    let total_m = total_cost / 1_000_000.0;
+    let rem_m = (total_cost - cum_cost).max(0.0) / 1_000_000.0;
+    let cursor_pct = (day / total_days * 100.0).clamp(0.0, 100.0);
+    let hud_text = format!(
+        "4D TIMELINER · Day {day_i} / {total_days_i} · {pct_complete:.0}% Complete · MYR {cum_m:.2}M"
+    );
+
+    // SVG 5D S-Curve geometry (`viewBox="0 0 460 220"`).
+    let plot_x0 = 54.0_f64;
+    let plot_x1 = 444.0_f64;
+    let plot_y0 = 18.0_f64;
+    let plot_y1 = 186.0_f64;
+    let plot_w = plot_x1 - plot_x0;
+    let plot_h = plot_y1 - plot_y0;
+
+    let mut line_pts = String::new();
+    let mut area_pts = format!("{plot_x0:.1},{plot_y1:.1}");
+    for pt in &scurve_points {
+        let sx = plot_x0 + (pt.day / total_days).clamp(0.0, 1.0) * plot_w;
+        let sy = plot_y1 - (pt.cumulative_cost / total_cost).clamp(0.0, 1.0) * plot_h;
+        if !line_pts.is_empty() {
+            line_pts.push(' ');
+        }
+        line_pts.push_str(&format!("{sx:.1},{sy:.1}"));
+        area_pts.push_str(&format!(" {sx:.1},{sy:.1}"));
+    }
+    area_pts.push_str(&format!(" {plot_x1:.1},{plot_y1:.1}"));
+
+    let marker_x = plot_x0 + (day / total_days).clamp(0.0, 1.0) * plot_w;
+    let marker_y = plot_y1 - (cum_cost / total_cost).clamp(0.0, 1.0) * plot_h;
+    let callout_on_left = marker_x > plot_x0 + plot_w * 0.62;
+    let callout_label = format!("D{day_i} · MYR {cum_m:.2}M");
+
+    let slider_fill_style = format!("width: {cursor_pct:.2}%;");
+    let slider_thumb_style = format!("left: {cursor_pct:.2}%;");
+    let scurve_callout_style = if callout_on_left {
+        format!(
+            "left: {:.2}%; top: {:.2}%; transform: translate(-106%, -50%);",
+            (marker_x / 460.0) * 100.0,
+            (marker_y / 220.0) * 100.0,
+        )
+    } else {
+        format!(
+            "left: {:.2}%; top: {:.2}%; transform: translate(12px, -50%);",
+            (marker_x / 460.0) * 100.0,
+            (marker_y / 220.0) * 100.0,
+        )
+    };
+
+    let (grid_stroke, axis_stroke, curve_stroke, area_fill, marker_stroke) = match theme {
+        ThemeMode::Dark => (
+            "rgba(148,163,184,0.16)",
+            "rgba(148,163,184,0.36)",
+            "#2ec773",
+            "rgba(46,199,115,0.18)",
+            "#f02938",
+        ),
+        ThemeMode::Light => (
+            "rgba(51,65,85,0.14)",
+            "rgba(51,65,85,0.34)",
+            "#159957",
+            "rgba(21,153,87,0.16)",
+            "#dc2626",
+        ),
+    };
+
+    let y_ticks: Vec<(f64, f64, String)> = (0..=4)
+        .map(|k| {
+            let frac = f64::from(k) / 4.0;
+            let py = plot_y1 - frac * plot_h;
+            let top_pct = (py / 220.0) * 100.0;
+            let val_m = total_m * frac;
+            (py, top_pct, format!("{val_m:.1}M"))
+        })
+        .collect();
+
+    let x_ticks: Vec<(f64, f64, String)> = (0..=4)
+        .map(|k| {
+            let frac = f64::from(k) / 4.0;
+            let px = plot_x0 + frac * plot_w;
+            let left_pct = (px / 460.0) * 100.0;
+            let d_val = (total_days * frac).round() as i64;
+            (px, left_pct, format!("D{d_val}"))
+        })
+        .collect();
+
+    rsx! {
+        div { class: "timeliner-workspace",
+            // Top half: Live 4D 3D Viewport + HUD pill + Color Legend + Day Scrubber bar.
+            div { class: "studio-card timeliner-vp-card",
+                div { class: "timeliner-vp-stage",
+                    Viewport { compact: true }
+                    div { class: "timeliner-hud-pill tabular-nums", "{hud_text}" }
+                    div { class: "timeliner-legend",
+                        span { class: "tl-dot tl-dot-done" }
+                        span { "Completed" }
+                        span { class: "tl-dot tl-dot-active" }
+                        span { "Constructing" }
+                        span { class: "tl-dot tl-dot-ghost" }
+                        span { "Not Started" }
+                    }
+                }
+                div { class: "timeliner-scrubber-bar",
+                    div { class: "timeliner-scrubber-btns",
+                        button {
+                            class: "btn timeliner-step-btn",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.step_timeliner_day(-5.0);
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "-5d"
+                        }
+                        button {
+                            class: "btn timeliner-step-btn",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.step_timeliner_day(5.0);
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "+5d"
+                        }
+                        button {
+                            class: "btn timeliner-step-btn",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.set_timeliner_day(0.0);
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Reset"
+                        }
+                    }
+                    div { class: "timeliner-slider-wrap",
+                        div { class: "timeliner-slider-track",
+                            div {
+                                class: "timeliner-slider-fill",
+                                style: "{slider_fill_style}",
+                            }
+                            div {
+                                class: "timeliner-slider-thumb",
+                                style: "{slider_thumb_style}",
+                            }
+                        }
+                        input {
+                            class: "timeliner-slider",
+                            r#type: "range",
+                            min: "0",
+                            max: "{total_days_i}",
+                            step: "1",
+                            value: "{day_i}",
+                            oninput: move |evt| {
+                                if let Ok(parsed) = evt.value().trim().parse::<f64>() {
+                                    let mut app = state.write();
+                                    app.set_timeliner_day(parsed);
+                                    sync_bridge(&bridge.read(), &app);
+                                }
+                            },
+                        }
+                    }
+                    span { class: "timeliner-day-readout tabular-nums",
+                        "Day {day_i} / {total_days_i} · {active_task_count} active · {cost_pct:.1}% spend"
+                    }
+                }
+            }
+
+            // Bottom half: Side-by-side CPM Gantt Table (Left) + 5D Cost S-Curve SVG (Right).
+            div { class: "timeliner-bottom-grid",
+                div { class: "studio-card timeliner-card",
+                    div { class: "card-header",
+                        span { class: "card-title", "CPM Construction Schedule & Gantt" }
+                        span { class: "pill-badge badge-danger tabular-nums",
+                            "{critical_count} CRIT · {total_days_i}d"
+                        }
+                    }
+                    div { class: "card-scroll",
+                        table { class: "studio-table timeliner-gantt-table",
+                            thead {
+                                tr {
+                                    th { "ID" }
+                                    th { "Activity" }
+                                    th { class: "num-col", "Start-Fin" }
+                                    th { class: "num-col", "Float" }
+                                    th { "Path" }
+                                    th { class: "num-col", "MYR" }
+                                    th { "Timeline (0-{total_days_i}d)" }
+                                }
+                            }
+                            tbody {
+                                for row in rows {
+                                    {
+                                        let row_cls = if row.is_active {
+                                            "tl-row tl-row-active"
+                                        } else {
+                                            "tl-row"
+                                        };
+                                        let cost_k = row.planned_cost / 1_000.0;
+                                        let mid_day = 0.5 * (row.start_day + row.end_day);
+                                        let bar_style = format!(
+                                            "left: {:.2}%; width: {:.2}%;",
+                                            row.left_pct, row.width_pct
+                                        );
+                                        let cursor_style = format!("left: {cursor_pct:.2}%;");
+                                        rsx! {
+                                            tr {
+                                                key: "{row.id}",
+                                                class: "{row_cls}",
+                                                onclick: move |_| {
+                                                    let mut app = state.write();
+                                                    app.set_timeliner_day(mid_day);
+                                                    sync_bridge(&bridge.read(), &app);
+                                                },
+                                                td { class: "field-value-mono", "{row.id}" }
+                                                td { class: "tl-activity-name", "{row.name}" }
+                                                td { class: "num-col tabular-nums",
+                                                    "D{row.start_day:.0}-D{row.end_day:.0}"
+                                                }
+                                                td { class: "num-col tabular-nums", "{row.total_float:.0}d" }
+                                                td {
+                                                    if row.is_critical {
+                                                        span { class: "pill-badge badge-danger", "CRIT" }
+                                                    } else {
+                                                        span { class: "pill-badge badge-muted", "FLOAT" }
+                                                    }
+                                                }
+                                                td { class: "num-col tabular-nums", "{cost_k:.0}k" }
+                                                td { class: "gantt-cell",
+                                                    div { class: "gantt-track",
+                                                        div {
+                                                            class: "{row.bar_class}",
+                                                            style: "{bar_style}",
+                                                        }
+                                                        div {
+                                                            class: "gantt-cursor",
+                                                            style: "{cursor_style}",
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                div { class: "studio-card timeliner-card",
+                    div { class: "card-header",
+                        span { class: "card-title", "5D Cumulative Cost S-Curve" }
+                        span { class: "pill-badge badge-success tabular-nums",
+                            "MYR {cum_m:.2}M ({cost_pct:.1}%)"
+                        }
+                    }
+                    div { class: "scurve-body",
+                        div { class: "scurve-chart-stage",
+                            svg {
+                                class: "scurve-svg",
+                                view_box: "0 0 460 220",
+                                preserve_aspect_ratio: "none",
+                                // Horizontal gridlines
+                                for (py, _, _) in &y_ticks {
+                                    line {
+                                        x1: "{plot_x0:.1}",
+                                        y1: "{py:.1}",
+                                        x2: "{plot_x1:.1}",
+                                        y2: "{py:.1}",
+                                        stroke: "{grid_stroke}",
+                                        stroke_width: "1",
+                                    }
+                                }
+                                // Vertical gridlines
+                                for (px, _, _) in &x_ticks {
+                                    line {
+                                        x1: "{px:.1}",
+                                        y1: "{plot_y0:.1}",
+                                        x2: "{px:.1}",
+                                        y2: "{plot_y1:.1}",
+                                        stroke: "{grid_stroke}",
+                                        stroke_width: "1",
+                                    }
+                                }
+                                // Axes
+                                line {
+                                    x1: "{plot_x0:.1}",
+                                    y1: "{plot_y0:.1}",
+                                    x2: "{plot_x0:.1}",
+                                    y2: "{plot_y1:.1}",
+                                    stroke: "{axis_stroke}",
+                                    stroke_width: "1.2",
+                                }
+                                line {
+                                    x1: "{plot_x0:.1}",
+                                    y1: "{plot_y1:.1}",
+                                    x2: "{plot_x1:.1}",
+                                    y2: "{plot_y1:.1}",
+                                    stroke: "{axis_stroke}",
+                                    stroke_width: "1.2",
+                                }
+                                // Shaded area fill
+                                if !scurve_points.is_empty() {
+                                    polygon {
+                                        points: "{area_pts}",
+                                        fill: "{area_fill}",
+                                    }
+                                    polyline {
+                                        points: "{line_pts}",
+                                        fill: "none",
+                                        stroke: "{curve_stroke}",
+                                        stroke_width: "2.4",
+                                        stroke_linejoin: "round",
+                                        stroke_linecap: "round",
+                                    }
+                                }
+                                // Current-day vertical cursor marker
+                                line {
+                                    x1: "{marker_x:.1}",
+                                    y1: "{plot_y0:.1}",
+                                    x2: "{marker_x:.1}",
+                                    y2: "{plot_y1:.1}",
+                                    stroke: "{marker_stroke}",
+                                    stroke_width: "1.6",
+                                    stroke_dasharray: "4 3",
+                                }
+                                circle {
+                                    cx: "{marker_x:.1}",
+                                    cy: "{marker_y:.1}",
+                                    r: "4.5",
+                                    fill: "{marker_stroke}",
+                                    stroke: "#ffffff",
+                                    stroke_width: "1.5",
+                                }
+                            }
+                            // Crisp HTML Y-axis labels
+                            for (_, top_pct, y_lbl) in &y_ticks {
+                                {
+                                    let y_style = format!("top: {top_pct:.2}%;");
+                                    rsx! {
+                                        span {
+                                            class: "scurve-y-label tabular-nums",
+                                            style: "{y_style}",
+                                            "{y_lbl}"
+                                        }
+                                    }
+                                }
+                            }
+                            // Crisp HTML X-axis labels
+                            for (_, left_pct, x_lbl) in &x_ticks {
+                                {
+                                    let x_style = format!("left: {left_pct:.2}%;");
+                                    rsx! {
+                                        span {
+                                            class: "scurve-x-label tabular-nums",
+                                            style: "{x_style}",
+                                            "{x_lbl}"
+                                        }
+                                    }
+                                }
+                            }
+                            // Current-day floating readout pill next to curve marker
+                            div {
+                                class: "scurve-callout-pill tabular-nums",
+                                style: "{scurve_callout_style}",
+                                "{callout_label}"
+                            }
+                        }
+                        div { class: "scurve-footer tabular-nums",
+                            div { class: "scurve-stat",
+                                span { class: "scurve-stat-label", "Accrued" }
+                                span { class: "scurve-stat-val scurve-val-active", "MYR {cum_m:.2}M" }
+                            }
+                            div { class: "scurve-stat",
+                                span { class: "scurve-stat-label", "Remaining" }
+                                span { class: "scurve-stat-val", "MYR {rem_m:.2}M" }
+                            }
+                            div { class: "scurve-stat",
+                                span { class: "scurve-stat-label", "Total 5D Budget" }
+                                span { class: "scurve-stat-val", "MYR {total_m:.2}M" }
                             }
                         }
                     }

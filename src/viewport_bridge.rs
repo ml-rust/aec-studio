@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use aecr::coordination::{ClashStatus, DisciplineTag};
+use aecr::timeliner::ElementTimelineState;
 use aecr_ai::SpatialDiffSession;
 use aecr_arch::WallSpec;
 use aecr_pig::{
@@ -167,6 +168,12 @@ pub struct ViewportSnapshot {
     pub show_thermal_envelope: bool,
     /// Whether live 3D linked coordination geometry and clash intersection markers are active.
     pub show_clash_markers: bool,
+    /// Whether 4D TimeLiner construction-phase RGBA overrides are active.
+    pub show_timeliner_4d: bool,
+    /// Active 4D TimeLiner simulation day (`0.0..=project_duration_days`).
+    pub timeliner_day: f64,
+    /// Per-element 4D construction timeline states evaluated at [`Self::timeliner_day`].
+    pub timeliner_states: BTreeMap<ElementGuid, ElementTimelineState>,
     /// Currently selected / focused clash record identifier.
     pub selected_clash_id: Option<String>,
     /// Element A GUID of the currently focused clash, if any.
@@ -211,6 +218,12 @@ impl ViewportSnapshot {
     pub fn from_state(state: &AppState) -> Self {
         let clash_items = build_clash_snapshot_items(state);
         let active_clash = state.active_clash();
+        let show_timeliner_4d = state.shows_timeliner_4d();
+        let timeliner_states = if show_timeliner_4d {
+            state.evaluate_timeliner_frame().element_states
+        } else {
+            BTreeMap::new()
+        };
         Self {
             snapshot: state.bus.snapshot(),
             cadr_cache: state.cadr_cache.clone(),
@@ -229,6 +242,9 @@ impl ViewportSnapshot {
             show_electrical: state.show_electrical,
             show_thermal_envelope: state.show_thermal_envelope,
             show_clash_markers: state.shows_clash_markers(),
+            show_timeliner_4d,
+            timeliner_day: state.timeliner_day,
+            timeliner_states,
             selected_clash_id: active_clash.map(|c| c.id.clone()),
             active_clash_guid_a: active_clash.map(|c| c.guid_a.clone()),
             active_clash_guid_b: active_clash.map(|c| c.guid_b.clone()),
@@ -431,6 +447,8 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &AppState) {
             || guard.latest.show_electrical != state.show_electrical
             || guard.latest.show_thermal_envelope != state.show_thermal_envelope
             || guard.latest.show_clash_markers != state.shows_clash_markers()
+            || guard.latest.show_timeliner_4d != state.shows_timeliner_4d()
+            || (guard.latest.timeliner_day - state.timeliner_day).abs() > 1e-6
             || guard.latest.selected_clash_id != state.selected_clash_id
             || guard.latest.appearance_profile != state.appearance_profile
             || guard.latest.appearance_rules != state.appearance_rules
@@ -758,6 +776,9 @@ impl CachedCpuScene {
 const CLASH_ELEMENT_A_RGB: [f32; 3] = [0.94, 0.16, 0.22];
 const CLASH_ELEMENT_B_RGB: [f32; 3] = [0.04, 0.78, 0.94];
 const CLASH_DIM_ALPHA: f32 = 0.18;
+const TIMELINER_CONSTRUCTING_RGBA: [f32; 4] = [0.18, 0.78, 0.45, 0.95];
+const TIMELINER_DEMOLISHING_RGBA: [f32; 4] = [0.95, 0.38, 0.20, 0.92];
+const TIMELINER_GHOST_ALPHA: f32 = 0.10;
 
 fn node_category_tag(node: &aecr_pig::PigNode) -> &'static str {
     if let NodePayload::CustomJson(val) = &node.payload
@@ -836,6 +857,39 @@ fn resolve_instance_rgba(
                 ];
             }
         }
+    }
+
+    // 2a. 4D TimeLiner construction-phase overrides when StudioView::TimeLiner is active.
+    if snap.show_timeliner_4d {
+        let completed_rgb = match snap.theme {
+            ThemeMode::Dark => [0.66_f32, 0.71, 0.77],
+            ThemeMode::Light => [0.54_f32, 0.59, 0.66],
+        };
+        let ghost_rgb = match snap.theme {
+            ThemeMode::Dark => [0.55_f32, 0.65, 0.78],
+            ThemeMode::Light => [0.38_f32, 0.46, 0.56],
+        };
+        if let Some(node) = node_opt
+            && let Some(&timeline_state) = snap.timeliner_states.get(&node.guid)
+        {
+            return match timeline_state {
+                ElementTimelineState::Built => {
+                    [completed_rgb[0], completed_rgb[1], completed_rgb[2], 1.0]
+                }
+                ElementTimelineState::Constructing { .. } => TIMELINER_CONSTRUCTING_RGBA,
+                ElementTimelineState::Hidden => [
+                    ghost_rgb[0],
+                    ghost_rgb[1],
+                    ghost_rgb[2],
+                    TIMELINER_GHOST_ALPHA,
+                ],
+                ElementTimelineState::Demolishing { .. } => TIMELINER_DEMOLISHING_RGBA,
+                ElementTimelineState::Demolished => {
+                    [ghost_rgb[0], ghost_rgb[1], ghost_rgb[2], 0.06]
+                }
+            };
+        }
+        return [completed_rgb[0], completed_rgb[1], completed_rgb[2], 1.0];
     }
 
     // 2. Clash inspection mode or ClashXRay profile: highlight active pair, dim shells to ~18%.
@@ -3197,6 +3251,7 @@ fn rasterize_cpu_scene(
         }
         let use_legacy_xray_shells = default_xray_active
             && !snap.show_clash_markers
+            && !snap.show_timeliner_4d
             && snap.appearance_profile == AppearanceProfile::Default
             && snap.appearance_rules.is_empty();
         if use_legacy_xray_shells {
@@ -3265,7 +3320,22 @@ fn rasterize_cpu_scene(
             {
                 selected_edges.push((pa, pb));
             } else {
-                let edge_rgba = if xray_active {
+                let edge_rgba = if snap.show_timeliner_4d {
+                    let inst_alpha = instance_rgba.get(inst_idx).map_or(1.0, |c| c[3]);
+                    if inst_alpha <= 0.20 {
+                        match snap.theme {
+                            ThemeMode::Light => [71_u8, 85, 105, 72],
+                            ThemeMode::Dark => [148_u8, 184, 224, 78],
+                        }
+                    } else if inst_alpha < 0.999 {
+                        match snap.theme {
+                            ThemeMode::Light => [6_u8, 78, 44, 210],
+                            ThemeMode::Dark => [8_u8, 68, 38, 220],
+                        }
+                    } else {
+                        base_edge_rgba
+                    }
+                } else if xray_active {
                     match scene
                         .instance_xray_roles
                         .get(inst_idx)
@@ -9276,6 +9346,76 @@ mod tests {
         assert!(
             matched_count > 0,
             "expected column instances to receive custom AppearanceRule RGBA"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn timeliner_day_scrub_updates_4d_element_statuses_and_gpu_rgba() -> Result<(), AppError> {
+        use crate::state::StudioView;
+        use aecr::timeliner::ElementTimelineState;
+
+        let mut state = AppState::with_demo_scene()?;
+        state.set_studio_view(StudioView::TimeLiner);
+        state.set_timeliner_day(54.0);
+
+        let snap_mid = ViewportSnapshot::from_state(&state);
+        assert!(snap_mid.show_timeliner_4d);
+        let has_built = snap_mid
+            .timeliner_states
+            .values()
+            .any(|s| matches!(s, ElementTimelineState::Built));
+        let has_constructing = snap_mid
+            .timeliner_states
+            .values()
+            .any(|s| matches!(s, ElementTimelineState::Constructing { .. }));
+        let has_hidden = snap_mid
+            .timeliner_states
+            .values()
+            .any(|s| matches!(s, ElementTimelineState::Hidden));
+        assert!(has_built, "expected Built elements at Day 54");
+        assert!(has_constructing, "expected Constructing elements at Day 54");
+        assert!(
+            has_hidden,
+            "expected Hidden (Not Started) elements at Day 54"
+        );
+
+        let mesh_mid = super::build_unified_gpu_mesh(&snap_mid).ok_or_else(|| {
+            AppError::InvalidInput("timeliner mid build_unified_gpu_mesh returned None".to_owned())
+        })?;
+        let has_emerald = mesh_mid.instance_colors.iter().any(|c| {
+            (c[0] - 0.18).abs() < 1e-4
+                && (c[1] - 0.78).abs() < 1e-4
+                && (c[2] - 0.45).abs() < 1e-4
+                && (c[3] - 0.95).abs() < 1e-4
+        });
+        let has_ghost = mesh_mid
+            .instance_colors
+            .iter()
+            .any(|c| (c[3] - 0.10).abs() < 1e-4);
+        let has_solid = mesh_mid
+            .instance_colors
+            .iter()
+            .any(|c| (c[3] - 1.0).abs() < 1e-4);
+        assert!(
+            has_emerald,
+            "expected emerald constructing RGBA in GPU mesh"
+        );
+        assert!(has_ghost, "expected 0.10 ghost opacity RGBA in GPU mesh");
+        assert!(has_solid, "expected solid completed RGBA in GPU mesh");
+
+        // Scrub to Day 120: all structural elements Built, zero ghost/constructing remain.
+        state.set_timeliner_day(120.0);
+        let snap_end = ViewportSnapshot::from_state(&state);
+        let mesh_end = super::build_unified_gpu_mesh(&snap_end).ok_or_else(|| {
+            AppError::InvalidInput("timeliner end build_unified_gpu_mesh returned None".to_owned())
+        })?;
+        assert!(
+            mesh_end
+                .instance_colors
+                .iter()
+                .all(|c| (c[3] - 1.0).abs() < 1e-4),
+            "expected all instances opaque at project completion Day 120"
         );
         Ok(())
     }

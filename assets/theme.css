@@ -3436,3 +3436,348 @@
 .schedule-row-selected {
   background-color: var(--accent-soft);
 }
+
+/* 4D/5D Interactive TimeLiner Workspace */
+.timeliner-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gutter);
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  padding: var(--gutter);
+  overflow: hidden;
+}
+
+.timeliner-vp-card {
+  display: flex;
+  flex-direction: column;
+  flex: 1.05 1 0;
+  min-height: 280px;
+  overflow: hidden;
+}
+
+.timeliner-vp-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 220px;
+  display: flex;
+  overflow: hidden;
+}
+
+.timeliner-hud-pill {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 6;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-hud);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-primary);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.timeliner-legend {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 6;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-primary);
+  pointer-events: none;
+}
+
+.tl-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  display: inline-block;
+}
+
+.tl-dot-done {
+  background-color: #94a3b8;
+  border: 1px solid #64748b;
+}
+
+.tl-dot-active {
+  background-color: #2ec773;
+  border: 1px solid #15803d;
+}
+
+.tl-dot-ghost {
+  background-color: rgba(148, 163, 184, 0.22);
+  border: 1px dashed #64748b;
+}
+
+.timeliner-scrubber-bar {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background-color: var(--bg-subtle);
+}
+
+.timeliner-scrubber-btns {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+.timeliner-step-btn {
+  padding: 3px 9px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+
+.timeliner-slider-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  min-width: 120px;
+}
+
+.timeliner-slider-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+}
+
+.timeliner-slider-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  border-radius: 999px;
+  background-color: #2ec773;
+}
+
+.timeliner-slider-thumb {
+  position: absolute;
+  top: 50%;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background-color: #2ec773;
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  transform: translate(-50%, -50%);
+}
+
+.timeliner-slider {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.timeliner-day-readout {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.timeliner-bottom-grid {
+  display: grid;
+  grid-template-columns: 1.45fr 1fr;
+  gap: var(--gutter);
+  flex: 0.95 1 0;
+  min-height: 290px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.timeliner-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.timeliner-gantt-table th,
+.timeliner-gantt-table td {
+  padding: 5px 7px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.tl-row {
+  cursor: pointer;
+}
+
+.tl-row-active {
+  background-color: rgba(46, 199, 115, 0.10);
+}
+
+.tl-activity-name {
+  max-width: 175px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gantt-cell {
+  width: 150px;
+  min-width: 130px;
+}
+
+.gantt-track {
+  position: relative;
+  width: 100%;
+  height: 14px;
+  border-radius: 3px;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.gantt-bar {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  border-radius: 2px;
+}
+
+.gantt-bar-done {
+  background-color: #64748b;
+}
+
+.gantt-bar-active {
+  background-color: #2ec773;
+}
+
+.gantt-bar-crit {
+  background-color: rgba(240, 41, 56, 0.65);
+}
+
+.gantt-bar-pending {
+  background-color: rgba(59, 130, 246, 0.50);
+}
+
+.gantt-cursor {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background-color: #f02938;
+  z-index: 3;
+}
+
+.scurve-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 6px 10px 8px 10px;
+  gap: 6px;
+}
+
+.scurve-chart-stage {
+  position: relative;
+  width: 100%;
+  flex: 1 1 auto;
+  min-height: 175px;
+}
+
+.scurve-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.scurve-y-label {
+  position: absolute;
+  left: 2px;
+  width: 44px;
+  text-align: right;
+  transform: translateY(-50%);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.scurve-x-label {
+  position: absolute;
+  bottom: 4px;
+  transform: translateX(-50%);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.scurve-callout-pill {
+  position: absolute;
+  z-index: 4;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background-color: var(--bg-card);
+  border: 1px solid #f02938;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #f02938;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.scurve-footer {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.scurve-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.scurve-stat-label {
+  font-size: 9.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.scurve-stat-val {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.scurve-val-active {
+  color: #2ec773;
+}
