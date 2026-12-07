@@ -185,6 +185,14 @@ pub fn Sidebar() -> Element {
                         div { class: "rail-section",
                             div { class: "rail-section-label", "SCHEDULES" }
                             button {
+                                class: nav_item_class(active_view == StudioView::Schedule),
+                                onclick: move |_| select_view(StudioView::Schedule),
+                                span { class: "nav-item-main",
+                                    IconTable {}
+                                    span { "Element Schedule" }
+                                }
+                            }
+                            button {
                                 class: nav_item_class(active_view == StudioView::CostBoq5D),
                                 onclick: move |_| select_view(StudioView::CostBoq5D),
                                 span { class: "nav-item-main",

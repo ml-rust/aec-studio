@@ -24,7 +24,7 @@ use crate::components::header::Header;
 use crate::components::inspector::Inspector;
 use crate::components::model_views::{
     AiDiffView, ClashCoordView, CodeAuditView, CommandLogView, CostBoq5DView, PlanSheet2DView,
-    PlanViewportPane, SyncCdeView,
+    PlanViewportPane, ScheduleView, SyncCdeView,
 };
 use crate::components::sidebar::Sidebar;
 use crate::components::status_bar::StatusBar;
@@ -497,6 +497,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                             }
                             StudioView::PlanSheet2D => rsx! { PlanSheet2DView {} },
                             StudioView::CostBoq5D => rsx! { CostBoq5DView {} },
+                            StudioView::Schedule => rsx! { ScheduleView {} },
                             StudioView::CodeAudit => rsx! { CodeAuditView {} },
                             StudioView::AiDiff => rsx! { AiDiffView {} },
                             StudioView::SyncCde => rsx! { SyncCdeView {} },

@@ -354,8 +354,10 @@ impl AppState {
                 | AuthoringTool::Pin
         ) {
             self.selected.clear();
+            self.selected_ids.clear();
             self.recompute_overlay_states();
         }
+        self.typed_dim.active = false;
         self.status_message = format!("Authoring tool: {}", tool.label());
         self.bump_overlay_revision_pub();
     }
@@ -365,6 +367,8 @@ impl AppState {
         self.authoring.pending_start = None;
         self.authoring.preview_cursor = None;
         self.authoring.active_tool = AuthoringTool::Select;
+        self.typed_dim.active = false;
+        self.text_input_focused = false;
         self.status_message = "Authoring tool cancelled (Select)".to_owned();
         self.bump_overlay_revision_pub();
     }

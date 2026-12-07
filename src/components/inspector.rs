@@ -5,7 +5,7 @@
 //! - When `active_tool == AuthoringTool::Select`, displays selected element header and
 //!   `Properties | Results | Meta` tabs.
 
-use aecr_pig::{FamilyParamValue, NodeId, NodePayload, SnapKind};
+use aecr_pig::{FamilyParamValue, NodeId, NodePayload, PigNode, SnapKind};
 use aecr_view::SectionBox;
 use dioxus_native::prelude::*;
 
@@ -34,6 +34,7 @@ pub fn Inspector() -> Element {
         active_tool,
         active_tab,
         selected_node,
+        selected_nodes,
         has_selection,
         load_case,
         pending_start,
@@ -51,10 +52,22 @@ pub fn Inspector() -> Element {
         let node = app
             .primary_selected()
             .and_then(|id| app.bus.graph().get(id).cloned());
+        let multi_nodes: Vec<PigNode> = if !app.selected_ids.is_empty() {
+            app.selected_ids
+                .iter()
+                .filter_map(|id| app.bus.graph().get(*id).cloned())
+                .collect()
+        } else {
+            app.selected
+                .iter()
+                .filter_map(|id| app.bus.graph().get(*id).cloned())
+                .collect()
+        };
         (
             app.authoring.active_tool,
             app.inspector_tab,
             node,
+            multi_nodes,
             !app.selected.is_empty(),
             app.active_load_case.clone(),
             app.authoring.pending_start,
@@ -493,6 +506,13 @@ pub fn Inspector() -> Element {
         }
     };
 
+    let is_multi_select = selected_nodes.len() > 1;
+    let (shared_category, shared_level) = if is_multi_select {
+        summarize_multi_selection(&selected_nodes)
+    } else {
+        (String::new(), String::new())
+    };
+
     let (elem_title, elem_sub, header_badge) = if show_mep_systems {
         (
             "Meridian MEP Systems".to_owned(),
@@ -516,6 +536,12 @@ pub fn Inspector() -> Element {
             "Meridian Thermal".to_owned(),
             "OTTV · RTTV · ASHRAE RTS · 3-Storey".to_owned(),
             Some("MEPR 0.2".to_owned()),
+        )
+    } else if is_multi_select {
+        (
+            format!("MULTI-SELECTION ({} elements)", selected_nodes.len()),
+            format!("{shared_category} · {shared_level}"),
+            Some(format!("{} sel", selected_nodes.len())),
         )
     } else {
         match &selected_node {
@@ -579,7 +605,77 @@ pub fn Inspector() -> Element {
                             && !show_civil_site
                             && !show_electrical
                             && !show_thermal_envelope;
-                        if let Some(node) = selected_node.clone() {
+                        if is_multi_select {
+                            let count = selected_nodes.len();
+                            let preview_names: Vec<(u64, String)> = selected_nodes
+                                .iter()
+                                .take(6)
+                                .map(|n| (n.id.get(), n.name.clone()))
+                                .collect();
+                            let extra_count = count.saturating_sub(preview_names.len());
+                            rsx! {
+                                div { class: "section-subtitle", "MULTI-SELECTION ({count} elements)" }
+                                div { class: "form-grid form-grid-spec",
+                                    span { class: "field-label", "Category" }
+                                    span { class: "field-value-mono", "{shared_category}" }
+                                    span { class: "field-label", "Level" }
+                                    span { class: "field-value-mono", "{shared_level}" }
+                                    span { class: "field-label", "Count" }
+                                    span { class: "field-value-mono tabular-nums", "{count} element(s)" }
+                                }
+                                div { class: "section-subtitle", "Batch Actions" }
+                                div { class: "multi-select-actions",
+                                    button {
+                                        class: "btn btn-block",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            if let Err(err) = app.copy_selected_to_clipboard() {
+                                                app.status_message = format!("Copy error: {err}");
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Copy Selected"
+                                    }
+                                    button {
+                                        class: "btn btn-block",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            if let Err(err) = app.shift_selected_level_z(3.6) {
+                                                app.status_message = format!("Shift level error: {err}");
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Shift Level (+3.6 m)"
+                                    }
+                                    button {
+                                        class: "btn btn-danger btn-block",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            if let Err(err) = app.delete_selected() {
+                                                app.status_message = format!("Delete error: {err}");
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        IconTrash {}
+                                        span { "Delete Selected" }
+                                    }
+                                }
+                                div { class: "section-subtitle", "Selected Elements" }
+                                div { class: "multi-select-list",
+                                    for (nid, name) in preview_names {
+                                        div {
+                                            key: "ms-{nid}",
+                                            class: "multi-select-row",
+                                            span { class: "truncate", "{name}" }
+                                            span { class: "field-value-mono tabular-nums", "#{nid}" }
+                                        }
+                                    }
+                                    if extra_count > 0 {
+                                        div { class: "empty-hint", "+{extra_count} more element(s)" }
+                                    }
+                                }
+                            }
+                        } else if let Some(node) = selected_node.clone() {
                             let specs =
                                 structural_specs_for(&node.name, &node.payload, show_rebar_cages);
                             let rebar_schedule = if show_rebar_cages {
@@ -1917,4 +2013,65 @@ fn PayloadEditor(node_id: NodeId, payload: NodePayload) -> Element {
         }
         _ => rsx! {},
     }
+}
+
+fn summarize_multi_selection(nodes: &[PigNode]) -> (String, String) {
+    let mut categories = std::collections::BTreeSet::new();
+    let mut levels = std::collections::BTreeSet::new();
+    for node in nodes {
+        let lower = node.name.to_ascii_lowercase();
+        let cat = if lower.contains("beam") {
+            "Structural Framing"
+        } else if lower.contains("col") {
+            "Structural Columns"
+        } else if lower.contains("slab") {
+            "Structural Floors"
+        } else if lower.contains("wall") {
+            "Structural Walls"
+        } else {
+            "Parametric Elements"
+        };
+        categories.insert(cat);
+
+        let z_m = match &node.payload {
+            NodePayload::BoxSolid { origin, .. } | NodePayload::CylinderSolid { origin, .. } => {
+                Some(origin[2])
+            }
+            NodePayload::CustomJson(val) => val
+                .get("origin")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|arr| arr.get(2))
+                .and_then(serde_json::Value::as_f64),
+            _ => None,
+        };
+        let level_label = match z_m {
+            Some(z) if z < 1.8 => "Level 01 (0.0 m)",
+            Some(z) if z < 5.4 => "Level 02 (+3.6 m)",
+            Some(z) if z < 9.0 => "Level 03 (+7.2 m)",
+            Some(_) => "Roof (+10.8 m)",
+            None => "Project Datum",
+        };
+        levels.insert(level_label);
+    }
+    let cat_summary = if categories.len() == 1 {
+        categories
+            .iter()
+            .next()
+            .copied()
+            .unwrap_or("Mixed Categories")
+            .to_owned()
+    } else {
+        format!("Mixed ({} categories)", categories.len())
+    };
+    let level_summary = if levels.len() == 1 {
+        levels
+            .iter()
+            .next()
+            .copied()
+            .unwrap_or("Multiple Levels")
+            .to_owned()
+    } else {
+        format!("Multiple ({} levels)", levels.len())
+    };
+    (cat_summary, level_summary)
 }

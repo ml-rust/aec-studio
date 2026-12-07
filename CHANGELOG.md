@@ -9,6 +9,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `authoring`: add `Shift+Click` multi-select with batch `MULTI-SELECTION` Inspector actions (`Copy Selected`, `Shift Level (+3.6 m)`, `Delete Selected`), `Ctrl+C`/`Ctrl+V` atomic offset copy-paste, and mid-command typed dimensions (`Length` / `Angle`) for parametric walls, beams, and columns.
+- `schedule`: add live two-way editable `ScheduleView` (`studio-schedule.png`) committing inline name, width, and depth edits directly through `CommandBus` with instant 3D/2D/Merkle updates.
 - `viewport`: add `Orbit | Walk | Fly` navigation modes (`WASD`/`Q`/`E` + look-around drag with eye-height lock at `level + 1.65 m` in `Walk` mode), `AppearanceProfile` per-instance RGBA overrides (`Default`, `ByDiscipline`, `ByLevel`, `ByStructuralRole`, `ClashXRay`) shared across CPU and GPU pipelines, and 3D point-to-point `Measure` tool (`M` shortcut, `ΔX`/`ΔY`/`ΔZ`/`L` readout).
 
 ### Changed

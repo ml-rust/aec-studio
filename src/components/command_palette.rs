@@ -71,6 +71,8 @@ enum PaletteAction {
     Navigate(StudioView),
     Undo,
     Redo,
+    CopySelected,
+    PasteSelected,
     FitView,
     SetNavigationMode(NavigationMode),
     SetAppearanceProfile(AppearanceProfile),
@@ -163,6 +165,14 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         action: PaletteAction::Navigate(StudioView::CostBoq5D),
     },
     PaletteEntry {
+        id: "nav-schedule",
+        category: PaletteCategory::Navigation,
+        label: "Element Schedule (Two-Way)",
+        shortcut: None,
+        icon: PaletteIcon::Table,
+        action: PaletteAction::Navigate(StudioView::Schedule),
+    },
+    PaletteEntry {
         id: "nav-code-audit",
         category: PaletteCategory::Navigation,
         label: "Code Audit & Physics",
@@ -209,6 +219,22 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         shortcut: Some("Ctrl+Y"),
         icon: PaletteIcon::Redo,
         action: PaletteAction::Redo,
+    },
+    PaletteEntry {
+        id: "act-copy-selected",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Copy Selected",
+        shortcut: Some("Ctrl+C"),
+        icon: PaletteIcon::Layers,
+        action: PaletteAction::CopySelected,
+    },
+    PaletteEntry {
+        id: "act-paste-selected",
+        category: PaletteCategory::AuthoringAndView,
+        label: "Paste Selected",
+        shortcut: Some("Ctrl+V"),
+        icon: PaletteIcon::Layers,
+        action: PaletteAction::PasteSelected,
     },
     PaletteEntry {
         id: "act-fit-view",
@@ -629,6 +655,16 @@ fn execute_palette_action(app: &mut AppState, action: PaletteAction) {
         PaletteAction::ToggleSectionBox => {
             app.toggle_section_box();
         }
+        PaletteAction::CopySelected => {
+            if let Err(err) = app.copy_selected_to_clipboard() {
+                app.status_message = format!("Copy error: {err}");
+            }
+        }
+        PaletteAction::PasteSelected => {
+            if let Err(err) = app.paste_clipboard_offset(1.0, 0.0, 0.0) {
+                app.status_message = format!("Paste error: {err}");
+            }
+        }
         PaletteAction::ToggleTheme => {
             app.toggle_theme();
         }
@@ -738,7 +774,14 @@ mod tests {
 
     #[test]
     fn palette_entries_cover_all_commands() {
-        assert_eq!(PALETTE_ENTRIES.len(), 34);
+        assert_eq!(PALETTE_ENTRIES.len(), 37);
+        assert!(PALETTE_ENTRIES.iter().any(|e| e.label == "Copy Selected"));
+        assert!(PALETTE_ENTRIES.iter().any(|e| e.label == "Paste Selected"));
+        assert!(
+            PALETTE_ENTRIES
+                .iter()
+                .any(|e| e.label == "Element Schedule (Two-Way)")
+        );
         assert!(
             PALETTE_ENTRIES
                 .iter()

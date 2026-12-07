@@ -67,6 +67,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         navigation_mode,
         appearance_profile,
         measure,
+        typed_dim,
         theme,
         viewport_size,
     ) = {
@@ -88,6 +89,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
             app.navigation_mode,
             app.appearance_profile,
             app.measure,
+            app.typed_dim.clone(),
             app.theme,
             app.viewport_size,
         )
@@ -334,7 +336,9 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                                 app.status_message = format!("Measure error: {err}");
                             }
                         } else if app.authoring.active_tool == AuthoringTool::Select {
-                            if let Err(err) = app.pick_at(coords.x, coords.y) {
+                            let shift = evt.modifiers().shift();
+                            if let Err(err) = app.pick_at_with_modifiers(coords.x, coords.y, shift)
+                            {
                                 app.status_message = format!("Pick error: {err}");
                             }
                         } else if let Err(err) = app.handle_viewport_pixel_click(coords.x, coords.y) {
@@ -486,6 +490,79 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                                     "{ghost_span_label} · {ghost_label}"
                                 }
                             }
+                        }
+                    }
+                }
+
+                // Compact live typed dimension input pill (shown only when typed_dim.active)
+                if !compact && typed_dim.active {
+                    div { class: "typed-dim-pill",
+                        span { class: "typed-dim-label", "L (mm)" }
+                        input {
+                            class: "typed-dim-input tabular-nums",
+                            r#type: "text",
+                            value: "{typed_dim.length_mm}",
+                            onfocusin: move |_| state.write().set_text_input_focused(true),
+                            onfocusout: move |_| state.write().set_text_input_focused(false),
+                            oninput: move |evt| {
+                                state.write().typed_dim.length_mm = evt.value();
+                            },
+                            onkeydown: move |evt| {
+                                match evt.key() {
+                                    Key::Named(NamedKey::Enter) => {
+                                        let mut app = state.write();
+                                        if let Err(err) = app.apply_typed_dimension() {
+                                            app.status_message = format!("Dimension error: {err}");
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    }
+                                    Key::Named(NamedKey::Escape) => {
+                                        let mut app = state.write();
+                                        app.typed_dim.active = false;
+                                        app.set_text_input_focused(false);
+                                    }
+                                    _ => {}
+                                }
+                            },
+                        }
+                        span { class: "typed-dim-label", "∠ (°)" }
+                        input {
+                            class: "typed-dim-input typed-dim-angle tabular-nums",
+                            r#type: "text",
+                            value: "{typed_dim.angle_deg}",
+                            onfocusin: move |_| state.write().set_text_input_focused(true),
+                            onfocusout: move |_| state.write().set_text_input_focused(false),
+                            oninput: move |evt| {
+                                state.write().typed_dim.angle_deg = evt.value();
+                            },
+                            onkeydown: move |evt| {
+                                match evt.key() {
+                                    Key::Named(NamedKey::Enter) => {
+                                        let mut app = state.write();
+                                        if let Err(err) = app.apply_typed_dimension() {
+                                            app.status_message = format!("Dimension error: {err}");
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    }
+                                    Key::Named(NamedKey::Escape) => {
+                                        let mut app = state.write();
+                                        app.typed_dim.active = false;
+                                        app.set_text_input_focused(false);
+                                    }
+                                    _ => {}
+                                }
+                            },
+                        }
+                        button {
+                            class: "btn btn-active typed-dim-apply",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                if let Err(err) = app.apply_typed_dimension() {
+                                    app.status_message = format!("Dimension error: {err}");
+                                }
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Apply"
                         }
                     }
                 }

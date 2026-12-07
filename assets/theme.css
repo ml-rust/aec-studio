@@ -3336,3 +3336,103 @@
 .clash-pair-b {
   background-color: #0ac7f0;
 }
+
+/* Multi-Select Batch Actions Panel */
+.multi-select-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.multi-select-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.multi-select-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  font-size: 11px;
+  color: var(--text-primary);
+}
+
+/* Mid-Command Typed Dimension Input Pill */
+.typed-dim-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 46px;
+  transform: translateX(-50%);
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg-card);
+  border: 1px solid var(--accent);
+  box-shadow: var(--shadow-hud);
+}
+
+.typed-dim-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.typed-dim-input {
+  width: 68px;
+  padding: 3px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-subtle);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.typed-dim-angle {
+  width: 50px;
+}
+
+.typed-dim-apply {
+  padding: 3px 8px;
+  font-size: 10.5px;
+}
+
+/* Two-Way Editable Element Schedule */
+.schedule-table-card {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.schedule-cell-input {
+  width: 100%;
+  min-width: 120px;
+  padding: 3px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-subtle);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+}
+
+.schedule-num-input {
+  min-width: 64px;
+  max-width: 82px;
+  text-align: right;
+  font-family: var(--font-mono);
+}
+
+.schedule-row-selected {
+  background-color: var(--accent-soft);
+}

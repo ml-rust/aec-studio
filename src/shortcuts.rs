@@ -27,6 +27,10 @@ pub enum ShortcutAction {
     ClearSelection,
     /// Delete the currently selected PIG elements (`Delete` or `Backspace`).
     DeleteSelected,
+    /// Copy the currently selected PIG elements to the internal clipboard (`Ctrl/Cmd+C`).
+    CopySelected,
+    /// Paste clipboard PIG elements with a deterministic spatial offset (`Ctrl/Cmd+V`).
+    PasteSelected,
     /// Open an `.aecr` project store via native OS file dialog (`Ctrl/Cmd+O`).
     OpenProject,
     /// Save the active project store (`Ctrl/Cmd+S`).
@@ -102,6 +106,8 @@ pub fn match_shortcut(chord: &KeyChord) -> Option<ShortcutAction> {
     if chord.primary_mod {
         return match (chord.key.as_str(), chord.shift) {
             ("k", false) => Some(ShortcutAction::ToggleCommandPalette),
+            ("c", false) => Some(ShortcutAction::CopySelected),
+            ("v", false) => Some(ShortcutAction::PasteSelected),
             ("o", false) => Some(ShortcutAction::OpenProject),
             ("s", false) => Some(ShortcutAction::SaveProject),
             ("s", true) => Some(ShortcutAction::SaveProjectAs),
@@ -263,6 +269,22 @@ mod tests {
                 "key '{key}' must be ignored when text input is focused"
             );
         }
+        assert_eq!(
+            match_shortcut(&KeyChord::new(true, false, false, "c")),
+            Some(ShortcutAction::CopySelected)
+        );
+        assert_eq!(
+            match_shortcut(&KeyChord::new(true, false, false, "v")),
+            Some(ShortcutAction::PasteSelected)
+        );
+        assert_eq!(
+            match_shortcut_for_focus(&KeyChord::new(true, false, false, "c"), true),
+            None
+        );
+        assert_eq!(
+            match_shortcut_for_focus(&KeyChord::new(true, false, false, "v"), true),
+            None
+        );
         assert_eq!(
             match_shortcut_for_focus(&KeyChord::new(true, false, false, "z"), true),
             None

@@ -107,10 +107,10 @@ impl ScreenshotSpec {
 }
 
 /// Returns the two-part 18-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
-/// themes at `1440 x 900` (`36 PNGs` total).
+/// themes at `1440 x 900` (`38 PNGs` total).
 #[must_use]
 pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
-    let mut shots = Vec::with_capacity(36);
+    let mut shots = Vec::with_capacity(38);
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
         // Part 1 (Hero — 6 shots)
         let mut beam = ScreenshotSpec::new(
@@ -157,6 +157,16 @@ pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
         );
         boq.browser_tab = BrowserTab::Views;
         shots.push(boq);
+
+        let mut schedule = ScreenshotSpec::new(
+            "studio-schedule",
+            StudioView::Schedule,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        schedule.browser_tab = BrowserTab::Views;
+        shots.push(schedule);
 
         let mut clash = ScreenshotSpec::new(
             "studio-clash-coord",
@@ -477,22 +487,23 @@ mod tests {
     #[test]
     fn default_studio_shots_covers_eighteen_views_in_both_themes() {
         let shots = default_studio_shots();
-        assert_eq!(shots.len(), 36);
+        assert_eq!(shots.len(), 38);
         let dark_count = shots.iter().filter(|s| s.theme == ThemeMode::Dark).count();
         let light_count = shots.iter().filter(|s| s.theme == ThemeMode::Light).count();
-        assert_eq!(dark_count, 18);
-        assert_eq!(light_count, 18);
+        assert_eq!(dark_count, 19);
+        assert_eq!(light_count, 19);
 
         let dark_slugs: HashSet<&str> = shots
             .iter()
             .filter(|s| s.theme == ThemeMode::Dark)
             .map(|s| s.slug)
             .collect();
-        assert_eq!(dark_slugs.len(), 18);
+        assert_eq!(dark_slugs.len(), 19);
         assert!(dark_slugs.contains("studio-authoring-beam"));
         assert!(dark_slugs.contains("studio-fea-results"));
         assert!(dark_slugs.contains("studio-2d-sheet"));
         assert!(dark_slugs.contains("studio-5d-boq-bbs"));
+        assert!(dark_slugs.contains("studio-schedule"));
         assert!(dark_slugs.contains("studio-clash-coord"));
         assert!(dark_slugs.contains("studio-spatial-diff"));
         assert!(dark_slugs.contains("studio-multiview-split"));

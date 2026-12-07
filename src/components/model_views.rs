@@ -27,7 +27,7 @@ use crate::io::{
     export_boq_xlsx, export_dossier_pdf, export_saf_file, export_sheet_file, export_sld_svg_file,
     export_with_dialog_status, is_sheet_mono_text, pavilion_duct_summary,
 };
-use crate::state::{AppState, ThemeMode, resolve_active_plan_level};
+use crate::state::{AppState, ScheduleField, StudioView, ThemeMode, resolve_active_plan_level};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 use crate::virtual_table::{VirtualRowBuffer, VirtualTableWindow, compute_virtual_slice};
 
@@ -3168,6 +3168,401 @@ fn format_grid_level(pt: [f64; 3]) -> String {
         "Roof"
     };
     format!("Grid {gx}-{gy} · {lvl}")
+}
+
+#[derive(Debug, Clone)]
+struct ScheduleRow {
+    id: NodeId,
+    category: &'static str,
+    level: &'static str,
+    name: String,
+    width_mm: Option<i64>,
+    depth_mm: Option<i64>,
+    length_m: f64,
+    short_hash: String,
+    selected: bool,
+}
+
+fn collect_schedule_rows(app: &AppState) -> Vec<ScheduleRow> {
+    let mut rows = Vec::new();
+    for node in app.bus.graph().nodes().values() {
+        let (width_mm, depth_mm, length_m, z_m) = match &node.payload {
+            NodePayload::BoxSolid { origin, size } => {
+                if size[2] > size[0].max(size[1]) {
+                    (
+                        Some((size[0] * 1000.0).round() as i64),
+                        Some((size[1] * 1000.0).round() as i64),
+                        size[2],
+                        origin[2],
+                    )
+                } else if size[0] >= size[1] {
+                    (
+                        Some((size[1] * 1000.0).round() as i64),
+                        Some((size[2] * 1000.0).round() as i64),
+                        size[0],
+                        origin[2],
+                    )
+                } else {
+                    (
+                        Some((size[0] * 1000.0).round() as i64),
+                        Some((size[2] * 1000.0).round() as i64),
+                        size[1],
+                        origin[2],
+                    )
+                }
+            }
+            NodePayload::CylinderSolid {
+                origin,
+                radius,
+                height,
+                ..
+            } => (
+                Some((radius * 2000.0).round() as i64),
+                Some((height * 1000.0).round() as i64),
+                *height,
+                origin[2],
+            ),
+            NodePayload::CustomJson(val) => {
+                let dims = val
+                    .get("dimensions_m")
+                    .and_then(serde_json::Value::as_array);
+                let orig_z = val
+                    .get("origin")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|a| a.get(2))
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0);
+                let (w, d, l) = if let Some(d_arr) = dims
+                    && d_arr.len() >= 3
+                {
+                    let dx = d_arr[0].as_f64().unwrap_or(0.3);
+                    let dy = d_arr[1].as_f64().unwrap_or(0.3);
+                    let dz = d_arr[2].as_f64().unwrap_or(0.3);
+                    (
+                        Some((dx * 1000.0).round() as i64),
+                        Some((dz * 1000.0).round() as i64),
+                        dx.max(dy),
+                    )
+                } else {
+                    (None, None, 0.0)
+                };
+                (w, d, l, orig_z)
+            }
+            _ => continue,
+        };
+
+        let lower = node.name.to_ascii_lowercase();
+        let category = if lower.contains("beam") {
+            "Beam"
+        } else if lower.contains("col") {
+            "Column"
+        } else if lower.contains("slab") {
+            "Slab"
+        } else if lower.contains("wall") {
+            "Wall"
+        } else {
+            "Element"
+        };
+        let level = if z_m < 1.8 {
+            "Level 01"
+        } else if z_m < 5.4 {
+            "Level 02"
+        } else if z_m < 9.0 {
+            "Level 03"
+        } else {
+            "Roof"
+        };
+        let short_hash: String = node.content_hash.to_hex().chars().take(8).collect();
+        rows.push(ScheduleRow {
+            id: node.id,
+            category,
+            level,
+            name: node.name.clone(),
+            width_mm,
+            depth_mm,
+            length_m,
+            short_hash,
+            selected: app.selected.contains(&node.id),
+        });
+    }
+    rows
+}
+
+/// Full-canvas live two-way editable Element Schedule synchronized with the PIG graph.
+#[component]
+pub fn ScheduleView() -> Element {
+    let mut state = use_context::<Signal<AppState>>();
+    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let mut filter_query = use_signal(String::new);
+
+    let (rows, rev, root_hash_short, can_undo, can_redo) = {
+        let app = state.read();
+        let rows = collect_schedule_rows(&app);
+        let rev = app.bus.graph().revision().get();
+        let root_hash_short: String = app
+            .bus
+            .graph()
+            .root_hash()
+            .to_hex()
+            .chars()
+            .take(12)
+            .collect();
+        (
+            rows,
+            rev,
+            root_hash_short,
+            app.bus.can_undo(),
+            app.bus.can_redo(),
+        )
+    };
+
+    let query = filter_query.read().clone();
+    let needle = query.trim().to_ascii_lowercase();
+    let total_count = rows.len();
+    let structural_count = rows
+        .iter()
+        .filter(|r| matches!(r.category, "Beam" | "Column" | "Wall"))
+        .count();
+    let filtered_rows: Vec<ScheduleRow> = if needle.is_empty() {
+        rows
+    } else {
+        rows.into_iter()
+            .filter(|r| {
+                r.name.to_ascii_lowercase().contains(&needle)
+                    || r.category.to_ascii_lowercase().contains(&needle)
+                    || r.level.to_ascii_lowercase().contains(&needle)
+                    || r.id.get().to_string().contains(&needle)
+            })
+            .collect()
+    };
+    let shown_count = filtered_rows.len();
+    let count_badge = if needle.is_empty() {
+        format!("{total_count} elements")
+    } else {
+        format!("{shown_count} / {total_count} elements")
+    };
+
+    rsx! {
+        div { class: "studio-view-canvas",
+            div { class: "view-header-bar",
+                div { class: "view-title-block",
+                    h2 { class: "view-title", "Element Schedule" }
+                    span { class: "view-subtitle",
+                        "Live two-way BIM schedule synchronized with PIG graph, 3D model, 2D plan, and Merkle hash"
+                    }
+                }
+                div { class: "view-actions",
+                    button {
+                        class: "btn",
+                        disabled: !can_undo,
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            if let Err(err) = app.undo() {
+                                app.status_message = format!("Undo error: {err}");
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        IconUndo {}
+                        span { "Undo" }
+                    }
+                    button {
+                        class: "btn",
+                        disabled: !can_redo,
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            if let Err(err) = app.redo() {
+                                app.status_message = format!("Redo error: {err}");
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        IconRedo {}
+                        span { "Redo" }
+                    }
+                    button {
+                        class: "btn btn-active",
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            app.set_studio_view(StudioView::Model3D);
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "Inspect in 3D"
+                    }
+                }
+            }
+
+            div { class: "kpi-grid kpi-grid-4",
+                div { class: "kpi-card",
+                    span { class: "kpi-label", "Scheduled Elements" }
+                    span { class: "kpi-value tabular-nums", "{total_count}" }
+                    span { class: "kpi-meta", "Live PIG geometric solids" }
+                }
+                div { class: "kpi-card",
+                    span { class: "kpi-label", "Structural Members" }
+                    span { class: "kpi-value tabular-nums", "{structural_count}" }
+                    span { class: "kpi-meta", "Columns, beams & shear walls" }
+                }
+                div { class: "kpi-card",
+                    span { class: "kpi-label", "Active Revision" }
+                    span { class: "kpi-value tabular-nums", "Rev {rev}" }
+                    span { class: "kpi-meta", "CommandBus atomic commits" }
+                }
+                div { class: "kpi-card",
+                    span { class: "kpi-label", "Merkle Root" }
+                    span { class: "kpi-value kpi-value-accent tabular-nums", "{root_hash_short}" }
+                    span { class: "kpi-meta", "Deterministic graph hash" }
+                }
+            }
+
+            div { class: "studio-card table-card schedule-table-card",
+                div { class: "card-header",
+                    span { class: "card-title", "Two-Way Editable Element Schedule" }
+                    div { class: "boq-filter-controls",
+                        div { class: "boq-search-wrap",
+                            input {
+                                class: "boq-search-input",
+                                r#type: "text",
+                                placeholder: "Filter mark, category, or level...",
+                                value: "{query}",
+                                onfocusin: move |_| state.write().set_text_input_focused(true),
+                                onfocusout: move |_| state.write().set_text_input_focused(false),
+                                oninput: move |evt| {
+                                    filter_query.set(evt.value());
+                                },
+                            }
+                            if query.is_empty() {
+                                span { class: "boq-search-placeholder", "Filter mark, category, or level..." }
+                            }
+                        }
+                        if !query.is_empty() {
+                            button {
+                                class: "btn boq-clear-btn",
+                                onclick: move |_| filter_query.set(String::new()),
+                                "Clear"
+                            }
+                        }
+                        span { class: "pill-badge badge-muted tabular-nums", "{count_badge}" }
+                    }
+                }
+                div { class: "card-scroll",
+                    table { class: "studio-table schedule-table",
+                        thead {
+                            tr {
+                                th { "#" }
+                                th { "Category" }
+                                th { "Level" }
+                                th { "Label / Mark (Editable)" }
+                                th { class: "num-col", "Width (mm)" }
+                                th { class: "num-col", "Depth (mm)" }
+                                th { class: "num-col", "Length (m)" }
+                                th { "Merkle" }
+                            }
+                        }
+                        tbody {
+                            for row in filtered_rows.into_iter().take(48) {
+                                {
+                                    let nid = row.id;
+                                    let row_cls = if row.selected { "schedule-row-selected" } else { "" };
+                                    let width_str = row.width_mm.map(|v| v.to_string()).unwrap_or_else(|| "-".to_owned());
+                                    let depth_str = row.depth_mm.map(|v| v.to_string()).unwrap_or_else(|| "-".to_owned());
+                                    let has_width = row.width_mm.is_some();
+                                    let has_depth = row.depth_mm.is_some();
+                                    rsx! {
+                                        tr {
+                                            key: "sched-{nid.get()}",
+                                            class: "{row_cls}",
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                app.select_single_node(nid);
+                                                sync_bridge(&bridge.read(), &app);
+                                            },
+                                            td { class: "tabular-nums", "#{nid.get()}" }
+                                            td {
+                                                span { class: "pill-badge badge-muted", "{row.category}" }
+                                            }
+                                            td { "{row.level}" }
+                                            td {
+                                                input {
+                                                    class: "schedule-cell-input",
+                                                    r#type: "text",
+                                                    value: "{row.name}",
+                                                    onfocusin: move |_| state.write().set_text_input_focused(true),
+                                                    onfocusout: move |_| state.write().set_text_input_focused(false),
+                                                    onchange: move |evt| {
+                                                        let val = evt.value();
+                                                        let mut app = state.write();
+                                                        if let Err(err) = app.update_schedule_element_field(
+                                                            nid,
+                                                            ScheduleField::Name,
+                                                            &val,
+                                                        ) {
+                                                            app.status_message = format!("Schedule edit error: {err}");
+                                                        }
+                                                        sync_bridge(&bridge.read(), &app);
+                                                    },
+                                                }
+                                            }
+                                            td { class: "num-col",
+                                                if has_width {
+                                                    input {
+                                                        class: "schedule-cell-input schedule-num-input tabular-nums",
+                                                        r#type: "text",
+                                                        value: "{width_str}",
+                                                        onfocusin: move |_| state.write().set_text_input_focused(true),
+                                                        onfocusout: move |_| state.write().set_text_input_focused(false),
+                                                        onchange: move |evt| {
+                                                            let val = evt.value();
+                                                            let mut app = state.write();
+                                                            if let Err(err) = app.update_schedule_element_field(
+                                                                nid,
+                                                                ScheduleField::SectionWidthMm,
+                                                                &val,
+                                                            ) {
+                                                                app.status_message = format!("Schedule edit error: {err}");
+                                                            }
+                                                            sync_bridge(&bridge.read(), &app);
+                                                        },
+                                                    }
+                                                } else {
+                                                    span { class: "field-value-mono", "-" }
+                                                }
+                                            }
+                                            td { class: "num-col",
+                                                if has_depth {
+                                                    input {
+                                                        class: "schedule-cell-input schedule-num-input tabular-nums",
+                                                        r#type: "text",
+                                                        value: "{depth_str}",
+                                                        onfocusin: move |_| state.write().set_text_input_focused(true),
+                                                        onfocusout: move |_| state.write().set_text_input_focused(false),
+                                                        onchange: move |evt| {
+                                                            let val = evt.value();
+                                                            let mut app = state.write();
+                                                            if let Err(err) = app.update_schedule_element_field(
+                                                                nid,
+                                                                ScheduleField::SectionDepthMm,
+                                                                &val,
+                                                            ) {
+                                                                app.status_message = format!("Schedule edit error: {err}");
+                                                            }
+                                                            sync_bridge(&bridge.read(), &app);
+                                                        },
+                                                    }
+                                                } else {
+                                                    span { class: "field-value-mono", "-" }
+                                                }
+                                            }
+                                            td { class: "num-col tabular-nums", "{row.length_m:.2}" }
+                                            td { class: "field-value-mono tabular-nums", "{row.short_hash}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

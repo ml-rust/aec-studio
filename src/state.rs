@@ -22,8 +22,9 @@ use aecr_pig::physics::{Tier2Config, Tier2Report, register_and_run_tier2_cpu};
 use aecr_pig::{
     ActorId, CadrGeometryCache, CheckKind, Command, CommandBus, ContentHash, DatumAnchor,
     Diagnostic, DiagnosticSeverity, ElementGuid, FamilyCatalog, FamilyCategory, FamilyParamValue,
-    NodeId, NodeKind, NodePayload, PigGraph, PigNode, PinRegistry, RevisionId, SharedCoordinates,
-    VerificationPipeline, VerificationState, VerificationTier,
+    NodeId, NodeKind, NodePayload, PigGraph, PigNode, PinRegistry, PlaceInstanceSpec, RevisionId,
+    SharedCoordinates, VerificationPipeline, VerificationState, VerificationTier, copy_nodes,
+    move_nodes,
 };
 use aecr_sync::CdeState;
 use aecr_view::{
@@ -180,6 +181,8 @@ pub enum StudioView {
     PlanSheet2D,
     /// Full-canvas 5D Bill of Quantities takeoff with KPI summary cards and tabular breakdown.
     CostBoq5D,
+    /// Live two-way editable element schedule synchronized with the PIG graph and 3D/2D views.
+    Schedule,
     /// Full-canvas Tier 1 and Tier 2 deterministic code and physics verification audit.
     CodeAudit,
     /// Split-screen AI Spatial Diff review with live 3D diff overlay and MCP tool runner.
@@ -194,10 +197,11 @@ pub enum StudioView {
 
 impl StudioView {
     /// All supported studio views in canonical navigation order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Model3D,
         Self::PlanSheet2D,
         Self::CostBoq5D,
+        Self::Schedule,
         Self::CodeAudit,
         Self::AiDiff,
         Self::SyncCde,
@@ -212,6 +216,7 @@ impl StudioView {
             Self::Model3D => "3D Model",
             Self::PlanSheet2D => "2D Plan Sheet",
             Self::CostBoq5D => "5D Cost BOQ",
+            Self::Schedule => "Element Schedule",
             Self::CodeAudit => "Code Audit",
             Self::AiDiff => "AI Spatial Diff",
             Self::SyncCde => "Sync & CDE",
@@ -227,6 +232,7 @@ impl StudioView {
             Self::Model3D => "model-3d",
             Self::PlanSheet2D => "plan-2d",
             Self::CostBoq5D => "cost-boq",
+            Self::Schedule => "schedule",
             Self::CodeAudit => "code-audit",
             Self::AiDiff => "ai-diff",
             Self::SyncCde => "sync-cde",
@@ -234,6 +240,28 @@ impl StudioView {
             Self::CommandLog => "command-log",
         }
     }
+}
+
+/// Live mid-command typed dimension input buffer for exact parametric element placement.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TypedDimensionBuffer {
+    /// Typed member length or span in millimeters (e.g. `"6000"`).
+    pub length_mm: String,
+    /// Typed plan azimuth angle in degrees counter-clockwise from +X (e.g. `"0"`, `"90"`).
+    pub angle_deg: String,
+    /// Whether the compact live dimension input pill is currently active.
+    pub active: bool,
+}
+
+/// Editable element field supported by the two-way live Schedule table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScheduleField {
+    /// Element display name / structural mark (e.g. `"Beam B-201"`).
+    Name,
+    /// Cross-section width or wall thickness in millimeters.
+    SectionWidthMm,
+    /// Cross-section depth or height in millimeters.
+    SectionDepthMm,
 }
 
 /// Active tab displayed in the left Studio Browser (`248px`).
@@ -537,10 +565,16 @@ pub struct AppState {
     pub section_box: SectionBox,
     /// Whether section box clipping is currently applied to rendering and ray picking.
     pub section_enabled: bool,
-    /// Currently selected PIG node identifiers.
+    /// Currently selected PIG node identifiers (set view for `aecr-view` overlay evaluation).
     pub selected: BTreeSet<NodeId>,
+    /// Ordered list of currently selected PIG node identifiers (last entry is the primary selection).
+    pub selected_ids: Vec<NodeId>,
+    /// Internal element clipboard storing PIG node IDs copied via `Ctrl/Cmd+C`.
+    pub clipboard: Vec<NodeId>,
     /// Interactive click-to-draw authoring tool state, snap state, and measurement telemetry.
     pub authoring: AuthoringSession,
+    /// Mid-command typed dimension input buffer for exact length/angle placement.
+    pub typed_dim: TypedDimensionBuffer,
     /// CPU-side 12-bin SAH BVH for exact `f64` Möller-Trumbore ray picking.
     pub bvh: SceneBvh,
     /// Tight world-space bounding box of the active scene in meters.
@@ -1170,7 +1204,10 @@ impl AppState {
             section_box: SectionBox::unbounded(),
             section_enabled: false,
             selected: BTreeSet::new(),
+            selected_ids: Vec::new(),
+            clipboard: Vec::new(),
             authoring: AuthoringSession::default(),
+            typed_dim: TypedDimensionBuffer::default(),
             bvh: SceneBvh::build(Vec::new()),
             world_bounds: Aabb3::empty(),
             overlay_states: BTreeMap::new(),
@@ -1341,6 +1378,7 @@ impl AppState {
                     self.show_mep_systems = true;
                     if !self.selected.is_empty() {
                         self.selected.clear();
+                        self.selected_ids.clear();
                         self.recompute_overlay_states();
                         self.bump_overlay_revision();
                     }
@@ -1355,6 +1393,7 @@ impl AppState {
                     self.show_civil_site = true;
                     if !self.selected.is_empty() {
                         self.selected.clear();
+                        self.selected_ids.clear();
                         self.recompute_overlay_states();
                         self.bump_overlay_revision();
                     }
@@ -1373,6 +1412,7 @@ impl AppState {
                     self.show_electrical = true;
                     if !self.selected.is_empty() {
                         self.selected.clear();
+                        self.selected_ids.clear();
                         self.recompute_overlay_states();
                         self.bump_overlay_revision();
                     }
@@ -1387,6 +1427,7 @@ impl AppState {
                     self.show_thermal_envelope = true;
                     if !self.selected.is_empty() {
                         self.selected.clear();
+                        self.selected_ids.clear();
                         self.recompute_overlay_states();
                         self.bump_overlay_revision();
                     }
@@ -1981,7 +2022,9 @@ impl AppState {
         });
         if let Some(nid) = host_node_id {
             self.selected.clear();
+            self.selected_ids.clear();
             self.selected.insert(nid);
+            self.selected_ids.push(nid);
             self.recompute_overlay_states();
         }
 
@@ -2314,9 +2357,406 @@ impl AppState {
         let record = self.bus.apply_batch(ActorId::new("author"), ts, commands)?;
         self.record_bus_commit(1);
         self.selected.clear();
+        self.selected_ids.clear();
         self.after_graph_mutation(&record.affected_nodes)?;
         self.status_message = format!("Deleted {count} element(s)");
         Ok(count)
+    }
+
+    /// Translates all currently selected PIG elements vertically by `dz_m` meters in a single
+    /// atomic undoable [`CommandBus`] transaction.
+    pub fn shift_selected_level_z(&mut self, dz_m: f64) -> Result<usize, AppError> {
+        if !dz_m.is_finite() {
+            return Err(AppError::InvalidInput(
+                "level shift dz_m must be finite".to_owned(),
+            ));
+        }
+        let nodes = self.active_selection_vec();
+        if nodes.is_empty() {
+            return Err(AppError::NoSelection);
+        }
+        let count = nodes.len();
+        let ts = self.next_timestamp();
+        let record = move_nodes(
+            &mut self.bus,
+            &self.pin_registry,
+            &nodes,
+            [0.0, 0.0, dz_m],
+            ActorId::new("author"),
+            ts,
+        )?;
+        self.record_bus_commit(1);
+        self.after_graph_mutation(&record.affected_nodes)?;
+        self.status_message = format!("Shifted {count} element(s) vertically by {dz_m:+.2} m");
+        Ok(count)
+    }
+
+    /// Copies all currently selected PIG element IDs into the internal clipboard.
+    pub fn copy_selected_to_clipboard(&mut self) -> Result<usize, AppError> {
+        let nodes = self.active_selection_vec();
+        if nodes.is_empty() {
+            return Err(AppError::NoSelection);
+        }
+        let count = nodes.len();
+        self.clipboard = nodes;
+        self.status_message = format!("Copied {count} element(s) to clipboard");
+        Ok(count)
+    }
+
+    /// Pastes all live clipboard elements offset by `(dx_m, dy_m, dz_m)` in a single undoable
+    /// [`CommandBus`] transaction and selects the newly created element IDs.
+    pub fn paste_clipboard_offset(
+        &mut self,
+        dx_m: f64,
+        dy_m: f64,
+        dz_m: f64,
+    ) -> Result<Vec<NodeId>, AppError> {
+        if !dx_m.is_finite() || !dy_m.is_finite() || !dz_m.is_finite() {
+            return Err(AppError::InvalidInput(
+                "paste offset coordinates must be finite".to_owned(),
+            ));
+        }
+        let live_ids: Vec<NodeId> = self
+            .clipboard
+            .iter()
+            .copied()
+            .filter(|id| self.bus.graph().get(*id).is_some())
+            .collect();
+        if live_ids.is_empty() {
+            return Err(AppError::InvalidInput("clipboard is empty".to_owned()));
+        }
+        let ts = self.next_timestamp();
+        let (record, created) = copy_nodes(
+            &mut self.bus,
+            &live_ids,
+            [dx_m, dy_m, dz_m],
+            ActorId::new("author"),
+            ts,
+        )?;
+        self.record_bus_commit(1);
+        self.selected.clear();
+        self.selected_ids.clear();
+        for &id in &created {
+            self.selected.insert(id);
+            self.selected_ids.push(id);
+        }
+        self.after_graph_mutation(&record.affected_nodes)?;
+        self.status_message = format!(
+            "Pasted {} element(s) at offset ({dx_m:.2}, {dy_m:.2}, {dz_m:.2}) m",
+            created.len()
+        );
+        Ok(created)
+    }
+
+    /// Computes the exact world-space endpoint `[x, y, z]` (meters) from [`Self::typed_dim`]
+    /// relative to the active pending start point (or active level origin when unset).
+    #[must_use]
+    pub fn compute_typed_dimension_endpoint(&self) -> Option<[f64; 3]> {
+        let length_mm: f64 = self.typed_dim.length_mm.trim().parse().ok()?;
+        if !length_mm.is_finite() || length_mm <= 0.0 {
+            return None;
+        }
+        let angle_trimmed = self.typed_dim.angle_deg.trim();
+        let angle_deg: f64 = if angle_trimmed.is_empty() {
+            0.0
+        } else {
+            angle_trimmed.parse().ok()?
+        };
+        if !angle_deg.is_finite() {
+            return None;
+        }
+        let start = self
+            .authoring
+            .pending_start
+            .unwrap_or([0.0, 0.0, self.active_level_z_m()]);
+        let length_m = length_mm * 0.001;
+        let rad = angle_deg.to_radians();
+        Some([
+            start[0] + length_m * rad.cos(),
+            start[1] + length_m * rad.sin(),
+            start[2],
+        ])
+    }
+
+    /// Commits the active parametric placement tool (`DrawWall`, `PlaceBeam`, or `PlaceColumn`)
+    /// using the exact typed length (mm) and angle (deg) in [`Self::typed_dim`].
+    pub fn apply_typed_dimension(&mut self) -> Result<[f64; 3], AppError> {
+        let length_mm: f64 = self.typed_dim.length_mm.trim().parse().map_err(|_| {
+            AppError::InvalidInput("typed length_mm must be a positive number".to_owned())
+        })?;
+        if !length_mm.is_finite() || length_mm <= 0.0 {
+            return Err(AppError::InvalidInput(
+                "typed length_mm must be finite and greater than zero".to_owned(),
+            ));
+        }
+        let angle_trimmed = self.typed_dim.angle_deg.trim();
+        let angle_deg: f64 = if angle_trimmed.is_empty() {
+            0.0
+        } else {
+            angle_trimmed.parse().map_err(|_| {
+                AppError::InvalidInput("typed angle_deg must be a valid number".to_owned())
+            })?
+        };
+        if !angle_deg.is_finite() {
+            return Err(AppError::InvalidInput(
+                "typed angle_deg must be finite".to_owned(),
+            ));
+        }
+
+        let start = self
+            .authoring
+            .pending_start
+            .unwrap_or([0.0, 0.0, self.active_level_z_m()]);
+        let length_m = length_mm * 0.001;
+        let rad = angle_deg.to_radians();
+        let end = [
+            start[0] + length_m * rad.cos(),
+            start[1] + length_m * rad.sin(),
+            start[2],
+        ];
+
+        match self.authoring.active_tool {
+            AuthoringTool::DrawWall => {
+                let name = format!("Wall-{}", self.next_node_id().get());
+                let wall_id =
+                    self.create_wall(&name, [start[0], start[1]], [end[0], end[1]], 3.2, 0.2)?;
+                self.authoring.pending_start = None;
+                self.authoring.preview_cursor = Some(end);
+                self.status_message = format!(
+                    "Created wall '{name}' (#{}) length {length_mm:.0} mm @ {angle_deg:.1}°",
+                    wall_id.get()
+                );
+            }
+            AuthoringTool::PlaceBeam => {
+                let ts = self.next_timestamp();
+                let level_id = self.placement_level_node_id();
+                let mut overrides = BTreeMap::new();
+                if let Some(def) = self.family_catalog.family("beam-rc-rect")
+                    && let Some(t) = def.types.get("300x600")
+                {
+                    if t.parameters.contains_key("span_m") {
+                        overrides.insert("span_m".to_owned(), FamilyParamValue::LengthM(length_m));
+                    } else if t.parameters.contains_key("length_m") {
+                        overrides
+                            .insert("length_m".to_owned(), FamilyParamValue::LengthM(length_m));
+                    }
+                }
+                let spec = PlaceInstanceSpec {
+                    node_id: Some(self.next_node_id()),
+                    name: None,
+                    family_id: "beam-rc-rect".to_owned(),
+                    type_id: "300x600".to_owned(),
+                    host_node_id: None,
+                    level_id,
+                    origin: start,
+                    rotation_rad: rad,
+                    flipped: false,
+                    instance_overrides: overrides,
+                };
+                let (record, instance) = self.family_catalog.place_instance(
+                    &mut self.bus,
+                    spec,
+                    ActorId::new("author"),
+                    ts,
+                )?;
+                let msg = format!(
+                    "Placed beam (#{}) length {length_mm:.0} mm @ {angle_deg:.1}°",
+                    instance.node_id.get()
+                );
+                self.finish_external_mutation(&record.affected_nodes, msg.clone())?;
+                self.select_single_node(instance.node_id);
+                self.authoring.pending_start = None;
+                self.authoring.preview_cursor = Some(end);
+                self.status_message = msg;
+            }
+            AuthoringTool::PlaceColumn => {
+                let msg = self.place_family_with_overrides(
+                    "col-rc-rect",
+                    "400x400",
+                    end,
+                    false,
+                    BTreeMap::new(),
+                )?;
+                self.authoring.pending_start = None;
+                self.authoring.preview_cursor = Some(end);
+                self.status_message = format!("{msg} (offset {length_mm:.0} mm @ {angle_deg:.1}°)");
+            }
+            _ => {
+                return Err(AppError::InvalidInput(
+                    "typed dimension requires Draw Wall, Place Beam, or Place Column tool"
+                        .to_owned(),
+                ));
+            }
+        }
+
+        self.typed_dim.active = false;
+        self.text_input_focused = false;
+        Ok(end)
+    }
+
+    /// Commits a live two-way schedule edit for element `id` through [`CommandBus`], updating the
+    /// PIG graph, 3D scene, 2D plan projection, and Merkle root hash.
+    pub fn update_schedule_element_field(
+        &mut self,
+        id: NodeId,
+        field: ScheduleField,
+        raw_value: &str,
+    ) -> Result<(), AppError> {
+        let mut node =
+            self.bus.graph().get(id).cloned().ok_or_else(|| {
+                AppError::InvalidInput(format!("element #{} not found", id.get()))
+            })?;
+
+        match field {
+            ScheduleField::Name => {
+                let trimmed = raw_value.trim();
+                if trimmed.is_empty() {
+                    return Err(AppError::InvalidInput(
+                        "element label cannot be empty".to_owned(),
+                    ));
+                }
+                if node.name == trimmed {
+                    return Ok(());
+                }
+                node.name = trimmed.to_owned();
+                self.apply_command("schedule", Command::UpsertNode { node })?;
+                self.status_message =
+                    format!("Schedule updated #{} label -> '{trimmed}'", id.get());
+                Ok(())
+            }
+            ScheduleField::SectionWidthMm => {
+                let mm: f64 = raw_value.trim().parse().map_err(|_| {
+                    AppError::InvalidInput(
+                        "section width (mm) must be a positive number".to_owned(),
+                    )
+                })?;
+                if !mm.is_finite() || !(10.0..=20_000.0).contains(&mm) {
+                    return Err(AppError::InvalidInput(
+                        "section width (mm) must be within 10..20000 mm".to_owned(),
+                    ));
+                }
+                let val_m = mm * 0.001;
+                let payload = match node.payload {
+                    NodePayload::BoxSolid { origin, mut size } => {
+                        if size[2] > size[0].max(size[1]) {
+                            size[0] = val_m;
+                        } else if size[0] >= size[1] {
+                            size[1] = val_m;
+                        } else {
+                            size[0] = val_m;
+                        }
+                        NodePayload::BoxSolid { origin, size }
+                    }
+                    NodePayload::CylinderSolid {
+                        origin,
+                        axis,
+                        height,
+                        ..
+                    } => NodePayload::CylinderSolid {
+                        origin,
+                        axis,
+                        radius: val_m * 0.5,
+                        height,
+                    },
+                    NodePayload::CustomJson(mut val) => {
+                        if let Some(obj) = val.as_object_mut() {
+                            if let Some(dims) = obj
+                                .get_mut("dimensions_m")
+                                .and_then(serde_json::Value::as_array_mut)
+                                && !dims.is_empty()
+                            {
+                                dims[0] = serde_json::json!(val_m);
+                            }
+                            if let Some(params) = obj
+                                .get_mut("params")
+                                .and_then(serde_json::Value::as_object_mut)
+                            {
+                                params.insert("width_m".to_owned(), serde_json::json!(val_m));
+                            }
+                        }
+                        NodePayload::CustomJson(val)
+                    }
+                    _ => {
+                        return Err(AppError::InvalidInput(format!(
+                            "element #{} does not expose a section width",
+                            id.get()
+                        )));
+                    }
+                };
+                self.apply_command("schedule", Command::SetPayload { id, payload })?;
+                self.status_message = format!("Schedule updated #{} width -> {mm:.0} mm", id.get());
+                Ok(())
+            }
+            ScheduleField::SectionDepthMm => {
+                let mm: f64 = raw_value.trim().parse().map_err(|_| {
+                    AppError::InvalidInput(
+                        "section depth (mm) must be a positive number".to_owned(),
+                    )
+                })?;
+                if !mm.is_finite() || !(10.0..=20_000.0).contains(&mm) {
+                    return Err(AppError::InvalidInput(
+                        "section depth (mm) must be within 10..20000 mm".to_owned(),
+                    ));
+                }
+                let val_m = mm * 0.001;
+                let payload = match node.payload {
+                    NodePayload::BoxSolid { origin, mut size } => {
+                        if size[2] > size[0].max(size[1]) {
+                            size[1] = val_m;
+                        } else {
+                            size[2] = val_m;
+                        }
+                        NodePayload::BoxSolid { origin, size }
+                    }
+                    NodePayload::CylinderSolid {
+                        origin,
+                        axis,
+                        radius,
+                        ..
+                    } => NodePayload::CylinderSolid {
+                        origin,
+                        axis,
+                        radius,
+                        height: val_m,
+                    },
+                    NodePayload::CustomJson(mut val) => {
+                        if let Some(obj) = val.as_object_mut() {
+                            if let Some(dims) = obj
+                                .get_mut("dimensions_m")
+                                .and_then(serde_json::Value::as_array_mut)
+                                && dims.len() >= 3
+                            {
+                                dims[2] = serde_json::json!(val_m);
+                            }
+                            if let Some(params) = obj
+                                .get_mut("params")
+                                .and_then(serde_json::Value::as_object_mut)
+                            {
+                                params.insert("depth_m".to_owned(), serde_json::json!(val_m));
+                            }
+                        }
+                        NodePayload::CustomJson(val)
+                    }
+                    _ => {
+                        return Err(AppError::InvalidInput(format!(
+                            "element #{} does not expose a section depth",
+                            id.get()
+                        )));
+                    }
+                };
+                self.apply_command("schedule", Command::SetPayload { id, payload })?;
+                self.status_message = format!("Schedule updated #{} depth -> {mm:.0} mm", id.get());
+                Ok(())
+            }
+        }
+    }
+
+    fn active_selection_vec(&self) -> Vec<NodeId> {
+        if !self.selected_ids.is_empty() {
+            self.selected_ids.clone()
+        } else {
+            self.selected.iter().copied().collect()
+        }
     }
 
     /// Runs live Tier 2 multi-physics verification (`femr`, `electr`, `mepr`) on the current graph
@@ -2610,8 +3050,10 @@ impl AppState {
     /// Replaces the active selection with `id` (or clears selection when `None`).
     pub fn select_node(&mut self, id: Option<NodeId>) {
         self.selected.clear();
+        self.selected_ids.clear();
         if let Some(node_id) = id {
             self.selected.insert(node_id);
+            self.selected_ids.push(node_id);
             if let Some(node) = self.bus.graph().get(node_id) {
                 self.status_message = format!("Selected {} (#{})", node.name, node_id.get());
             } else {
@@ -2624,10 +3066,31 @@ impl AppState {
         self.bump_overlay_revision();
     }
 
-    /// Toggles membership of `id` in the active selection set.
+    /// Selects a single PIG node, replacing any prior multi-selection.
+    pub fn select_single_node(&mut self, id: NodeId) {
+        self.select_node(Some(id));
+    }
+
+    /// Toggles membership of `id` in the active selection set (`Shift+Click` behavior).
     pub fn toggle_select_node(&mut self, id: NodeId) {
-        if !self.selected.remove(&id) {
+        if self.selected.remove(&id) {
+            self.selected_ids.retain(|&existing| existing != id);
+        } else {
             self.selected.insert(id);
+            if !self.selected_ids.contains(&id) {
+                self.selected_ids.push(id);
+            }
+        }
+        if self.selected_ids.len() > 1 {
+            self.status_message = format!("Selected {} elements", self.selected_ids.len());
+        } else if let Some(primary) = self.selected_ids.last().copied() {
+            if let Some(node) = self.bus.graph().get(primary) {
+                self.status_message = format!("Selected {} (#{})", node.name, primary.get());
+            } else {
+                self.status_message = format!("Selected node #{}", primary.get());
+            }
+        } else {
+            self.status_message = "Selection cleared".to_owned();
         }
         self.recompute_overlay_states();
         self.bump_overlay_revision();
@@ -2636,11 +3099,25 @@ impl AppState {
     /// Returns the primary selected [`NodeId`], if any.
     #[inline]
     pub fn primary_selected(&self) -> Option<NodeId> {
-        self.selected.iter().next().copied()
+        self.selected_ids
+            .last()
+            .copied()
+            .or_else(|| self.selected.iter().next().copied())
     }
 
     /// Casts a world-space picking ray from viewport pixel `(x_px, y_px)` against [`SceneBvh`].
     pub fn pick_at(&mut self, x_px: f64, y_px: f64) -> Result<Option<NodeId>, AppError> {
+        self.pick_at_with_modifiers(x_px, y_px, false)
+    }
+
+    /// Casts a world-space picking ray from viewport pixel `(x_px, y_px)` against [`SceneBvh`],
+    /// toggling membership when `shift` is held (`Shift+Click` multi-select).
+    pub fn pick_at_with_modifiers(
+        &mut self,
+        x_px: f64,
+        y_px: f64,
+        shift: bool,
+    ) -> Result<Option<NodeId>, AppError> {
         let (w, h) = self.viewport_size;
         let active_section = self.section_enabled.then_some(&self.section_box);
         let hit = self.bvh.pick_from_screen(
@@ -2652,7 +3129,13 @@ impl AppState {
             active_section,
         )?;
         let picked = hit.map(|h| h.node_id);
-        self.select_node(picked);
+        if shift {
+            if let Some(node_id) = picked {
+                self.toggle_select_node(node_id);
+            }
+        } else {
+            self.select_node(picked);
+        }
         Ok(picked)
     }
 
@@ -2989,6 +3472,10 @@ impl AppState {
             ShortcutAction::ClearSelection => {
                 if self.command_palette_open {
                     self.set_command_palette_open(false);
+                } else if self.typed_dim.active {
+                    self.typed_dim.active = false;
+                    self.text_input_focused = false;
+                    self.status_message = "Typed dimension input cancelled".to_owned();
                 } else if self.measure.active {
                     self.set_measure_active(false);
                 } else if self.authoring.active_tool != AuthoringTool::Select
@@ -3002,6 +3489,16 @@ impl AppState {
             ShortcutAction::DeleteSelected => {
                 if !self.selected.is_empty() {
                     let _ = self.delete_selected()?;
+                }
+            }
+            ShortcutAction::CopySelected => {
+                if !self.selected.is_empty() {
+                    let _ = self.copy_selected_to_clipboard()?;
+                }
+            }
+            ShortcutAction::PasteSelected => {
+                if !self.clipboard.is_empty() {
+                    let _ = self.paste_clipboard_offset(1.0, 0.0, 0.0)?;
                 }
             }
             ShortcutAction::OpenProject => {
@@ -3798,7 +4295,8 @@ mod tests {
     use aecr_pig::{NodeId, NodePayload};
     use aecr_view::{FACE_MAX_Z, FACE_MIN_Z, OverlayState, ProjectionMode, RenderMode};
 
-    use super::AppState;
+    use super::{AppState, ScheduleField};
+    use crate::authoring::AuthoringTool;
     use crate::error::AppError;
     use crate::shortcuts::ShortcutAction;
 
@@ -4339,6 +4837,202 @@ mod tests {
         assert!((diag.dy_mm - 4000.0).abs() < 1e-9);
         assert!((diag.dz_mm - 12000.0).abs() < 1e-9);
         assert!((diag.dist_mm - 13000.0).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_select_shift_toggle_and_batch_delete_undo() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let beam_ids: Vec<NodeId> = state
+            .bus
+            .graph()
+            .nodes()
+            .values()
+            .filter(|n| matches!(n.payload, NodePayload::BoxSolid { .. }))
+            .map(|n| n.id)
+            .take(3)
+            .collect();
+        assert_eq!(beam_ids.len(), 3);
+        let a = beam_ids[0];
+        let b = beam_ids[1];
+        let c = beam_ids[2];
+        let hash_before = state.bus.graph().root_hash();
+
+        state.select_single_node(a);
+        assert_eq!(state.selected_ids, vec![a]);
+        assert_eq!(state.primary_selected(), Some(a));
+
+        state.toggle_select_node(b);
+        state.toggle_select_node(c);
+        assert_eq!(state.selected_ids, vec![a, b, c]);
+        assert_eq!(state.selected.len(), 3);
+        assert_eq!(state.primary_selected(), Some(c));
+
+        // Shift+Click toggle off removes b cleanly
+        state.toggle_select_node(b);
+        assert_eq!(state.selected_ids, vec![a, c]);
+        assert_eq!(state.selected.len(), 2);
+
+        // Batch level shift + undo
+        let shifted = state.shift_selected_level_z(3.6)?;
+        assert_eq!(shifted, 2);
+        assert_ne!(state.bus.graph().root_hash(), hash_before);
+        state.undo()?;
+        assert_eq!(state.bus.graph().root_hash(), hash_before);
+
+        // Batch delete + undo restores exact graph and Merkle hash
+        let deleted = state.delete_selected()?;
+        assert_eq!(deleted, 2);
+        assert!(state.selected_ids.is_empty());
+        assert!(state.selected.is_empty());
+        assert!(state.bus.graph().get(a).is_none());
+        assert!(state.bus.graph().get(c).is_none());
+
+        state.undo()?;
+        assert_eq!(state.bus.graph().root_hash(), hash_before);
+        assert!(state.bus.graph().get(a).is_some());
+        assert!(state.bus.graph().get(c).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn copy_paste_clipboard_creates_offset_clones_and_undoes_cleanly() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let target_ids: Vec<NodeId> = state
+            .bus
+            .graph()
+            .nodes()
+            .values()
+            .filter(|n| matches!(n.payload, NodePayload::BoxSolid { .. }))
+            .map(|n| n.id)
+            .take(2)
+            .collect();
+        assert_eq!(target_ids.len(), 2);
+        let initial_count = state.bus.graph().nodes().len();
+        let initial_hash = state.bus.graph().root_hash();
+
+        let orig_origin = match state.bus.graph().get(target_ids[0]).map(|n| &n.payload) {
+            Some(NodePayload::BoxSolid { origin, .. }) => *origin,
+            _ => return Err(AppError::InvalidInput("expected BoxSolid".to_owned())),
+        };
+
+        state.select_single_node(target_ids[0]);
+        state.toggle_select_node(target_ids[1]);
+        let copied = state.copy_selected_to_clipboard()?;
+        assert_eq!(copied, 2);
+        assert_eq!(state.clipboard, target_ids);
+
+        let pasted = state.paste_clipboard_offset(2.5, -1.25, 3.6)?;
+        assert_eq!(pasted.len(), 2);
+        assert_eq!(state.selected_ids, pasted);
+        assert_eq!(state.bus.graph().nodes().len(), initial_count + 2);
+
+        let cloned_origin = match state.bus.graph().get(pasted[0]).map(|n| &n.payload) {
+            Some(NodePayload::BoxSolid { origin, .. }) => *origin,
+            _ => {
+                return Err(AppError::InvalidInput(
+                    "expected cloned BoxSolid".to_owned(),
+                ));
+            }
+        };
+        assert!((cloned_origin[0] - (orig_origin[0] + 2.5)).abs() < 1e-9);
+        assert!((cloned_origin[1] - (orig_origin[1] - 1.25)).abs() < 1e-9);
+        assert!((cloned_origin[2] - (orig_origin[2] + 3.6)).abs() < 1e-9);
+
+        state.undo()?;
+        assert_eq!(state.bus.graph().nodes().len(), initial_count);
+        assert_eq!(state.bus.graph().root_hash(), initial_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn typed_dimension_buffer_computes_exact_end_point_at_length_and_angle() -> Result<(), AppError>
+    {
+        let mut state = AppState::with_demo_scene()?;
+        state.set_authoring_tool(AuthoringTool::DrawWall);
+        state.authoring.pending_start = Some([1.0, 2.0, 3.6]);
+        state.typed_dim.length_mm = "5000".to_owned();
+        state.typed_dim.angle_deg = "36.86989764584402".to_owned();
+        state.typed_dim.active = true;
+
+        let preview_end = state
+            .compute_typed_dimension_endpoint()
+            .ok_or_else(|| AppError::InvalidInput("expected valid typed endpoint".to_owned()))?;
+        assert!((preview_end[0] - 5.0).abs() < 1e-6);
+        assert!((preview_end[1] - 5.0).abs() < 1e-6);
+        assert!((preview_end[2] - 3.6).abs() < 1e-9);
+
+        let before_count = state.bus.graph().nodes().len();
+        let committed_end = state.apply_typed_dimension()?;
+        assert!((committed_end[0] - 5.0).abs() < 1e-6);
+        assert!((committed_end[1] - 5.0).abs() < 1e-6);
+        assert!((committed_end[2] - 3.6).abs() < 1e-9);
+        assert!(!state.typed_dim.active);
+        assert!(!state.text_input_focused);
+        assert!(state.bus.graph().nodes().len() > before_count);
+
+        // Also test PlaceBeam at 90 deg
+        state.set_authoring_tool(AuthoringTool::PlaceBeam);
+        state.authoring.pending_start = Some([0.0, 0.0, 3.6]);
+        state.typed_dim.length_mm = "6000".to_owned();
+        state.typed_dim.angle_deg = "90".to_owned();
+        state.typed_dim.active = true;
+        let beam_end = state.apply_typed_dimension()?;
+        assert!(beam_end[0].abs() < 1e-9);
+        assert!((beam_end[1] - 6.0).abs() < 1e-9);
+        assert!((beam_end[2] - 3.6).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_inline_edit_updates_pig_graph_and_recomputes_merkle_hash() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let beam_id = state
+            .bus
+            .graph()
+            .nodes()
+            .values()
+            .find(|n| n.name == "Beam B-201")
+            .map(|n| n.id)
+            .ok_or_else(|| AppError::InvalidInput("Beam B-201 not found".to_owned()))?;
+        let hash_0 = state.bus.graph().root_hash();
+
+        state.update_schedule_element_field(beam_id, ScheduleField::Name, "Beam B-201-REV")?;
+        let hash_1 = state.bus.graph().root_hash();
+        assert_ne!(hash_1, hash_0);
+        let renamed = state
+            .bus
+            .graph()
+            .get(beam_id)
+            .ok_or_else(|| AppError::InvalidInput("beam missing after rename".to_owned()))?;
+        assert_eq!(renamed.name, "Beam B-201-REV");
+
+        state.update_schedule_element_field(beam_id, ScheduleField::SectionWidthMm, "450")?;
+        let hash_2 = state.bus.graph().root_hash();
+        assert_ne!(hash_2, hash_1);
+
+        state.update_schedule_element_field(beam_id, ScheduleField::SectionDepthMm, "750")?;
+        let hash_3 = state.bus.graph().root_hash();
+        assert_ne!(hash_3, hash_2);
+
+        let updated = state
+            .bus
+            .graph()
+            .get(beam_id)
+            .ok_or_else(|| AppError::InvalidInput("beam missing after resize".to_owned()))?;
+        match updated.payload {
+            NodePayload::BoxSolid { size, .. } => {
+                assert!((size[1] - 0.45).abs() < 1e-9);
+                assert!((size[2] - 0.75).abs() < 1e-9);
+            }
+            _ => return Err(AppError::InvalidInput("expected BoxSolid beam".to_owned())),
+        }
+
+        // Undo all 3 schedule edits cleanly back to original Merkle root hash
+        state.undo()?;
+        state.undo()?;
+        state.undo()?;
+        assert_eq!(state.bus.graph().root_hash(), hash_0);
         Ok(())
     }
 }

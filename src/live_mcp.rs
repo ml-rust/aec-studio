@@ -521,6 +521,7 @@ fn parse_studio_view(raw: &str) -> Option<StudioView> {
         "3d" | "model-3d" => Some(StudioView::Model3D),
         "2d" | "plan-2d" => Some(StudioView::PlanSheet2D),
         "boq" | "cost-boq" => Some(StudioView::CostBoq5D),
+        "schedule" | "element-schedule" => Some(StudioView::Schedule),
         "audit" | "code-audit" => Some(StudioView::CodeAudit),
         "ai-diff" => Some(StudioView::AiDiff),
         "sync-cde" => Some(StudioView::SyncCde),
