@@ -7,6 +7,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-07
+
+### Added
+
+- `civil`: expose live generic Sanitary Sewerage Design card in the Civil Inspector (`studio-civil-site.png`) with global standard switcher (`EN 752 | Ten States | MSIG`), live PE/PWWF/`d/D`/velocity/tractive-shear (`Pa`)/backdrop metrics, and Sewage Pumping Station (`TDH`, wet-well `m³`, `kW`) powered by `aecr-civil::sewerage`.
+- `axp`: register `aec.analyze_sewerage` read-only AXP capability (14 total tools) evaluating live gravity sanitary sewer networks and pumping stations across `en_752`, `ten_states_us`, and `msig_vol3`.
+
+### Changed
+
+- `deps`: upgrade workspace engine dependencies to `aecr 0.17` (generic sanitary sewerage design engine).
+
 ## [0.16.0] - 2026-12-07
 
 ### Added
@@ -200,7 +211,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `authoring`: add click-to-draw tool session (`Select`, `Wall`, `Column`, `Beam`, `Measure`, `Move`, etc.) with precision `SnapEngine` snaps, `PinRegistry`, parametric starter families, Rhino-style command bar, and `Cmd+K` palette.
 - `deliverables`: add ISO A3 `S-101` framing plan export (`PDF/A-2b`, `DXF`, `SVG`), virtualized 5D BOQ with BS 8666:2020 Bar Bending Schedule reconciliation, split 3D Clash Coordination with BCF 3.0 export, ISO 19650 CDE push/pull, `DRAFT_WAL` crash recovery, and 13-tool live open-session MCP server.
 
-[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/ml-rust/aec-studio/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/ml-rust/aec-studio/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/ml-rust/aec-studio/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/ml-rust/aec-studio/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/ml-rust/aec-studio/compare/v0.13.0...v0.14.0

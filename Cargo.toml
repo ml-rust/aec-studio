@@ -1,6 +1,6 @@
 [package]
 name = "aec-studio"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -17,15 +17,15 @@ name = "aec-studio-screenshots"
 path = "src/bin/aec-studio-screenshots.rs"
 
 [dependencies]
-aecr = { version = "0.16", features = ["wgpu", "store"] }
-aecr-ai = "0.16"
-aecr-arch = "0.16"
-aecr-civil = "0.16"
-aecr-cost = "0.16"
-aecr-draw = "0.16"
-aecr-pig = { version = "0.16", default-features = false, features = ["store"] }
-aecr-sync = "0.16"
-aecr-view = { version = "0.16", features = ["wgpu"] }
+aecr = { version = "0.17", features = ["wgpu", "store"] }
+aecr-ai = "0.17"
+aecr-arch = "0.17"
+aecr-civil = "0.17"
+aecr-cost = "0.17"
+aecr-draw = "0.17"
+aecr-pig = { version = "0.17", default-features = false, features = ["store"] }
+aecr-sync = "0.17"
+aecr-view = { version = "0.17", features = ["wgpu"] }
 anyrender = "0.15"
 anyrender_vello_cpu = "0.19"
 anyrender_vello_gpu = "0.12"
@@ -57,7 +57,7 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "syn
 wgpu_context = "0.11"
 
 [dev-dependencies]
-aecr-sync = { version = "0.16", features = ["server"] }
+aecr-sync = { version = "0.17", features = ["server"] }
 
 [lints.rust]
 unsafe_code = "forbid"
