@@ -347,10 +347,17 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         multiview_split,
         has_drawer,
         tab_3d_title,
+        plan_pane_title,
         pending_recovery,
     ) = {
         let current = state.read();
         sync_bridge(&bridge.read(), &current);
+        let (_, plan_lvl_name, plan_lvl_elev) = current.active_plan_level();
+        let plan_title = if plan_lvl_elev.abs() < 1e-6 {
+            format!("{plan_lvl_name} Plan (0.0 m)")
+        } else {
+            format!("{plan_lvl_name} Plan ({plan_lvl_elev:+.1} m)")
+        };
         (
             current.studio_view,
             current.theme,
@@ -364,6 +371,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 current.show_thermal_envelope,
                 current.show_rebar_cages,
             ),
+            plan_title,
             current.pending_draft_recovery.clone(),
         )
     };
@@ -402,7 +410,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                         div { class: "multiview-split-grid",
                                             div { class: "multiview-pane",
                                                 div { class: "multiview-pane-header",
-                                                    span { class: "field-value-mono", "Level 02 Plan (+3.6 m)" }
+                                                    span { class: "field-value-mono", "{plan_pane_title}" }
                                                     div { class: "multiview-pane-actions",
                                                         span { class: "pill-badge badge-muted", "1:100" }
                                                         button {

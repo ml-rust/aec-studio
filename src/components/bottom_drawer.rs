@@ -325,8 +325,28 @@ pub fn BottomDrawer() -> Element {
                                             };
                                             let [cx, cy, cz] = c.clash_point;
                                             let pt_label = format!("({cx:.2}, {cy:.2}, {cz:.2})");
+                                            let cid = c.id.clone();
+                                            let is_sel = state
+                                                .read()
+                                                .selected_clash_id
+                                                .as_deref()
+                                                .is_some_and(|sid| sid == c.id);
+                                            let row_cls = if is_sel {
+                                                "clash-row clash-row-selected"
+                                            } else {
+                                                "clash-row"
+                                            };
                                             rsx! {
-                                                tr { key: "{c.id}",
+                                                tr {
+                                                    key: "{c.id}",
+                                                    class: "{row_cls}",
+                                                    onclick: move |_| {
+                                                        let mut app = state.write();
+                                                        if let Err(err) = app.select_and_focus_clash(&cid) {
+                                                            app.status_message = format!("Clash focus error: {err}");
+                                                        }
+                                                        sync_bridge(&bridge.read(), &app);
+                                                    },
                                                     td { class: "field-value-mono", "{c.id}" }
                                                     td { "{c.rule_name}" }
                                                     td { class: "field-value-mono tabular-nums", "{pt_label}" }

@@ -1,17 +1,21 @@
 //! Dedicated full-canvas AECR Studio views for 2D Plan Sheet, 5D Cost BOQ, Code Audit,
 //! AI Spatial Diff split review, ISO 19650 Sync & CDE, and transactional Command Log.
 
+use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
 
 use aecr::coordination::{ClashKind, ClashRecord, ClashStatus, DisciplineTag, LinkedModel};
 use aecr_ai::DiffReviewStatus;
+use aecr_arch::{SlabSpec, WallSpec};
 use aecr_cost::{BoqLineItem, format_minor_units};
 use aecr_draw::dossier::BeamDiagramSeries;
 use aecr_draw::{DrawingLayer, SheetPrimitive, TextAlign};
-use aecr_pig::VerificationState;
+use aecr_pig::{NodeId, NodeKind, NodePayload, PigGraph, PigNode, VerificationState};
 use aecr_sync::CdeState;
+use aecr_view::OrbitCamera;
 use dioxus_native::prelude::*;
+use serde::Deserialize as _;
 
 use crate::cde::PromotionDecision;
 use crate::components::ai_panel::AiPanel;
@@ -23,8 +27,8 @@ use crate::io::{
     export_boq_xlsx, export_dossier_pdf, export_saf_file, export_sheet_file, export_sld_svg_file,
     export_with_dialog_status, is_sheet_mono_text, pavilion_duct_summary,
 };
-use crate::state::AppState;
-use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
+use crate::state::{AppState, ThemeMode, resolve_active_plan_level};
+use crate::viewport_bridge::{SharedViewportBridge, bridge_painted_size, sync_bridge};
 use crate::virtual_table::{VirtualRowBuffer, VirtualTableWindow, compute_virtual_slice};
 
 const BOQ_ROW_HEIGHT_PX: f64 = 32.0;
@@ -282,13 +286,798 @@ pub fn PlanSheet2DView() -> Element {
     }
 }
 
-/// Zoomed live 2D `Level 02 Plan` structural framing CAD viewport pane (no A3 paper border or
-/// title block) rendered directly inside the side-by-side multi-view split.
+const PLAN_SVG_W: f64 = 430.0;
+const PLAN_SVG_H: f64 = 700.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanElementKind {
+    Slab,
+    Beam,
+    Wall,
+    Column,
+    Family,
+}
+
+#[derive(Debug, Clone)]
+enum PlanRawShape {
+    Polygon(Vec<[f64; 2]>),
+    Circle { center: [f64; 2], radius: f64 },
+}
+
+#[derive(Debug, Clone)]
+struct PlanRawElement {
+    node_id: NodeId,
+    name: String,
+    kind: PlanElementKind,
+    shape: PlanRawShape,
+    selected: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PlanGridSvg {
+    node_id: NodeId,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    bubble_x: f64,
+    bubble_y: f64,
+    label_left_pct: f64,
+    label_top_pct: f64,
+    label: String,
+    selected: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PlanPolySvg {
+    node_id: NodeId,
+    points: String,
+    selected: bool,
+}
+
+#[derive(Debug, Clone)]
+enum PlanColumnGeometry {
+    Rect { x: f64, y: f64, w: f64, h: f64 },
+    Circle { cx: f64, cy: f64, r: f64 },
+    Polygon(String),
+}
+
+#[derive(Debug, Clone)]
+struct PlanColumnSvg {
+    node_id: NodeId,
+    geom: PlanColumnGeometry,
+    selected: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PlanDimTickSvg {
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+}
+
+#[derive(Debug, Clone)]
+struct PlanDimLabel {
+    left_pct: f64,
+    top_pct: f64,
+    text: String,
+}
+
+#[derive(Debug, Clone)]
+struct PlanDimChainSvg {
+    key: &'static str,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    ticks: Vec<PlanDimTickSvg>,
+    labels: Vec<PlanDimLabel>,
+}
+
+#[derive(Debug, Clone)]
+struct PlanCalloutSvg {
+    node_id: NodeId,
+    left_pct: f64,
+    top_pct: f64,
+    label: String,
+}
+
+#[derive(Debug, Clone)]
+struct PlanViewportScene {
+    level_name: String,
+    grids: Vec<PlanGridSvg>,
+    slabs: Vec<PlanPolySvg>,
+    beams: Vec<PlanPolySvg>,
+    walls: Vec<PlanPolySvg>,
+    families: Vec<PlanPolySvg>,
+    columns: Vec<PlanColumnSvg>,
+    dims: Vec<PlanDimChainSvg>,
+    callouts: Vec<PlanCalloutSvg>,
+    is_empty: bool,
+}
+
+fn short_plan_callout(name: &str) -> String {
+    let trimmed = name
+        .strip_prefix("Column ")
+        .or_else(|| name.strip_prefix("Beam "))
+        .unwrap_or(name)
+        .trim();
+    if trimmed.chars().count() <= 18 {
+        trimmed.to_owned()
+    } else {
+        let mut out: String = trimmed.chars().take(17).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn format_mm_label(span_m: f64) -> String {
+    let mm = (span_m * 1000.0).round() as i64;
+    format_with_commas(&format!("{mm}"))
+}
+
+fn extract_node_z_span(node: &PigNode) -> Option<[f64; 2]> {
+    match &node.payload {
+        NodePayload::BoxSolid { origin, size } => {
+            (origin[2].is_finite() && size[2].is_finite() && size[2] > 0.0)
+                .then_some([origin[2], origin[2] + size[2]])
+        }
+        NodePayload::CylinderSolid {
+            origin,
+            axis,
+            height,
+            ..
+        } => {
+            if !origin[2].is_finite() || !axis[2].is_finite() || !height.is_finite() {
+                return None;
+            }
+            let z_end = origin[2] + axis[2] * *height;
+            Some([origin[2].min(z_end), origin[2].max(z_end)])
+        }
+        NodePayload::CustomJson(val) => {
+            if let Ok(wall) = WallSpec::deserialize(val) {
+                return Some([wall.base_elevation_m, wall.base_elevation_m + wall.height_m]);
+            }
+            if let Ok(slab) = SlabSpec::deserialize(val) {
+                return Some([slab.elevation_m - slab.thickness_m, slab.elevation_m]);
+            }
+            let oz = val
+                .get("origin")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|arr| arr.get(2))
+                .and_then(serde_json::Value::as_f64)?;
+            let dz = val
+                .get("dimensions_m")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|arr| arr.get(2))
+                .and_then(serde_json::Value::as_f64)?;
+            (oz.is_finite() && dz.is_finite() && dz > 0.0).then_some([oz, oz + dz])
+        }
+        _ => None,
+    }
+}
+
+fn node_belongs_on_plan_level(
+    node: &PigNode,
+    all_level_ids: &BTreeSet<NodeId>,
+    target_level_id: Option<NodeId>,
+    level_elev: f64,
+    z_span: [f64; 2],
+) -> bool {
+    let cut_z = level_elev + 1.2;
+    let explicit_lvl = node
+        .inputs
+        .iter()
+        .copied()
+        .find(|id| all_level_ids.contains(id))
+        .or_else(|| {
+            if let NodePayload::CustomJson(val) = &node.payload {
+                val.get("level_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(NodeId)
+                    .filter(|id| all_level_ids.contains(id))
+            } else {
+                None
+            }
+        });
+
+    if let Some(lvl_id) = explicit_lvl {
+        if Some(lvl_id) == target_level_id {
+            return true;
+        }
+        // Multi-storey vertical members (e.g. core shear walls) anchored on lower levels
+        // still appear on upper plans when they pass cleanly through the active cut plane.
+        return z_span[0] <= cut_z - 0.05 && z_span[1] >= cut_z + 0.05;
+    }
+
+    z_span[0] <= cut_z + 0.25 && z_span[1] >= level_elev - 0.75
+}
+
+fn classify_plan_box_kind(name: &str, size: [f64; 3]) -> PlanElementKind {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("slab") || lower.contains("apron") {
+        PlanElementKind::Slab
+    } else if lower.contains("wall") || lower.contains("core") {
+        PlanElementKind::Wall
+    } else if lower.contains("col") {
+        PlanElementKind::Column
+    } else if lower.contains("beam") || lower.contains("girder") || lower.contains("brace") {
+        PlanElementKind::Beam
+    } else if size[0] > 3.0 && size[1] > 3.0 && size[2] <= 0.6 {
+        PlanElementKind::Slab
+    } else if size[0] <= 1.2 && size[1] <= 1.2 && size[2] > 1.5 {
+        PlanElementKind::Column
+    } else {
+        PlanElementKind::Beam
+    }
+}
+
+fn extract_raw_plan_element(node: &PigNode, selected: bool) -> Option<PlanRawElement> {
+    match &node.payload {
+        NodePayload::BoxSolid { origin, size } => {
+            if !origin.iter().all(|v| v.is_finite())
+                || !size.iter().all(|v| v.is_finite() && *v > 0.0)
+            {
+                return None;
+            }
+            let pts = vec![
+                [origin[0], origin[1]],
+                [origin[0] + size[0], origin[1]],
+                [origin[0] + size[0], origin[1] + size[1]],
+                [origin[0], origin[1] + size[1]],
+            ];
+            Some(PlanRawElement {
+                node_id: node.id,
+                name: node.name.clone(),
+                kind: classify_plan_box_kind(&node.name, *size),
+                shape: PlanRawShape::Polygon(pts),
+                selected,
+            })
+        }
+        NodePayload::CylinderSolid { origin, radius, .. } => {
+            if !origin.iter().all(|v| v.is_finite()) || !radius.is_finite() || *radius <= 0.0 {
+                return None;
+            }
+            Some(PlanRawElement {
+                node_id: node.id,
+                name: node.name.clone(),
+                kind: PlanElementKind::Column,
+                shape: PlanRawShape::Circle {
+                    center: [origin[0], origin[1]],
+                    radius: *radius,
+                },
+                selected,
+            })
+        }
+        NodePayload::CustomJson(val) => {
+            if let Ok(wall) = WallSpec::deserialize(val) {
+                let dx = wall.end[0] - wall.start[0];
+                let dy = wall.end[1] - wall.start[1];
+                let len = dx.hypot(dy);
+                if len <= 1e-6 {
+                    return None;
+                }
+                let thick = wall.assembly.total_thickness_m().max(0.05);
+                let nx = -dy / len * (thick * 0.5);
+                let ny = dx / len * (thick * 0.5);
+                let pts = vec![
+                    [wall.start[0] - nx, wall.start[1] - ny],
+                    [wall.end[0] - nx, wall.end[1] - ny],
+                    [wall.end[0] + nx, wall.end[1] + ny],
+                    [wall.start[0] + nx, wall.start[1] + ny],
+                ];
+                return Some(PlanRawElement {
+                    node_id: node.id,
+                    name: node.name.clone(),
+                    kind: PlanElementKind::Wall,
+                    shape: PlanRawShape::Polygon(pts),
+                    selected,
+                });
+            }
+            if let Ok(slab) = SlabSpec::deserialize(val) {
+                if slab.boundary_2d.len() < 3 {
+                    return None;
+                }
+                return Some(PlanRawElement {
+                    node_id: node.id,
+                    name: node.name.clone(),
+                    kind: PlanElementKind::Slab,
+                    shape: PlanRawShape::Polygon(slab.boundary_2d),
+                    selected,
+                });
+            }
+            let origin_arr = val.get("origin").and_then(serde_json::Value::as_array)?;
+            let dims_arr = val
+                .get("dimensions_m")
+                .and_then(serde_json::Value::as_array)?;
+            if origin_arr.len() < 2 || dims_arr.len() < 2 {
+                return None;
+            }
+            let ox = origin_arr[0].as_f64()?;
+            let oy = origin_arr[1].as_f64()?;
+            let dx = dims_arr[0].as_f64()?;
+            let dy = dims_arr[1].as_f64()?;
+            if ![ox, oy, dx, dy].iter().all(|v| v.is_finite()) || dx <= 1e-4 || dy <= 1e-4 {
+                return None;
+            }
+            let rot = val
+                .get("rotation_rad")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0);
+            let (s, c) = rot.sin_cos();
+            let pts = [(0.0, 0.0), (dx, 0.0), (dx, dy), (0.0, dy)]
+                .into_iter()
+                .map(|(lx, ly)| [ox + lx * c - ly * s, oy + lx * s + ly * c])
+                .collect();
+            let cat = val
+                .get("category")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let kind = match cat {
+                "slab" => PlanElementKind::Slab,
+                "wall" | "curtain_wall" => PlanElementKind::Wall,
+                "beam" => PlanElementKind::Beam,
+                "column" => PlanElementKind::Column,
+                _ => PlanElementKind::Family,
+            };
+            Some(PlanRawElement {
+                node_id: node.id,
+                name: node.name.clone(),
+                kind,
+                shape: PlanRawShape::Polygon(pts),
+                selected,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn inflate_rect_to_min_svg(pts: &[[f64; 2]], min_w: f64, min_h: f64) -> Vec<[f64; 2]> {
+    if pts.len() != 4 {
+        return pts.to_vec();
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &[x, y] in pts {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let w = max_x - min_x;
+    let h = max_y - min_y;
+    let cx = 0.5 * (min_x + max_x);
+    let cy = 0.5 * (min_y + max_y);
+    let is_axis_aligned = pts.iter().all(|&[x, y]| {
+        ((x - min_x).abs() < 1e-3 || (x - max_x).abs() < 1e-3)
+            && ((y - min_y).abs() < 1e-3 || (y - max_y).abs() < 1e-3)
+    });
+    if is_axis_aligned && (w < min_w || h < min_h) {
+        let hw = 0.5 * w.max(min_w);
+        let hh = 0.5 * h.max(min_h);
+        return vec![
+            [cx - hw, cy - hh],
+            [cx + hw, cy - hh],
+            [cx + hw, cy + hh],
+            [cx - hw, cy + hh],
+        ];
+    }
+    pts.to_vec()
+}
+
+fn format_svg_points(pts: &[[f64; 2]]) -> String {
+    let mut out = String::new();
+    for (idx, &[x, y]) in pts.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let _ = write!(out, "{x:.1} {y:.1}");
+    }
+    out
+}
+
+fn extract_plan_viewport_scene(graph: &PigGraph, selected: &BTreeSet<NodeId>) -> PlanViewportScene {
+    let (level_id, level_name, level_elev) = resolve_active_plan_level(graph, selected);
+    let all_level_ids: BTreeSet<NodeId> = graph
+        .nodes()
+        .values()
+        .filter(|n| matches!(n.payload, NodePayload::Level { .. }))
+        .map(|n| n.id)
+        .collect();
+
+    struct RawGrid {
+        node_id: NodeId,
+        start: [f64; 2],
+        end: [f64; 2],
+        label: String,
+        is_vertical: bool,
+        is_horizontal: bool,
+        selected: bool,
+    }
+
+    let mut raw_grids = Vec::new();
+    let mut raw_elements = Vec::new();
+
+    for node in graph.nodes().values() {
+        let is_sel = selected.contains(&node.id);
+        match &node.payload {
+            NodePayload::GridAxis { start, end, label }
+                if start.iter().all(|v| v.is_finite()) && end.iter().all(|v| v.is_finite()) =>
+            {
+                let dx = (end[0] - start[0]).abs();
+                let dy = (end[1] - start[1]).abs();
+                raw_grids.push(RawGrid {
+                    node_id: node.id,
+                    start: *start,
+                    end: *end,
+                    label: label.clone(),
+                    is_vertical: dy > dx * 2.0,
+                    is_horizontal: dx > dy * 2.0,
+                    selected: is_sel,
+                });
+            }
+            _ => {
+                if matches!(
+                    node.kind,
+                    NodeKind::Datum
+                        | NodeKind::Parameter
+                        | NodeKind::SketchConstraint
+                        | NodeKind::Space
+                ) {
+                    continue;
+                }
+                if let Some(z_span) = extract_node_z_span(node)
+                    && node_belongs_on_plan_level(
+                        node,
+                        &all_level_ids,
+                        level_id,
+                        level_elev,
+                        z_span,
+                    )
+                    && let Some(elem) = extract_raw_plan_element(node, is_sel)
+                {
+                    raw_elements.push(elem);
+                }
+            }
+        }
+    }
+
+    if raw_grids.is_empty() && raw_elements.is_empty() {
+        return PlanViewportScene {
+            level_name,
+            grids: Vec::new(),
+            slabs: Vec::new(),
+            beams: Vec::new(),
+            walls: Vec::new(),
+            families: Vec::new(),
+            columns: Vec::new(),
+            dims: Vec::new(),
+            callouts: Vec::new(),
+            is_empty: true,
+        };
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut elem_min_x = f64::INFINITY;
+    let mut elem_max_x = f64::NEG_INFINITY;
+    let mut elem_min_y = f64::INFINITY;
+    let mut elem_max_y = f64::NEG_INFINITY;
+
+    let mut include_world = |x: f64, y: f64, is_elem: bool| {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+        if is_elem {
+            elem_min_x = elem_min_x.min(x);
+            elem_max_x = elem_max_x.max(x);
+            elem_min_y = elem_min_y.min(y);
+            elem_max_y = elem_max_y.max(y);
+        }
+    };
+
+    for g in &raw_grids {
+        include_world(g.start[0], g.start[1], false);
+        include_world(g.end[0], g.end[1], false);
+    }
+    for el in &raw_elements {
+        match &el.shape {
+            PlanRawShape::Polygon(pts) => {
+                for &[x, y] in pts {
+                    include_world(x, y, true);
+                }
+            }
+            PlanRawShape::Circle { center, radius } => {
+                include_world(center[0] - radius, center[1] - radius, true);
+                include_world(center[0] + radius, center[1] + radius, true);
+            }
+        }
+    }
+
+    // Uniform scale preserving aspect ratio with safe margins for bubbles (left/top) and dims (right/bottom).
+    const PLOT_X0: f64 = 44.0;
+    const PLOT_X1: f64 = 372.0;
+    const PLOT_Y0: f64 = 186.0;
+    const PLOT_Y1: f64 = 514.0;
+    let avail_w = PLOT_X1 - PLOT_X0;
+    let avail_h = PLOT_Y1 - PLOT_Y0;
+    let span_x = (max_x - min_x).max(0.5);
+    let span_y = (max_y - min_y).max(0.5);
+    let scale = (avail_w / span_x).min(avail_h / span_y);
+    let off_x = PLOT_X0 + 0.5 * (avail_w - span_x * scale);
+    let off_y = PLOT_Y0 + 0.5 * (avail_h - span_y * scale);
+    let map_pt = |wx: f64, wy: f64| -> [f64; 2] {
+        [off_x + (wx - min_x) * scale, off_y + (max_y - wy) * scale]
+    };
+
+    let mut grids = Vec::with_capacity(raw_grids.len());
+    let mut x_grid_positions: Vec<(f64, f64, f64)> = Vec::new();
+    let mut y_grid_positions: Vec<(f64, f64, f64)> = Vec::new();
+
+    for g in &raw_grids {
+        let p0 = map_pt(g.start[0], g.start[1]);
+        let p1 = map_pt(g.end[0], g.end[1]);
+        let (bx, by) = if g.is_vertical {
+            let top_y = p0[1].min(p1[1]);
+            let bot_y = p0[1].max(p1[1]);
+            let sx = 0.5 * (p0[0] + p1[0]);
+            x_grid_positions.push((0.5 * (g.start[0] + g.end[0]), sx, bot_y));
+            (sx, (top_y - 16.0).max(20.0))
+        } else if g.is_horizontal {
+            let left_x = p0[0].min(p1[0]);
+            let right_x = p0[0].max(p1[0]);
+            let sy = 0.5 * (p0[1] + p1[1]);
+            y_grid_positions.push((0.5 * (g.start[1] + g.end[1]), sy, right_x));
+            ((left_x - 16.0).max(16.0), sy)
+        } else {
+            let ddx = p1[0] - p0[0];
+            let ddy = p1[1] - p0[1];
+            let len = ddx.hypot(ddy).max(1.0);
+            (
+                (p1[0] + ddx / len * 16.0).clamp(16.0, PLAN_SVG_W - 16.0),
+                (p1[1] + ddy / len * 16.0).clamp(20.0, PLAN_SVG_H - 20.0),
+            )
+        };
+        grids.push(PlanGridSvg {
+            node_id: g.node_id,
+            x1: p0[0],
+            y1: p0[1],
+            x2: p1[0],
+            y2: p1[1],
+            bubble_x: bx,
+            bubble_y: by,
+            label_left_pct: bx / PLAN_SVG_W * 100.0,
+            label_top_pct: by / PLAN_SVG_H * 100.0,
+            label: g.label.clone(),
+            selected: g.selected,
+        });
+    }
+
+    // Build horizontal & vertical bay dimension chains directly from live GridAxis coordinates.
+    let mut dims = Vec::new();
+    x_grid_positions.sort_by(|a, b| a.0.total_cmp(&b.0));
+    x_grid_positions.dedup_by(|b, a| (b.0 - a.0).abs() < 0.01);
+    if x_grid_positions.len() >= 2 {
+        let max_grid_bot = x_grid_positions.iter().map(|g| g.2).fold(0.0_f64, f64::max);
+        let elem_bot = if elem_min_y.is_finite() {
+            map_pt(min_x, elem_min_y)[1] + 24.0
+        } else {
+            0.0
+        };
+        let dim_y = max_grid_bot.max(elem_bot).clamp(80.0, PLAN_SVG_H - 42.0) + 14.0;
+        let x_start = x_grid_positions[0].1;
+        let x_end = x_grid_positions[x_grid_positions.len() - 1].1;
+        let ticks = x_grid_positions
+            .iter()
+            .map(|&(_, sx, _)| PlanDimTickSvg {
+                x1: sx,
+                y1: dim_y - 5.0,
+                x2: sx,
+                y2: dim_y + 5.0,
+            })
+            .collect();
+        let mut labels = Vec::new();
+        for pair in x_grid_positions.windows(2) {
+            let span_m = (pair[1].0 - pair[0].0).abs();
+            if span_m > 0.01 {
+                let mid_sx = 0.5 * (pair[0].1 + pair[1].1);
+                labels.push(PlanDimLabel {
+                    left_pct: mid_sx / PLAN_SVG_W * 100.0,
+                    top_pct: (dim_y + 14.0) / PLAN_SVG_H * 100.0,
+                    text: format_mm_label(span_m),
+                });
+            }
+        }
+        dims.push(PlanDimChainSvg {
+            key: "dim-x",
+            x1: x_start,
+            y1: dim_y,
+            x2: x_end,
+            y2: dim_y,
+            ticks,
+            labels,
+        });
+    }
+
+    y_grid_positions.sort_by(|a, b| a.0.total_cmp(&b.0));
+    y_grid_positions.dedup_by(|b, a| (b.0 - a.0).abs() < 0.01);
+    if y_grid_positions.len() >= 2 {
+        let max_grid_right = y_grid_positions.iter().map(|g| g.2).fold(0.0_f64, f64::max);
+        let elem_right = if elem_max_x.is_finite() {
+            map_pt(elem_max_x, min_y)[0] + 20.0
+        } else {
+            0.0
+        };
+        let dim_x = (max_grid_right.max(elem_right) + 12.0).clamp(60.0, PLAN_SVG_W - 44.0);
+        let y_start = y_grid_positions[0].1;
+        let y_end = y_grid_positions[y_grid_positions.len() - 1].1;
+        let ticks = y_grid_positions
+            .iter()
+            .map(|&(_, sy, _)| PlanDimTickSvg {
+                x1: dim_x - 5.0,
+                y1: sy,
+                x2: dim_x + 5.0,
+                y2: sy,
+            })
+            .collect();
+        let mut labels = Vec::new();
+        for pair in y_grid_positions.windows(2) {
+            let span_m = (pair[1].0 - pair[0].0).abs();
+            if span_m > 0.01 {
+                let mid_sy = 0.5 * (pair[0].1 + pair[1].1);
+                labels.push(PlanDimLabel {
+                    left_pct: (dim_x + 22.0) / PLAN_SVG_W * 100.0,
+                    top_pct: mid_sy / PLAN_SVG_H * 100.0,
+                    text: format_mm_label(span_m),
+                });
+            }
+        }
+        dims.push(PlanDimChainSvg {
+            key: "dim-y",
+            x1: dim_x,
+            y1: y_start,
+            x2: dim_x,
+            y2: y_end,
+            ticks,
+            labels,
+        });
+    }
+
+    let mut slabs = Vec::new();
+    let mut beams = Vec::new();
+    let mut walls = Vec::new();
+    let mut families = Vec::new();
+    let mut columns = Vec::new();
+    let mut callouts = Vec::new();
+
+    for el in &raw_elements {
+        let centroid_svg = match &el.shape {
+            PlanRawShape::Polygon(pts) => {
+                let mapped: Vec<[f64; 2]> = pts.iter().map(|&[x, y]| map_pt(x, y)).collect();
+                let adjusted = match el.kind {
+                    PlanElementKind::Column => inflate_rect_to_min_svg(&mapped, 10.0, 10.0),
+                    PlanElementKind::Beam => inflate_rect_to_min_svg(&mapped, 6.0, 6.0),
+                    PlanElementKind::Wall => inflate_rect_to_min_svg(&mapped, 5.5, 5.5),
+                    PlanElementKind::Slab | PlanElementKind::Family => mapped,
+                };
+                let n = (adjusted.len() as f64).max(1.0);
+                let cx = adjusted.iter().map(|p| p[0]).sum::<f64>() / n;
+                let cy = adjusted.iter().map(|p| p[1]).sum::<f64>() / n;
+                let pts_str = format_svg_points(&adjusted);
+                match el.kind {
+                    PlanElementKind::Slab => slabs.push(PlanPolySvg {
+                        node_id: el.node_id,
+                        points: pts_str,
+                        selected: el.selected,
+                    }),
+                    PlanElementKind::Beam => beams.push(PlanPolySvg {
+                        node_id: el.node_id,
+                        points: pts_str,
+                        selected: el.selected,
+                    }),
+                    PlanElementKind::Wall => walls.push(PlanPolySvg {
+                        node_id: el.node_id,
+                        points: pts_str,
+                        selected: el.selected,
+                    }),
+                    PlanElementKind::Family => families.push(PlanPolySvg {
+                        node_id: el.node_id,
+                        points: pts_str,
+                        selected: el.selected,
+                    }),
+                    PlanElementKind::Column => {
+                        let geom = if adjusted.len() == 4 {
+                            let mut x0 = f64::INFINITY;
+                            let mut x1 = f64::NEG_INFINITY;
+                            let mut y0 = f64::INFINITY;
+                            let mut y1 = f64::NEG_INFINITY;
+                            for &[x, y] in &adjusted {
+                                x0 = x0.min(x);
+                                x1 = x1.max(x);
+                                y0 = y0.min(y);
+                                y1 = y1.max(y);
+                            }
+                            PlanColumnGeometry::Rect {
+                                x: x0,
+                                y: y0,
+                                w: (x1 - x0).max(1.0),
+                                h: (y1 - y0).max(1.0),
+                            }
+                        } else {
+                            PlanColumnGeometry::Polygon(pts_str)
+                        };
+                        columns.push(PlanColumnSvg {
+                            node_id: el.node_id,
+                            geom,
+                            selected: el.selected,
+                        });
+                    }
+                }
+                [cx, cy]
+            }
+            PlanRawShape::Circle { center, radius } => {
+                let c = map_pt(center[0], center[1]);
+                let r = (*radius * scale).max(5.0);
+                columns.push(PlanColumnSvg {
+                    node_id: el.node_id,
+                    geom: PlanColumnGeometry::Circle {
+                        cx: c[0],
+                        cy: c[1],
+                        r,
+                    },
+                    selected: el.selected,
+                });
+                c
+            }
+        };
+
+        if el.selected {
+            let lbl_x = (centroid_svg[0] - 32.0).clamp(36.0, PLAN_SVG_W - 60.0);
+            let lbl_y = (centroid_svg[1] - 24.0).clamp(28.0, PLAN_SVG_H - 36.0);
+            callouts.push(PlanCalloutSvg {
+                node_id: el.node_id,
+                left_pct: lbl_x / PLAN_SVG_W * 100.0,
+                top_pct: lbl_y / PLAN_SVG_H * 100.0,
+                label: short_plan_callout(&el.name),
+            });
+        }
+    }
+
+    PlanViewportScene {
+        level_name,
+        grids,
+        slabs,
+        beams,
+        walls,
+        families,
+        columns,
+        dims,
+        callouts,
+        is_empty: false,
+    }
+}
+
+/// Live 2D structural framing CAD viewport pane driven directly by `state.bus.graph()` and
+/// `state.selected` on the active level.
 #[component]
 pub fn PlanViewportPane() -> Element {
-    let state = use_context::<Signal<AppState>>();
-    let theme = state.read().theme;
-    let is_dark = theme == crate::state::ThemeMode::Dark;
+    let mut state = use_context::<Signal<AppState>>();
+    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+
+    let (theme, scene) = {
+        let app = state.read();
+        (
+            app.theme,
+            extract_plan_viewport_scene(app.bus.graph(), &app.selected),
+        )
+    };
+    let is_dark = theme == ThemeMode::Dark;
 
     let bg = if is_dark { "#0d1117" } else { "#f8fafc" };
     let grid_stroke = if is_dark { "#334155" } else { "#94a3b8" };
@@ -300,171 +1089,264 @@ pub fn PlanViewportPane() -> Element {
     let beam_stroke = if is_dark { "#64748b" } else { "#475569" };
     let col_fill = if is_dark { "#94a3b8" } else { "#334155" };
     let core_fill = if is_dark { "#475569" } else { "#64748b" };
+    let family_fill = if is_dark {
+        "rgba(148, 163, 184, 0.30)"
+    } else {
+        "rgba(100, 116, 139, 0.25)"
+    };
     let dim_stroke = if is_dark { "#60a5fa" } else { "#2563eb" };
     let accent = "#3b82f6";
 
-    // Map world X in [0..18 m] -> SVG x in [72..372] (16.67 px/m)
-    // Map world Y in [0..12 m] -> SVG y in [490..210] (23.33 px/m, Y-up, matches 430x700 left split pane)
-    let gx_coords = [(72.0_f64, "1"), (172.0, "2"), (272.0, "3"), (372.0, "4")];
-    let gy_coords = [(490.0_f64, "A"), (350.0, "B"), (210.0, "C")];
+    let mut select_elem = move |node_id: NodeId| {
+        let mut app = state.write();
+        app.select_node(Some(node_id));
+        sync_bridge(&bridge.read(), &app);
+    };
 
     rsx! {
         div { class: "plan-split-stage",
-            div { class: "plan-cad-wrap",
-                svg {
-                    class: "plan-cad-svg",
-                    width: "430",
-                    height: "700",
-                    view_box: "0 0 430 700",
-                    preserve_aspect_ratio: "none",
-                    fill: "none",
-                    rect { x: "0", y: "0", width: "430", height: "700", fill: "{bg}" }
+            if scene.is_empty {
+                div { class: "empty-hint", "No plan elements on {scene.level_name}." }
+            } else {
+                div { class: "plan-cad-wrap",
+                    svg {
+                        class: "plan-cad-svg",
+                        width: "430",
+                        height: "700",
+                        view_box: "0 0 430 700",
+                        preserve_aspect_ratio: "none",
+                        fill: "none",
+                        rect { x: "0", y: "0", width: "430", height: "700", fill: "{bg}" }
 
-                    // Level 02 floor slab footprint
-                    rect {
-                        x: "66",
-                        y: "204",
-                        width: "312",
-                        height: "292",
-                        fill: "{slab_fill}",
-                        stroke: "{beam_stroke}",
-                        stroke_width: "1",
-                    }
+                        // Floor slabs
+                        for slab in &scene.slabs {
+                            {
+                                let nid = slab.node_id;
+                                let sel = slab.selected;
+                                rsx! {
+                                    polygon {
+                                        key: "slab-{nid.get()}",
+                                        points: "{slab.points}",
+                                        fill: if sel { "rgba(59, 130, 246, 0.20)" } else { "{slab_fill}" },
+                                        stroke: if sel { "{accent}" } else { "{beam_stroke}" },
+                                        stroke_width: if sel { "1.8" } else { "1" },
+                                        onclick: move |evt| {
+                                            evt.stop_propagation();
+                                            select_elem(nid);
+                                        },
+                                    }
+                                }
+                            }
+                        }
 
-                    // Structural grid lines 1-4 (vertical) and A-C (horizontal)
-                    for (gx, label) in gx_coords {
-                        line {
-                            key: "gx-{label}",
-                            x1: "{gx:.1}",
-                            y1: "164",
-                            x2: "{gx:.1}",
-                            y2: "540",
-                            stroke: "{grid_stroke}",
-                            stroke_width: "0.8",
-                            stroke_dasharray: "5 3",
+                        // Structural GridAxis lines and datum bubbles
+                        for grid in &scene.grids {
+                            {
+                                let gid = grid.node_id;
+                                let sel = grid.selected;
+                                let stroke_col = if sel { accent } else { grid_stroke };
+                                rsx! {
+                                    g {
+                                        key: "grid-{gid.get()}",
+                                        line {
+                                            x1: "{grid.x1:.1}",
+                                            y1: "{grid.y1:.1}",
+                                            x2: "{grid.x2:.1}",
+                                            y2: "{grid.y2:.1}",
+                                            stroke: "{stroke_col}",
+                                            stroke_width: if sel { "1.3" } else { "0.8" },
+                                            stroke_dasharray: "5 3",
+                                        }
+                                        circle {
+                                            cx: "{grid.bubble_x:.1}",
+                                            cy: "{grid.bubble_y:.1}",
+                                            r: "11",
+                                            fill: "{bg}",
+                                            stroke: "{stroke_col}",
+                                            stroke_width: if sel { "1.6" } else { "1.1" },
+                                            onclick: move |evt| {
+                                                evt.stop_propagation();
+                                                select_elem(gid);
+                                            },
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        circle {
-                            cx: "{gx:.1}",
-                            cy: "148",
-                            r: "11",
-                            fill: "{bg}",
-                            stroke: "{grid_stroke}",
-                            stroke_width: "1.1",
-                        }
-                    }
-                    for (gy, label) in gy_coords {
-                        line {
-                            key: "gy-{label}",
-                            x1: "40",
-                            y1: "{gy:.1}",
-                            x2: "408",
-                            y2: "{gy:.1}",
-                            stroke: "{grid_stroke}",
-                            stroke_width: "0.8",
-                            stroke_dasharray: "5 3",
-                        }
-                        circle {
-                            cx: "24",
-                            cy: "{gy:.1}",
-                            r: "11",
-                            fill: "{bg}",
-                            stroke: "{grid_stroke}",
-                            stroke_width: "1.1",
-                        }
-                    }
 
-                    // Longitudinal RC beams along Grids A, B, C
-                    for (gy, label) in gy_coords {
-                        rect {
-                            key: "bl-{label}",
-                            x: "72",
-                            y: "{gy - 3.5:.1}",
-                            width: "300",
-                            height: "7",
-                            fill: "none",
-                            stroke: "{beam_stroke}",
-                            stroke_width: "1.4",
+                        // Structural beams
+                        for beam in &scene.beams {
+                            {
+                                let nid = beam.node_id;
+                                let sel = beam.selected;
+                                rsx! {
+                                    polygon {
+                                        key: "beam-{nid.get()}",
+                                        points: "{beam.points}",
+                                        fill: if sel { "rgba(59, 130, 246, 0.35)" } else { "none" },
+                                        stroke: if sel { "{accent}" } else { "{beam_stroke}" },
+                                        stroke_width: if sel { "2.2" } else { "1.4" },
+                                        onclick: move |evt| {
+                                            evt.stop_propagation();
+                                            select_elem(nid);
+                                        },
+                                    }
+                                }
+                            }
                         }
-                    }
 
-                    // Transverse RC beams along Grids 1, 2, 3, 4 (highlight Beam B-204 on Grid 1)
-                    for (idx, (gx, label)) in gx_coords.iter().enumerate() {
-                        rect {
-                            key: "bt-{label}",
-                            x: "{gx - 3.5:.1}",
-                            y: "210",
-                            width: "7",
-                            height: "280",
-                            fill: if idx == 0 { "rgba(59, 130, 246, 0.35)" } else { "none" },
-                            stroke: if idx == 0 { "{accent}" } else { "{beam_stroke}" },
-                            stroke_width: if idx == 0 { "2.2" } else { "1.4" },
+                        // Structural shear walls and architectural walls
+                        for wall in &scene.walls {
+                            {
+                                let nid = wall.node_id;
+                                let sel = wall.selected;
+                                rsx! {
+                                    polygon {
+                                        key: "wall-{nid.get()}",
+                                        points: "{wall.points}",
+                                        fill: if sel { "{accent}" } else { "{core_fill}" },
+                                        stroke: if sel { "#ffffff" } else { "none" },
+                                        stroke_width: if sel { "1.1" } else { "0" },
+                                        onclick: move |evt| {
+                                            evt.stop_propagation();
+                                            select_elem(nid);
+                                        },
+                                    }
+                                }
+                            }
                         }
-                    }
 
-                    // Back-left Core Stair / Lift Shear Wall Bay (Grid 1-2, B-C)
-                    rect { x: "69", y: "207", width: "106", height: "6", fill: "{core_fill}" }
-                    rect { x: "69", y: "207", width: "6", height: "146", fill: "{core_fill}" }
-                    rect { x: "169", y: "207", width: "6", height: "146", fill: "{core_fill}" }
+                        // Placed parametric families on the active level
+                        for fam in &scene.families {
+                            {
+                                let nid = fam.node_id;
+                                let sel = fam.selected;
+                                rsx! {
+                                    polygon {
+                                        key: "fam-{nid.get()}",
+                                        points: "{fam.points}",
+                                        fill: if sel { "rgba(59, 130, 246, 0.35)" } else { "{family_fill}" },
+                                        stroke: if sel { "{accent}" } else { "{beam_stroke}" },
+                                        stroke_width: if sel { "1.8" } else { "1.0" },
+                                        onclick: move |evt| {
+                                            evt.stop_propagation();
+                                            select_elem(nid);
+                                        },
+                                    }
+                                }
+                            }
+                        }
 
-                    // 12 RC Columns (400 x 400 mm) at grid intersections (highlight C-204 at Grid 4 / A)
-                    for (gx, glx) in gx_coords {
-                        for (gy, gly) in gy_coords {
-                            rect {
-                                key: "col-{glx}-{gly}",
-                                x: "{gx - 6.0:.1}",
-                                y: "{gy - 6.0:.1}",
-                                width: "12",
-                                height: "12",
-                                fill: if glx == "4" && gly == "A" { "{accent}" } else { "{col_fill}" },
-                                stroke: "#ffffff",
-                                stroke_width: if glx == "4" && gly == "A" { "1.5" } else { "0.6" },
+                        // Structural columns (rendered on top for crisp plan legibility)
+                        for col in &scene.columns {
+                            {
+                                let nid = col.node_id;
+                                let sel = col.selected;
+                                let fill_col = if sel { accent } else { col_fill };
+                                let stroke_w = if sel { "1.5" } else { "0.6" };
+                                match &col.geom {
+                                    PlanColumnGeometry::Rect { x, y, w, h } => rsx! {
+                                        rect {
+                                            key: "col-{nid.get()}",
+                                            x: "{x:.1}",
+                                            y: "{y:.1}",
+                                            width: "{w:.1}",
+                                            height: "{h:.1}",
+                                            fill: "{fill_col}",
+                                            stroke: "#ffffff",
+                                            stroke_width: "{stroke_w}",
+                                            onclick: move |evt| {
+                                                evt.stop_propagation();
+                                                select_elem(nid);
+                                            },
+                                        }
+                                    },
+                                    PlanColumnGeometry::Circle { cx, cy, r } => rsx! {
+                                        circle {
+                                            key: "col-{nid.get()}",
+                                            cx: "{cx:.1}",
+                                            cy: "{cy:.1}",
+                                            r: "{r:.1}",
+                                            fill: "{fill_col}",
+                                            stroke: "#ffffff",
+                                            stroke_width: "{stroke_w}",
+                                            onclick: move |evt| {
+                                                evt.stop_propagation();
+                                                select_elem(nid);
+                                            },
+                                        }
+                                    },
+                                    PlanColumnGeometry::Polygon(pts) => rsx! {
+                                        polygon {
+                                            key: "col-{nid.get()}",
+                                            points: "{pts}",
+                                            fill: "{fill_col}",
+                                            stroke: "#ffffff",
+                                            stroke_width: "{stroke_w}",
+                                            onclick: move |evt| {
+                                                evt.stop_propagation();
+                                                select_elem(nid);
+                                            },
+                                        }
+                                    },
+                                }
+                            }
+                        }
+
+                        // Live grid-to-grid bay dimension chains
+                        for dim in &scene.dims {
+                            g { key: "{dim.key}",
+                                line {
+                                    x1: "{dim.x1:.1}",
+                                    y1: "{dim.y1:.1}",
+                                    x2: "{dim.x2:.1}",
+                                    y2: "{dim.y2:.1}",
+                                    stroke: "{dim_stroke}",
+                                    stroke_width: "1",
+                                }
+                                for (tidx, tick) in dim.ticks.iter().enumerate() {
+                                    line {
+                                        key: "{dim.key}-t-{tidx}",
+                                        x1: "{tick.x1:.1}",
+                                        y1: "{tick.y1:.1}",
+                                        x2: "{tick.x2:.1}",
+                                        y2: "{tick.y2:.1}",
+                                        stroke: "{dim_stroke}",
+                                        stroke_width: "1.2",
+                                    }
+                                }
                             }
                         }
                     }
 
-                    // Horizontal bay dimension chain along bottom (3 x 6,000 mm)
-                    line { x1: "72", y1: "552", x2: "372", y2: "552", stroke: "{dim_stroke}", stroke_width: "1" }
-                    for (gx, label) in gx_coords {
-                        line {
-                            key: "dt-{label}",
-                            x1: "{gx:.1}",
-                            y1: "547",
-                            x2: "{gx:.1}",
-                            y2: "557",
-                            stroke: "{dim_stroke}",
-                            stroke_width: "1.2",
+                    // Crisp HTML labels aligned 1:1 with SVG bubbles, dimension chains, and selected callouts
+                    for grid in &scene.grids {
+                        span {
+                            key: "glbl-{grid.node_id.get()}",
+                            class: "plan-cad-lbl",
+                            style: "left: {grid.label_left_pct:.2}%; top: {grid.label_top_pct:.2}%;",
+                            "{grid.label}"
                         }
                     }
-
-                    // Vertical bay dimension chain along right (2 x 6,000 mm: A-B, B-C)
-                    line { x1: "398", y1: "210", x2: "398", y2: "490", stroke: "{dim_stroke}", stroke_width: "1" }
-                    for (gy, label) in gy_coords {
-                        line {
-                            key: "dy-{label}",
-                            x1: "393",
-                            y1: "{gy:.1}",
-                            x2: "403",
-                            y2: "{gy:.1}",
-                            stroke: "{dim_stroke}",
-                            stroke_width: "1.2",
+                    for dim in &scene.dims {
+                        for (lidx, lbl) in dim.labels.iter().enumerate() {
+                            span {
+                                key: "dlbl-{dim.key}-{lidx}",
+                                class: "plan-cad-dim",
+                                style: "left: {lbl.left_pct:.2}%; top: {lbl.top_pct:.2}%;",
+                                "{lbl.text}"
+                            }
+                        }
+                    }
+                    for callout in &scene.callouts {
+                        span {
+                            key: "clbl-{callout.node_id.get()}",
+                            class: "plan-cad-callout",
+                            style: "left: {callout.left_pct:.2}%; top: {callout.top_pct:.2}%;",
+                            "{callout.label}"
                         }
                     }
                 }
-                // Crisp HTML labels aligned 1:1 with SVG circle centers (`430 x 700`)
-                span { class: "plan-cad-lbl", style: "left: 16.74%; top: 21.14%;", "1" }
-                span { class: "plan-cad-lbl", style: "left: 40.00%; top: 21.14%;", "2" }
-                span { class: "plan-cad-lbl", style: "left: 63.26%; top: 21.14%;", "3" }
-                span { class: "plan-cad-lbl", style: "left: 86.51%; top: 21.14%;", "4" }
-                span { class: "plan-cad-lbl", style: "left: 5.58%; top: 30.00%;", "C" }
-                span { class: "plan-cad-lbl", style: "left: 5.58%; top: 50.00%;", "B" }
-                span { class: "plan-cad-lbl", style: "left: 5.58%; top: 70.00%;", "A" }
-                span { class: "plan-cad-dim", style: "left: 28.37%; top: 80.2%;", "6,000" }
-                span { class: "plan-cad-dim", style: "left: 51.63%; top: 80.2%;", "6,000" }
-                span { class: "plan-cad-dim", style: "left: 74.88%; top: 80.2%;", "6,000" }
-                span { class: "plan-cad-dim", style: "left: 93.2%; top: 39.4%;", "6,000" }
-                span { class: "plan-cad-dim", style: "left: 93.2%; top: 59.4%;", "6,000" }
-                span { class: "plan-cad-callout", style: "left: 19.5%; top: 58.0%;", "B-204" }
-                span { class: "plan-cad-callout", style: "left: 76.5%; top: 66.8%;", "C-204" }
             }
         }
     }
@@ -1400,7 +2282,22 @@ pub fn ClashCoordView() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
 
-    let (links, clashes, active_n, reviewed_n, approved_n, resolved_n) = {
+    let (
+        links,
+        clashes,
+        active_n,
+        reviewed_n,
+        approved_n,
+        resolved_n,
+        active_clash,
+        active_clash_label,
+        active_clash_badge_cls,
+        active_clash_reticle_cls,
+        active_clash_callout_cls,
+        active_clash_callout,
+        reticle_pct,
+        graph_snapshot,
+    ) = {
         let app = state.read();
         let all = app.clash_session.clashes();
         let mut active = 0_usize;
@@ -1415,6 +2312,68 @@ pub fn ClashCoordView() -> Element {
                 ClashStatus::Resolved => resolved += 1,
             }
         }
+        let focused = app.active_clash().cloned();
+        let (vp_w, vp_h) = bridge_painted_size(&bridge.read()).unwrap_or((616_u32, 233_u32));
+        let origin_shift = app.effective_origin_shift_m();
+        let (badge_lbl, badge_cls, reticle_cls, callout_cls, callout_txt, reticle) =
+            if let Some(ref rec) = focused {
+                let status_upper = match rec.status {
+                    ClashStatus::Active => "ACTIVE",
+                    ClashStatus::Reviewed => "REVIEWED",
+                    ClashStatus::Approved => "APPROVED",
+                    ClashStatus::Resolved => "RESOLVED",
+                };
+                let (b_cls, r_cls, c_cls) = match rec.status {
+                    ClashStatus::Active => {
+                        ("badge-danger", "clash-reticle-box", "clash-callout-pill")
+                    }
+                    ClashStatus::Reviewed => (
+                        "badge-warning",
+                        "clash-reticle-box reticle-reviewed",
+                        "clash-callout-pill callout-reviewed",
+                    ),
+                    ClashStatus::Approved => (
+                        "badge-accent",
+                        "clash-reticle-box reticle-approved",
+                        "clash-callout-pill callout-approved",
+                    ),
+                    ClashStatus::Resolved => (
+                        "badge-success",
+                        "clash-reticle-box reticle-resolved",
+                        "clash-callout-pill callout-resolved",
+                    ),
+                };
+                let grid_lvl = format_grid_level_in_graph(app.bus.graph(), rec.clash_point);
+                let clearance = format_clash_clearance(rec.kind);
+                let proj = project_clash_reticle_pct(
+                    &app.camera,
+                    origin_shift,
+                    rec.clash_point,
+                    vp_w,
+                    vp_h,
+                );
+                (
+                    format!("{} {status_upper}", rec.id),
+                    b_cls,
+                    r_cls,
+                    c_cls,
+                    format!("{} · {grid_lvl} · {clearance}", rec.id),
+                    proj,
+                )
+            } else {
+                (
+                    "0 ACTIVE".to_owned(),
+                    "badge-success",
+                    "clash-reticle-box",
+                    "clash-callout-pill",
+                    String::new(),
+                    None,
+                )
+            };
+        let grid_levels: Vec<String> = all
+            .iter()
+            .map(|c| format_grid_level_in_graph(app.bus.graph(), c.clash_point))
+            .collect();
         (
             app.linked_models.clone(),
             all.to_vec(),
@@ -1422,11 +2381,20 @@ pub fn ClashCoordView() -> Element {
             reviewed,
             approved,
             resolved,
+            focused,
+            badge_lbl,
+            badge_cls,
+            reticle_cls,
+            callout_cls,
+            callout_txt,
+            reticle,
+            grid_levels,
         )
     };
 
     let link_count = links.len();
     let total_clashes = clashes.len();
+    let selected_clash_id = active_clash.as_ref().map(|c| c.id.clone());
 
     rsx! {
         div { class: "studio-view-canvas",
@@ -1493,13 +2461,20 @@ pub fn ClashCoordView() -> Element {
                 div { class: "studio-card clash-viewport-card",
                     div { class: "card-header",
                         span { class: "card-title", "3D Clash Inspection Viewport" }
-                        span { class: "pill-badge badge-danger", "CLASH-0001 ACTIVE" }
+                        span { class: "pill-badge {active_clash_badge_cls}", "{active_clash_label}" }
                     }
                     div { class: "clash-vp-stage",
                         Viewport { compact: true }
-                        div { class: "clash-reticle-box" }
-                        div { class: "clash-callout-pill tabular-nums",
-                            "CLASH-0001 · Grid 1-C · Level 02 · -400 mm"
+                        if let Some((ret_left, ret_top)) = reticle_pct {
+                            div {
+                                class: "{active_clash_reticle_cls}",
+                                style: "left: {ret_left:.2}%; top: {ret_top:.2}%;",
+                            }
+                        }
+                        if !active_clash_callout.is_empty() {
+                            div { class: "{active_clash_callout_cls} tabular-nums",
+                                "{active_clash_callout}"
+                            }
                         }
                     }
                 }
@@ -1534,11 +2509,7 @@ pub fn ClashCoordView() -> Element {
                                                 "badge-muted"
                                             }
                                         };
-                                        let elem_count = if link.id == "LINK-ARCH" {
-                                            42
-                                        } else {
-                                            link.elements.len()
-                                        };
+                                        let elem_count = link.elements.len();
                                         rsx! {
                                             tr { key: "{link.id}",
                                                 td { class: "field-value-mono", "{link.id}" }
@@ -1578,38 +2549,45 @@ pub fn ClashCoordView() -> Element {
                                 }
                             }
                             tbody {
-                                for rec in clashes {
+                                for (row_idx, rec) in clashes.into_iter().enumerate() {
                                     {
                                         let (elem_a, elem_b) =
                                             resolve_clash_element_names(&links, &rec);
-                                        let grid_level = format_grid_level(rec.clash_point);
-                                        let clearance_label = match rec.kind {
-                                            ClashKind::Hard { penetration_m } => {
-                                                format!("-{:.0} mm", penetration_m * 1000.0)
-                                            }
-                                            ClashKind::Clearance {
-                                                distance_m,
-                                                required_clearance_m,
-                                            } => {
-                                                let shortfall_mm =
-                                                    ((required_clearance_m - distance_m) * 1000.0)
-                                                        .max(0.0);
-                                                format!("-{shortfall_mm:.0} mm")
-                                            }
-                                            ClashKind::Duplicate => "0 mm".to_owned(),
-                                        };
+                                        let grid_level = graph_snapshot
+                                            .get(row_idx)
+                                            .cloned()
+                                            .unwrap_or_else(|| format_grid_level(rec.clash_point));
+                                        let clearance_label = format_clash_clearance(rec.kind);
                                         let status_badge = match rec.status {
                                             ClashStatus::Active => "badge-danger",
                                             ClashStatus::Reviewed => "badge-warning",
                                             ClashStatus::Approved => "badge-accent",
                                             ClashStatus::Resolved => "badge-success",
                                         };
+                                        let is_selected = selected_clash_id
+                                            .as_deref()
+                                            .is_some_and(|sid| sid == rec.id);
+                                        let row_cls = if is_selected {
+                                            "clash-row clash-row-selected"
+                                        } else {
+                                            "clash-row"
+                                        };
+                                        let id_focus = rec.id.clone();
                                         let id_review = rec.id.clone();
                                         let id_approve = rec.id.clone();
                                         let is_reviewed = rec.status == ClashStatus::Reviewed;
                                         let is_approved = rec.status == ClashStatus::Approved;
                                         rsx! {
-                                            tr { key: "{rec.id}",
+                                            tr {
+                                                key: "{rec.id}",
+                                                class: "{row_cls}",
+                                                onclick: move |_| {
+                                                    let mut app = state.write();
+                                                    if let Err(err) = app.select_and_focus_clash(&id_focus) {
+                                                        app.status_message = format!("Clash focus error: {err}");
+                                                    }
+                                                    sync_bridge(&bridge.read(), &app);
+                                                },
                                                 td { class: "field-value-mono", "{rec.id}" }
                                                 td { "{elem_a}" }
                                                 td { "{elem_b}" }
@@ -1621,7 +2599,8 @@ pub fn ClashCoordView() -> Element {
                                                         button {
                                                             class: "btn",
                                                             disabled: is_reviewed,
-                                                            onclick: move |_| {
+                                                            onclick: move |evt| {
+                                                                evt.stop_propagation();
                                                                 let mut app = state.write();
                                                                 if let Err(err) = app.set_clash_decision(
                                                                     &id_review,
@@ -1637,7 +2616,8 @@ pub fn ClashCoordView() -> Element {
                                                         button {
                                                             class: "btn btn-accept",
                                                             disabled: is_approved,
-                                                            onclick: move |_| {
+                                                            onclick: move |evt| {
+                                                                evt.stop_propagation();
                                                                 let mut app = state.write();
                                                                 if let Err(err) = app.set_clash_decision(
                                                                     &id_approve,
@@ -2097,6 +3077,109 @@ fn resolve_clash_element_names(links: &[LinkedModel], rec: &ClashRecord) -> (Str
     (a, b)
 }
 
+fn format_clash_clearance(kind: ClashKind) -> String {
+    match kind {
+        ClashKind::Hard { penetration_m } => {
+            format!("-{:.0} mm", penetration_m * 1000.0)
+        }
+        ClashKind::Clearance {
+            distance_m,
+            required_clearance_m,
+        } => {
+            let shortfall_mm = ((required_clearance_m - distance_m) * 1000.0).max(0.0);
+            format!("-{shortfall_mm:.0} mm")
+        }
+        ClashKind::Duplicate => "0 mm".to_owned(),
+    }
+}
+
+fn project_clash_reticle_pct(
+    camera: &OrbitCamera,
+    origin_shift_m: [f64; 3],
+    point: [f64; 3],
+    vp_w: u32,
+    vp_h: u32,
+) -> Option<(f64, f64)> {
+    let wf = f64::from(vp_w.max(1));
+    let hf = f64::from(vp_h.max(1));
+    let vp = camera.view_proj_f32(wf / hf, origin_shift_m).ok()?;
+    let sx = (point[0] - origin_shift_m[0]) as f32;
+    let sy = (point[1] - origin_shift_m[1]) as f32;
+    let sz = (point[2] - origin_shift_m[2]) as f32;
+    let cx = vp[0][0] * sx + vp[1][0] * sy + vp[2][0] * sz + vp[3][0];
+    let cy = vp[0][1] * sx + vp[1][1] * sy + vp[2][1] * sz + vp[3][1];
+    let cz = vp[0][2] * sx + vp[1][2] * sy + vp[2][2] * sz + vp[3][2];
+    let cw = vp[0][3] * sx + vp[1][3] * sy + vp[2][3] * sz + vp[3][3];
+    if cw <= 1e-4 || cz < 0.0 || cz > cw {
+        return None;
+    }
+    let left_pct = f64::from(cx / cw * 0.5 + 0.5) * 100.0;
+    let top_pct = f64::from(0.5 - cy / cw * 0.5) * 100.0;
+    (left_pct.is_finite()
+        && top_pct.is_finite()
+        && (3.0..=97.0).contains(&left_pct)
+        && (5.0..=95.0).contains(&top_pct))
+    .then_some((left_pct, top_pct))
+}
+
+fn format_grid_level_in_graph(graph: &PigGraph, pt: [f64; 3]) -> String {
+    let mut best_x: Option<(f64, String)> = None;
+    let mut best_y: Option<(f64, String)> = None;
+    let mut levels: Vec<(f64, String)> = Vec::new();
+
+    for node in graph.nodes().values() {
+        match &node.payload {
+            NodePayload::GridAxis { start, end, label } => {
+                let dx = (end[0] - start[0]).abs();
+                let dy = (end[1] - start[1]).abs();
+                if dy > dx * 2.0 {
+                    let gx = 0.5 * (start[0] + end[0]);
+                    let dist = (pt[0] - gx).abs();
+                    if best_x.as_ref().is_none_or(|(d, _)| dist < *d) {
+                        best_x = Some((dist, label.clone()));
+                    }
+                } else if dx > dy * 2.0 {
+                    let gy = 0.5 * (start[1] + end[1]);
+                    let dist = (pt[1] - gy).abs();
+                    if best_y.as_ref().is_none_or(|(d, _)| dist < *d) {
+                        best_y = Some((dist, label.clone()));
+                    }
+                }
+            }
+            NodePayload::Level { elevation_m, name } if elevation_m.is_finite() => {
+                levels.push((*elevation_m, name.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    levels.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let lvl = levels
+        .iter()
+        .rev()
+        .find(|(elev, _)| *elev <= pt[2] + 0.4)
+        .or_else(|| levels.first())
+        .map_or_else(
+            || {
+                if pt[2] < 3.4 {
+                    "Level 01".to_owned()
+                } else if pt[2] < 7.0 {
+                    "Level 02".to_owned()
+                } else if pt[2] < 10.6 {
+                    "Level 03".to_owned()
+                } else {
+                    "Roof".to_owned()
+                }
+            },
+            |(_, n)| n.clone(),
+        );
+
+    match (best_x, best_y) {
+        (Some((_, gx)), Some((_, gy))) => format!("Grid {gx}-{gy} · {lvl}"),
+        _ => format!("({:.1}, {:.1}) · {lvl}", pt[0], pt[1]),
+    }
+}
+
 fn format_grid_level(pt: [f64; 3]) -> String {
     let gx = ((pt[0] / 6.0).round() as i32).clamp(0, 3) + 1;
     let gy = match ((pt[1] / 6.0).round() as i32).clamp(0, 2) {
@@ -2114,4 +3197,143 @@ fn format_grid_level(pt: [f64; 3]) -> String {
         "Roof"
     };
     format!("Grid {gx}-{gy} · {lvl}")
+}
+
+#[cfg(test)]
+mod tests {
+    use aecr_pig::{
+        ActorId, Command, ContentHash, ElementGuid, NodeId, NodeKind, NodePayload, PigNode,
+    };
+
+    use super::{extract_plan_viewport_scene, project_clash_reticle_pct};
+    use crate::error::AppError;
+    use crate::state::AppState;
+
+    #[test]
+    fn plan_viewport_extracts_live_grids_elements_and_updates_on_edit_add_delete()
+    -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let scene = extract_plan_viewport_scene(state.bus.graph(), &state.selected);
+        assert_eq!(scene.level_name, "Level 02");
+        assert_eq!(scene.grids.len(), 7);
+        assert_eq!(scene.columns.len(), 12);
+        assert_eq!(scene.beams.len(), 7);
+        assert_eq!(scene.walls.len(), 3);
+        assert_eq!(scene.slabs.len(), 1);
+        assert_eq!(scene.callouts.len(), 1);
+        assert_eq!(scene.callouts[0].label, "C-204");
+
+        // Add a new GridAxis '5' at X = 24.0 m and verify live plan updates.
+        let grid5_id = state.next_node_id();
+        state.apply_command(
+            "test",
+            Command::UpsertNode {
+                node: PigNode {
+                    id: grid5_id,
+                    guid: ElementGuid::from_seed(b"test-grid-5"),
+                    name: "Grid 5".to_owned(),
+                    kind: NodeKind::Datum,
+                    inputs: Vec::new(),
+                    anchors: Vec::new(),
+                    payload: NodePayload::GridAxis {
+                        start: [24.0, -1.2],
+                        end: [24.0, 13.2],
+                        label: "5".to_owned(),
+                    },
+                    content_hash: ContentHash::ZERO,
+                },
+            },
+        )?;
+        let scene_added = extract_plan_viewport_scene(state.bus.graph(), &state.selected);
+        assert_eq!(scene_added.grids.len(), 8);
+        assert!(scene_added.grids.iter().any(|g| g.label == "5"));
+
+        // Delete Column C-204 and verify column disappears from Level 02 plan.
+        state.select_node(Some(NodeId(14)));
+        let _ = state.delete_selected()?;
+        let scene_deleted = extract_plan_viewport_scene(state.bus.graph(), &state.selected);
+        assert_eq!(scene_deleted.columns.len(), 11);
+        assert!(scene_deleted.callouts.is_empty());
+
+        // Select a Beam on Level 02 and verify dynamic highlight & callout.
+        let b204_id = state
+            .bus
+            .graph()
+            .nodes()
+            .values()
+            .find(|n| n.name == "Beam B-204")
+            .map(|n| n.id)
+            .ok_or_else(|| AppError::InvalidInput("missing Beam B-204".to_owned()))?;
+        state.select_node(Some(b204_id));
+        let scene_beam = extract_plan_viewport_scene(state.bus.graph(), &state.selected);
+        assert_eq!(scene_beam.callouts.len(), 1);
+        assert_eq!(scene_beam.callouts[0].label, "B-204");
+        assert!(
+            scene_beam
+                .beams
+                .iter()
+                .any(|b| b.node_id == b204_id && b.selected)
+        );
+
+        // Add an unlinked wall at Level 02 elevation and verify it appears in plan.
+        let ts = state.alloc_timestamp();
+        let wall_id = state.next_node_id();
+        let _ = state.bus.apply(
+            ActorId::new("test"),
+            ts,
+            Command::UpsertNode {
+                node: PigNode {
+                    id: wall_id,
+                    guid: ElementGuid::from_seed(b"test-plan-wall"),
+                    name: "Partition Wall P-201".to_owned(),
+                    kind: NodeKind::SolidFeature,
+                    inputs: vec![NodeId(2)],
+                    anchors: Vec::new(),
+                    payload: NodePayload::BoxSolid {
+                        origin: [6.0, 3.0, 3.82],
+                        size: [6.0, 0.20, 3.0],
+                    },
+                    content_hash: ContentHash::ZERO,
+                },
+            },
+        )?;
+        let scene_wall = extract_plan_viewport_scene(state.bus.graph(), &state.selected);
+        assert_eq!(scene_wall.walls.len(), 4);
+        assert!(scene_wall.walls.iter().any(|w| w.node_id == wall_id));
+        Ok(())
+    }
+
+    #[test]
+    fn clash_reticle_projects_active_clash_within_viewport_bounds() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let clash1 = state
+            .active_clash()
+            .cloned()
+            .ok_or_else(|| AppError::InvalidInput("missing default active clash".to_owned()))?;
+        let pct1 = project_clash_reticle_pct(
+            &state.camera,
+            state.effective_origin_shift_m(),
+            clash1.clash_point,
+            616,
+            233,
+        )
+        .ok_or_else(|| AppError::InvalidInput("expected CLASH-0001 to project".to_owned()))?;
+        assert!((pct1.0 - 39.58).abs() < 1.0 && (pct1.1 - 51.43).abs() < 1.0);
+
+        state.select_and_focus_clash("CLASH-0002")?;
+        let clash2 = state
+            .active_clash()
+            .cloned()
+            .ok_or_else(|| AppError::InvalidInput("missing CLASH-0002".to_owned()))?;
+        let pct2 = project_clash_reticle_pct(
+            &state.camera,
+            state.effective_origin_shift_m(),
+            clash2.clash_point,
+            594,
+            244,
+        )
+        .ok_or_else(|| AppError::InvalidInput("focused CLASH-0002 failed projection".to_owned()))?;
+        assert!((pct2.0 - 50.0).abs() < 1.0 && (pct2.1 - 50.0).abs() < 1.0);
+        Ok(())
+    }
 }

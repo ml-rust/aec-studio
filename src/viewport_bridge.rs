@@ -3,8 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use aecr::coordination::{ClashStatus, DisciplineTag};
 use aecr_ai::SpatialDiffSession;
-use aecr_pig::{CadrGeometryCache, NodeId, NodePayload, PigSnapshot, VerificationPipeline};
+use aecr_arch::WallSpec;
+use aecr_pig::{
+    CadrGeometryCache, ElementGuid, NodeId, NodePayload, PigSnapshot, VerificationPipeline,
+};
 use aecr_view::{
     FACE_MAX_X, FACE_MAX_Y, FACE_MAX_Z, OrbitCamera, OverlayState, RenderMode, SceneBuilder,
     SceneMesh, SectionBox,
@@ -15,6 +19,7 @@ use dioxus_native::Widget;
 use kurbo::{Affine, Rect};
 use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 use peniko::{Blob, Color, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler};
+use serde::Deserialize as _;
 use wgpu_context::DeviceHandle;
 
 use crate::authoring::AuthoringTool;
@@ -47,6 +52,71 @@ pub struct FamilyPlacementGhost {
     pub dimensions_m: [f32; 3],
     /// Z-axis placement rotation in radians around `origin.xy`.
     pub rotation_rad: f32,
+}
+
+/// Host-coordinate AABB summary geometry for a federated external linked element.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkedSummaryBox {
+    /// Owning [`aecr::coordination::LinkedModel`] identifier.
+    pub link_id: String,
+    /// Persistent element IFC GlobalId.
+    pub guid: ElementGuid,
+    /// Owning engineering discipline tag.
+    pub discipline: DisciplineTag,
+    /// Minimum AABB corner `[x, y, z]` in host world meters.
+    pub aabb_min: [f64; 3],
+    /// Maximum AABB corner `[x, y, z]` in host world meters.
+    pub aabb_max: [f64; 3],
+    /// Whether this element participates in a tracked clash.
+    pub participates_in_clash: bool,
+}
+
+/// 3D clash intersection marker captured for live coordination rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClashMarker {
+    /// Stable clash identifier (for example, `"CLASH-0001"`).
+    pub id: String,
+    /// World-space 3D interference midpoint `[x, y, z]` in meters.
+    pub point: [f64; 3],
+    /// Current coordination workflow status.
+    pub status: ClashStatus,
+    /// Whether this clash is currently selected/focused in the studio.
+    pub selected: bool,
+}
+
+/// Unified tessellated triangle mesh ready for GPU upload or verification.
+///
+/// Combines `SceneBuilder` B-Rep solids, `CustomJson` parametric families, active
+/// reinforcement steel bars, active discipline geometry, and coordination clash markers,
+/// with all coordinates pre-shifted by `origin_shift_m` in `f64`.
+#[derive(Debug, Clone)]
+pub struct UnifiedSceneMesh {
+    /// Packed `xyz` vertex positions in meters relative to `origin_shift_m`.
+    pub positions: Vec<f32>,
+    /// Packed `xyz` unit normals.
+    pub normals: Vec<f32>,
+    /// Triangle vertex indices (`opaque_index_count` opaque followed by translucent indices).
+    pub indices: Vec<i32>,
+    /// Count of leading indices belonging to opaque geometry (`indices[..opaque_index_count]`).
+    pub opaque_index_count: u32,
+    /// Per-vertex instance index (`0..instance_nodes.len()`).
+    pub vertex_instance: Vec<i32>,
+    /// Packed column-major `4x4` per-instance model matrices.
+    pub instance_transforms: Vec<f32>,
+    /// Per-instance PIG [`NodeId`] (`NodeId(0)` for synthetic overlay instances).
+    pub instance_nodes: Vec<NodeId>,
+    /// Per-instance base RGBA color (`rgb` tint and `alpha` opacity).
+    pub instance_colors: Vec<[f32; 4]>,
+    /// Geodetic `f64` world origin shift applied before narrowing coordinates to `f32`.
+    pub origin_shift_m: [f64; 3],
+}
+
+impl UnifiedSceneMesh {
+    /// Returns `true` when the unified mesh contains zero triangle indices.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
 }
 
 /// Immutable frame snapshot synchronized from [`AppState`] into [`AecrViewportWidget`].
@@ -84,6 +154,14 @@ pub struct ViewportSnapshot {
     pub show_electrical: bool,
     /// Whether live 3D thermal envelope OTTV/RTTV facade heat-gain shading is active.
     pub show_thermal_envelope: bool,
+    /// Whether live 3D linked coordination geometry and clash intersection markers are active.
+    pub show_clash_markers: bool,
+    /// Currently selected / focused clash record identifier.
+    pub selected_clash_id: Option<String>,
+    /// Active external linked-model summary geometry transformed into host coordinates.
+    pub linked_summary: Vec<LinkedSummaryBox>,
+    /// Active 3D clash intersection markers from `clash_session`.
+    pub clash_markers: Vec<ClashMarker>,
     /// Active UI color theme driving viewport backdrop and grid palette.
     pub theme: ThemeMode,
     /// Active authoring tool (used for live 3D ghost solid preview).
@@ -110,6 +188,7 @@ impl ViewportSnapshot {
     /// Captures a [`ViewportSnapshot`] from `state`.
     #[must_use]
     pub fn from_state(state: &AppState) -> Self {
+        let (linked_summary, clash_markers) = build_clash_snapshot_items(state);
         Self {
             snapshot: state.bus.snapshot(),
             cadr_cache: state.cadr_cache.clone(),
@@ -127,6 +206,10 @@ impl ViewportSnapshot {
             show_civil_site: state.show_civil_site,
             show_electrical: state.show_electrical,
             show_thermal_envelope: state.show_thermal_envelope,
+            show_clash_markers: state.shows_clash_markers(),
+            selected_clash_id: state.active_clash().map(|c| c.id.clone()),
+            linked_summary,
+            clash_markers,
             theme: state.theme,
             active_tool: state.authoring.active_tool,
             pending_start: state.authoring.pending_start,
@@ -149,6 +232,60 @@ impl ViewportSnapshot {
             .with_origin_shift(self.origin_shift_m)
             .build::<CpuRuntime>(&CpuDevice::new())
     }
+}
+
+fn build_clash_snapshot_items(state: &AppState) -> (Vec<LinkedSummaryBox>, Vec<ClashMarker>) {
+    let clashes = state.clash_session.clashes();
+    let mut clashing_keys: BTreeSet<(&str, &ElementGuid)> = BTreeSet::new();
+    for rec in clashes {
+        if rec.status != ClashStatus::Resolved {
+            clashing_keys.insert((rec.link_a.as_str(), &rec.guid_a));
+            clashing_keys.insert((rec.link_b.as_str(), &rec.guid_b));
+        }
+    }
+
+    let bounds_empty = state.world_bounds.is_empty();
+    let wb_min = state.world_bounds.min;
+    let wb_max = state.world_bounds.max;
+    let mut linked_summary = Vec::new();
+    for link in &state.linked_models {
+        if link.id == "LINK-ARCH" {
+            continue;
+        }
+        for elem in &link.elements {
+            let participates = clashing_keys.contains(&(link.id.as_str(), &elem.guid));
+            let overlaps_host = bounds_empty
+                || (elem.aabb_max[0] >= wb_min[0] - 1.0
+                    && elem.aabb_min[0] <= wb_max[0] + 1.0
+                    && elem.aabb_max[1] >= wb_min[1] - 1.0
+                    && elem.aabb_min[1] <= wb_max[1] + 1.0
+                    && elem.aabb_max[2] >= wb_min[2] - 1.0
+                    && elem.aabb_min[2] <= wb_max[2] + 0.5);
+            if participates || overlaps_host {
+                linked_summary.push(LinkedSummaryBox {
+                    link_id: link.id.clone(),
+                    guid: elem.guid.clone(),
+                    discipline: link.discipline.clone(),
+                    aabb_min: elem.aabb_min,
+                    aabb_max: elem.aabb_max,
+                    participates_in_clash: participates,
+                });
+            }
+        }
+    }
+
+    let active_id = state.active_clash().map(|c| c.id.as_str());
+    let clash_markers = clashes
+        .iter()
+        .map(|rec| ClashMarker {
+            id: rec.id.clone(),
+            point: rec.clash_point,
+            status: rec.status,
+            selected: active_id == Some(rec.id.as_str()),
+        })
+        .collect();
+
+    (linked_summary, clash_markers)
 }
 
 fn build_family_ghost_from_state(state: &AppState) -> Option<FamilyPlacementGhost> {
@@ -179,6 +316,8 @@ pub struct ViewportBridgeState {
     pub latest: ViewportSnapshot,
     /// Last painted physical pixel dimensions `(width, height)` reported by Blitz layout.
     pub last_size: (u32, u32),
+    /// Whether [`AecrViewportWidget::paint`] has observed an actual layout size yet.
+    pub has_painted: bool,
     /// Whether a redraw is pending for the next paint cycle.
     pub dirty: bool,
 }
@@ -192,6 +331,7 @@ pub fn new_shared_bridge(state: &AppState) -> SharedViewportBridge {
     Arc::new(Mutex::new(ViewportBridgeState {
         latest: ViewportSnapshot::from_state(state),
         last_size: state.viewport_size,
+        has_painted: false,
         dirty: true,
     }))
 }
@@ -209,6 +349,8 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &AppState) {
             || guard.latest.show_civil_site != state.show_civil_site
             || guard.latest.show_electrical != state.show_electrical
             || guard.latest.show_thermal_envelope != state.show_thermal_envelope
+            || guard.latest.show_clash_markers != state.shows_clash_markers()
+            || guard.latest.selected_clash_id != state.selected_clash_id
             || guard.latest.section_enabled != state.section_enabled
             || guard.latest.section_box != state.section_box
             || guard.latest.analysis_overlay != state.analysis_overlay
@@ -227,6 +369,15 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &AppState) {
 #[must_use]
 pub fn bridge_size(bridge: &SharedViewportBridge) -> Option<(u32, u32)> {
     bridge.lock().ok().map(|guard| guard.last_size)
+}
+
+/// Reads the viewport dimensions from `bridge` only after [`AecrViewportWidget::paint`] has run.
+#[must_use]
+pub fn bridge_painted_size(bridge: &SharedViewportBridge) -> Option<(u32, u32)> {
+    bridge
+        .lock()
+        .ok()
+        .and_then(|guard| guard.has_painted.then_some(guard.last_size))
 }
 
 /// Structural element category for physically faithful FEA displacement contours.
@@ -369,6 +520,690 @@ impl CachedCpuScene {
 
     fn is_empty(&self) -> bool {
         self.indices.is_empty()
+    }
+
+    fn pack_unified_gpu_mesh(&self, snap: &ViewportSnapshot) -> UnifiedSceneMesh {
+        let mut positions = self.positions.clone();
+        let mut normals = self.normals.clone();
+        let mut vertex_instance = self.vertex_instance.clone();
+        let mut instance_transforms = self.instance_transforms.clone();
+        let mut instance_nodes = self.instance_nodes.clone();
+
+        let xray_active = snap.show_rebar_cages
+            || snap.show_mep_systems
+            || snap.show_electrical
+            || snap.show_clash_markers;
+        let mut instance_colors: Vec<[f32; 4]> = self
+            .instance_nodes
+            .iter()
+            .enumerate()
+            .map(|(idx, node_id)| {
+                let rgb = self
+                    .instance_color_overrides
+                    .get(idx)
+                    .copied()
+                    .flatten()
+                    .unwrap_or_else(|| {
+                        architectural_material_color(&snap.snapshot, *node_id, idx, snap.theme)
+                    });
+                let alpha = if xray_active {
+                    match self
+                        .instance_xray_roles
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(RebarXrayRole::Opaque)
+                    {
+                        role if !is_role_xray_for_mode(role, snap) => 1.0,
+                        RebarXrayRole::SuspendedSlab => 0.12,
+                        RebarXrayRole::FrameMember | RebarXrayRole::CoreWall => 0.22,
+                        RebarXrayRole::Opaque => 1.0,
+                    }
+                } else {
+                    1.0
+                };
+                [rgb[0], rgb[1], rgb[2], alpha]
+            })
+            .collect();
+
+        let mut opaque_indices = Vec::with_capacity(self.indices.len());
+        let mut alpha_indices = Vec::new();
+        for tri in self.indices.as_chunks::<3>().0 {
+            let Ok(i0) = usize::try_from(tri[0]) else {
+                continue;
+            };
+            let inst_idx = vertex_instance
+                .get(i0)
+                .copied()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            let alpha = instance_colors.get(inst_idx).map_or(1.0, |c| c[3]);
+            if alpha < 0.999 {
+                alpha_indices.extend_from_slice(tri);
+            } else {
+                opaque_indices.extend_from_slice(tri);
+            }
+        }
+
+        let shift = self.origin_shift_m;
+        if snap.show_rebar_cages {
+            append_rebar_bars_unified(
+                self,
+                snap,
+                shift,
+                &mut positions,
+                &mut normals,
+                &mut opaque_indices,
+                &mut vertex_instance,
+                &mut instance_transforms,
+                &mut instance_nodes,
+                &mut instance_colors,
+            );
+        }
+        if snap.show_mep_systems {
+            append_mep_systems_unified(
+                snap.theme,
+                shift,
+                &mut positions,
+                &mut normals,
+                &mut opaque_indices,
+                &mut vertex_instance,
+                &mut instance_transforms,
+                &mut instance_nodes,
+                &mut instance_colors,
+            );
+        }
+        if snap.show_electrical {
+            append_electrical_system_unified(
+                snap.theme,
+                shift,
+                &mut positions,
+                &mut normals,
+                &mut opaque_indices,
+                &mut vertex_instance,
+                &mut instance_transforms,
+                &mut instance_nodes,
+                &mut instance_colors,
+            );
+        }
+        if snap.show_civil_site {
+            append_civil_site_unified(
+                snap.theme,
+                shift,
+                &mut positions,
+                &mut normals,
+                &mut opaque_indices,
+                &mut alpha_indices,
+                &mut vertex_instance,
+                &mut instance_transforms,
+                &mut instance_nodes,
+                &mut instance_colors,
+            );
+        }
+        if snap.show_thermal_envelope {
+            append_thermal_envelope_unified(
+                snap.theme,
+                shift,
+                &mut positions,
+                &mut normals,
+                &mut alpha_indices,
+                &mut vertex_instance,
+                &mut instance_transforms,
+                &mut instance_nodes,
+                &mut instance_colors,
+            );
+        }
+        if snap.show_clash_markers {
+            append_clash_coord_unified(
+                snap,
+                shift,
+                &mut positions,
+                &mut normals,
+                &mut opaque_indices,
+                &mut alpha_indices,
+                &mut vertex_instance,
+                &mut instance_transforms,
+                &mut instance_nodes,
+                &mut instance_colors,
+            );
+        }
+
+        let opaque_index_count = u32::try_from(opaque_indices.len()).unwrap_or(u32::MAX);
+        opaque_indices.extend_from_slice(&alpha_indices);
+
+        UnifiedSceneMesh {
+            positions,
+            normals,
+            indices: opaque_indices,
+            opaque_index_count,
+            vertex_instance,
+            instance_transforms,
+            instance_nodes,
+            instance_colors,
+            origin_shift_m: self.origin_shift_m,
+        }
+    }
+}
+
+/// Builds a [`UnifiedSceneMesh`] combining PIG solids, `CustomJson` families, rebar bars, and
+/// active discipline overlays, all shifted by `snap.origin_shift_m` in `f64`.
+#[must_use]
+pub(crate) fn build_unified_gpu_mesh(snap: &ViewportSnapshot) -> Option<UnifiedSceneMesh> {
+    let cpu = CachedCpuScene::build(snap)?;
+    Some(cpu.pack_unified_gpu_mesh(snap))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_overlay_instance(
+    color: [f32; 4],
+    instance_transforms: &mut Vec<f32>,
+    instance_nodes: &mut Vec<NodeId>,
+    instance_colors: &mut Vec<[f32; 4]>,
+) -> i32 {
+    let idx = instance_nodes.len() as i32;
+    instance_nodes.push(NodeId(0));
+    instance_colors.push(color);
+    instance_transforms.extend_from_slice(&[
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ]);
+    idx
+}
+
+#[inline]
+fn shift_point_f64(pt: [f64; 3], origin_shift_m: [f64; 3]) -> [f32; 3] {
+    [
+        (pt[0] - origin_shift_m[0]) as f32,
+        (pt[1] - origin_shift_m[1]) as f32,
+        (pt[2] - origin_shift_m[2]) as f32,
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_rebar_bars_unified(
+    scene: &CachedCpuScene,
+    snap: &ViewportSnapshot,
+    origin_shift_m: [f64; 3],
+    positions: &mut Vec<f32>,
+    normals: &mut Vec<f32>,
+    indices: &mut Vec<i32>,
+    vertex_instance: &mut Vec<i32>,
+    instance_transforms: &mut Vec<f32>,
+    instance_nodes: &mut Vec<NodeId>,
+    instance_colors: &mut Vec<[f32; 4]>,
+) {
+    let mut active_cages = scene.rebar_cages.clone();
+    for &sel_id in &snap.selected {
+        if !active_cages.iter().any(|c| c.node_id == sel_id)
+            && let Some(node) = snap.snapshot.nodes.get(&sel_id)
+            && let Ok(Some(extra)) = build_member_rebar_schedule(node)
+        {
+            active_cages.push(extra);
+        }
+    }
+    if active_cages.is_empty() {
+        return;
+    }
+
+    let link_color = match snap.theme {
+        ThemeMode::Dark => [24.0 / 255.0, 198.0 / 255.0, 232.0 / 255.0, 1.0],
+        ThemeMode::Light => [8.0 / 255.0, 145.0 / 255.0, 178.0 / 255.0, 1.0],
+    };
+    let main_color = match snap.theme {
+        ThemeMode::Dark => [242.0 / 255.0, 152.0 / 255.0, 44.0 / 255.0, 1.0],
+        ThemeMode::Light => [214.0 / 255.0, 102.0 / 255.0, 16.0 / 255.0, 1.0],
+    };
+    let link_inst = push_overlay_instance(
+        link_color,
+        instance_transforms,
+        instance_nodes,
+        instance_colors,
+    );
+    let main_inst = push_overlay_instance(
+        main_color,
+        instance_transforms,
+        instance_nodes,
+        instance_colors,
+    );
+
+    let mut buffers = MeshBuffers {
+        positions,
+        normals,
+        indices,
+        vertex_instance,
+    };
+
+    for sched in &active_cages {
+        let shifted_origin = [
+            sched.world_origin[0] - origin_shift_m[0],
+            sched.world_origin[1] - origin_shift_m[1],
+            sched.world_origin[2] - origin_shift_m[2],
+        ];
+        for bar in &sched.cage.bars {
+            let is_link = bar.shape_code == "51" || bar.diameter_mm <= 12;
+            let inst_idx = if is_link { link_inst } else { main_inst };
+            let r = if is_link {
+                0.011_f32
+            } else {
+                (bar.diameter_mm as f32 * 0.0007).max(0.014)
+            };
+            let pts = bar.points();
+            for pair in pts.windows(2) {
+                let pa = cage_point_to_world(shifted_origin, sched.swap_xy_axes, pair[0]);
+                let pb = cage_point_to_world(shifted_origin, sched.swap_xy_axes, pair[1]);
+                let dx = pb[0] - pa[0];
+                let dy = pb[1] - pa[1];
+                let dz = pb[2] - pa[2];
+                if dx * dx + dy * dy + dz * dz > 1e-8 {
+                    buffers.push_tapered_limb(pa, pb, r, r, 6, inst_idx);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_mep_systems_unified(
+    theme: ThemeMode,
+    origin_shift_m: [f64; 3],
+    positions: &mut Vec<f32>,
+    normals: &mut Vec<f32>,
+    indices: &mut Vec<i32>,
+    vertex_instance: &mut Vec<i32>,
+    instance_transforms: &mut Vec<f32>,
+    instance_nodes: &mut Vec<NodeId>,
+    instance_colors: &mut Vec<[f32; 4]>,
+) {
+    let Ok(report) = meridian_mep_system() else {
+        return;
+    };
+    let mut buffers = MeshBuffers {
+        positions,
+        normals,
+        indices,
+        vertex_instance,
+    };
+    for seg in &report.boxes {
+        let c = mep_element_color(seg.kind, theme);
+        let inst = push_overlay_instance(
+            [c[0], c[1], c[2], 1.0],
+            instance_transforms,
+            instance_nodes,
+            instance_colors,
+        );
+        buffers.push_box(
+            shift_point_f64(seg.origin, origin_shift_m),
+            seg.size.map(|v| v as f32),
+            inst,
+        );
+    }
+    for pipe in &report.pipes {
+        let c = mep_element_color(pipe.kind, theme);
+        let inst = push_overlay_instance(
+            [c[0], c[1], c[2], 1.0],
+            instance_transforms,
+            instance_nodes,
+            instance_colors,
+        );
+        let a = shift_point_f64(pipe.start, origin_shift_m);
+        let b = shift_point_f64(pipe.end, origin_shift_m);
+        let r = (pipe.outer_diameter_m * 0.5) as f32;
+        buffers.push_tapered_limb(a, b, r, r, 10, inst);
+        buffers.push_geodesic_ellipsoid(a, [r, r, r], 1, inst);
+        buffers.push_geodesic_ellipsoid(b, [r, r, r], 1, inst);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_electrical_system_unified(
+    theme: ThemeMode,
+    origin_shift_m: [f64; 3],
+    positions: &mut Vec<f32>,
+    normals: &mut Vec<f32>,
+    indices: &mut Vec<i32>,
+    vertex_instance: &mut Vec<i32>,
+    instance_transforms: &mut Vec<f32>,
+    instance_nodes: &mut Vec<NodeId>,
+    instance_colors: &mut Vec<[f32; 4]>,
+) {
+    let Ok(report) = meridian_electrical_system() else {
+        return;
+    };
+    let mut buffers = MeshBuffers {
+        positions,
+        normals,
+        indices,
+        vertex_instance,
+    };
+    for seg in &report.boxes {
+        let c = electrical_element_color(seg.kind, theme);
+        let inst = push_overlay_instance(
+            [c[0], c[1], c[2], 1.0],
+            instance_transforms,
+            instance_nodes,
+            instance_colors,
+        );
+        buffers.push_box(
+            shift_point_f64(seg.origin, origin_shift_m),
+            seg.size.map(|v| v as f32),
+            inst,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_civil_site_unified(
+    theme: ThemeMode,
+    origin_shift_m: [f64; 3],
+    positions: &mut Vec<f32>,
+    normals: &mut Vec<f32>,
+    opaque_indices: &mut Vec<i32>,
+    alpha_indices: &mut Vec<i32>,
+    vertex_instance: &mut Vec<i32>,
+    instance_transforms: &mut Vec<f32>,
+    instance_nodes: &mut Vec<NodeId>,
+    instance_colors: &mut Vec<[f32; 4]>,
+) {
+    let Ok(site) = meridian_civil_site() else {
+        return;
+    };
+    let shift_f = [
+        origin_shift_m[0] as f32,
+        origin_shift_m[1] as f32,
+        origin_shift_m[2] as f32,
+    ];
+    let road_col = match theme {
+        ThemeMode::Dark => [0.165, 0.180, 0.205, 1.0],
+        ThemeMode::Light => [0.210, 0.225, 0.255, 1.0],
+    };
+    let road_inst = push_overlay_instance(
+        road_col,
+        instance_transforms,
+        instance_nodes,
+        instance_colors,
+    );
+    let curb_inst = push_overlay_instance(
+        [0.775, 0.795, 0.820, 1.0],
+        instance_transforms,
+        instance_nodes,
+        instance_colors,
+    );
+    let yellow_inst = push_overlay_instance(
+        [0.960, 0.775, 0.125, 1.0],
+        instance_transforms,
+        instance_nodes,
+        instance_colors,
+    );
+    let white_inst = push_overlay_instance(
+        [0.935, 0.955, 0.975, 1.0],
+        instance_transforms,
+        instance_nodes,
+        instance_colors,
+    );
+    let headwall_inst = push_overlay_instance(
+        [0.680, 0.715, 0.755, 1.0],
+        instance_transforms,
+        instance_nodes,
+        instance_colors,
+    );
+    let water_inst = push_overlay_instance(
+        [0.115, 0.495, 0.840, 0.72],
+        instance_transforms,
+        instance_nodes,
+        instance_colors,
+    );
+
+    let mut terrain_band_insts = Vec::with_capacity(16);
+    for band in 0..16_usize {
+        let z = -3.0 + band as f32 * 0.45;
+        let c = hypsometric_terrain_color(z, theme);
+        terrain_band_insts.push(push_overlay_instance(
+            [c[0], c[1], c[2], 1.0],
+            instance_transforms,
+            instance_nodes,
+            instance_colors,
+        ));
+    }
+
+    for tri in &site.triangles {
+        let shifted_pts = [
+            [
+                tri.pts[0][0] - shift_f[0],
+                tri.pts[0][1] - shift_f[1],
+                tri.pts[0][2] - shift_f[2],
+            ],
+            [
+                tri.pts[1][0] - shift_f[0],
+                tri.pts[1][1] - shift_f[1],
+                tri.pts[1][2] - shift_f[2],
+            ],
+            [
+                tri.pts[2][0] - shift_f[0],
+                tri.pts[2][1] - shift_f[1],
+                tri.pts[2][2] - shift_f[2],
+            ],
+        ];
+        if tri.kind == CivilSurfaceKind::OsdWater {
+            let mut buffers = MeshBuffers {
+                positions,
+                normals,
+                indices: alpha_indices,
+                vertex_instance,
+            };
+            buffers.push_tri(shifted_pts, tri.normal, water_inst);
+            continue;
+        }
+        let inst = match tri.kind {
+            CivilSurfaceKind::Terrain => {
+                let z_avg = (tri.pts[0][2] + tri.pts[1][2] + tri.pts[2][2]) / 3.0;
+                let band = (((z_avg + 3.0) / 0.45).round() as isize).clamp(0, 15) as usize;
+                terrain_band_insts[band]
+            }
+            CivilSurfaceKind::RoadAsphalt => road_inst,
+            CivilSurfaceKind::RoadCurb => curb_inst,
+            CivilSurfaceKind::RoadMarkingYellow => yellow_inst,
+            CivilSurfaceKind::RoadMarkingWhite => white_inst,
+            CivilSurfaceKind::OsdHeadwall => headwall_inst,
+            CivilSurfaceKind::OsdWater => water_inst,
+        };
+        let mut buffers = MeshBuffers {
+            positions,
+            normals,
+            indices: opaque_indices,
+            vertex_instance,
+        };
+        buffers.push_tri(shifted_pts, tri.normal, inst);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_thermal_envelope_unified(
+    theme: ThemeMode,
+    origin_shift_m: [f64; 3],
+    positions: &mut Vec<f32>,
+    normals: &mut Vec<f32>,
+    alpha_indices: &mut Vec<i32>,
+    vertex_instance: &mut Vec<i32>,
+    instance_transforms: &mut Vec<f32>,
+    instance_nodes: &mut Vec<NodeId>,
+    instance_colors: &mut Vec<[f32; 4]>,
+) {
+    let Ok(report) = meridian_thermal_envelope() else {
+        return;
+    };
+    for surf in &report.surfaces {
+        let base_col = thermal_heat_gain_color(surf.heat_gain_w_m2, theme);
+        let inst = push_overlay_instance(
+            [base_col[0], base_col[1], base_col[2], 0.56],
+            instance_transforms,
+            instance_nodes,
+            instance_colors,
+        );
+        let o = shift_point_f64(surf.origin, origin_shift_m);
+        let s = surf.size.map(|v| v as f32);
+        let mut buffers = MeshBuffers {
+            positions,
+            normals,
+            indices: alpha_indices,
+            vertex_instance,
+        };
+        match surf.orientation {
+            ThermalOrientation::Roof => {
+                let z = o[2] + s[2] * 0.5;
+                buffers.push_quad(
+                    [
+                        [o[0], o[1], z],
+                        [o[0] + s[0], o[1], z],
+                        [o[0] + s[0], o[1] + s[1], z],
+                        [o[0], o[1] + s[1], z],
+                    ],
+                    [0.0, 0.0, 1.0],
+                    inst,
+                );
+            }
+            ThermalOrientation::North | ThermalOrientation::South => {
+                let y = o[1] + s[1] * 0.5;
+                let nrm = if surf.orientation == ThermalOrientation::North {
+                    [0.0, 1.0, 0.0]
+                } else {
+                    [0.0, -1.0, 0.0]
+                };
+                buffers.push_quad(
+                    [
+                        [o[0], y, o[2]],
+                        [o[0] + s[0], y, o[2]],
+                        [o[0] + s[0], y, o[2] + s[2]],
+                        [o[0], y, o[2] + s[2]],
+                    ],
+                    nrm,
+                    inst,
+                );
+            }
+            ThermalOrientation::East | ThermalOrientation::West => {
+                let x = o[0] + s[0] * 0.5;
+                let nrm = if surf.orientation == ThermalOrientation::East {
+                    [1.0, 0.0, 0.0]
+                } else {
+                    [-1.0, 0.0, 0.0]
+                };
+                buffers.push_quad(
+                    [
+                        [x, o[1], o[2]],
+                        [x, o[1] + s[1], o[2]],
+                        [x, o[1] + s[1], o[2] + s[2]],
+                        [x, o[1], o[2] + s[2]],
+                    ],
+                    nrm,
+                    inst,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_clash_coord_unified(
+    snap: &ViewportSnapshot,
+    origin_shift_m: [f64; 3],
+    positions: &mut Vec<f32>,
+    normals: &mut Vec<f32>,
+    opaque_indices: &mut Vec<i32>,
+    alpha_indices: &mut Vec<i32>,
+    vertex_instance: &mut Vec<i32>,
+    instance_transforms: &mut Vec<f32>,
+    instance_nodes: &mut Vec<NodeId>,
+    instance_colors: &mut Vec<[f32; 4]>,
+) {
+    for box_item in &snap.linked_summary {
+        let rgb = linked_discipline_color(&box_item.discipline);
+        let alpha = if box_item.participates_in_clash {
+            1.0
+        } else {
+            0.35
+        };
+        let inst = push_overlay_instance(
+            [rgb[0], rgb[1], rgb[2], alpha],
+            instance_transforms,
+            instance_nodes,
+            instance_colors,
+        );
+        let o = shift_point_f64(box_item.aabb_min, origin_shift_m);
+        let size = [
+            (box_item.aabb_max[0] - box_item.aabb_min[0]).max(0.02) as f32,
+            (box_item.aabb_max[1] - box_item.aabb_min[1]).max(0.02) as f32,
+            (box_item.aabb_max[2] - box_item.aabb_min[2]).max(0.02) as f32,
+        ];
+        let target_indices = if alpha < 0.999 {
+            &mut *alpha_indices
+        } else {
+            &mut *opaque_indices
+        };
+        let mut buffers = MeshBuffers {
+            positions,
+            normals,
+            indices: target_indices,
+            vertex_instance,
+        };
+        buffers.push_box(o, size, inst);
+    }
+
+    for marker in &snap.clash_markers {
+        if marker.status == ClashStatus::Resolved && !marker.selected {
+            continue;
+        }
+        let rgb = clash_status_color(marker.status);
+        let inst = push_overlay_instance(
+            [rgb[0], rgb[1], rgb[2], 1.0],
+            instance_transforms,
+            instance_nodes,
+            instance_colors,
+        );
+        let center = shift_point_f64(marker.point, origin_shift_m);
+        let r = if marker.selected { 0.36_f32 } else { 0.24_f32 };
+        {
+            let mut buffers = MeshBuffers {
+                positions,
+                normals,
+                indices: opaque_indices,
+                vertex_instance,
+            };
+            buffers.push_geodesic_ellipsoid(center, [r, r, r], 2, inst);
+        }
+        if marker.selected {
+            let halo_inst = push_overlay_instance(
+                [rgb[0], rgb[1], rgb[2], 0.36],
+                instance_transforms,
+                instance_nodes,
+                instance_colors,
+            );
+            let hr = r * 1.45;
+            let mut buffers = MeshBuffers {
+                positions,
+                normals,
+                indices: alpha_indices,
+                vertex_instance,
+            };
+            buffers.push_geodesic_ellipsoid(center, [hr, hr, hr], 1, halo_inst);
+        }
+    }
+}
+
+fn linked_discipline_color(discipline: &DisciplineTag) -> [f32; 3] {
+    match discipline {
+        DisciplineTag::Structure => [0.945, 0.640, 0.145],
+        DisciplineTag::Mechanical => [0.095, 0.765, 0.855],
+        DisciplineTag::Electrical => [0.955, 0.770, 0.175],
+        DisciplineTag::Plumbing => [0.220, 0.640, 0.960],
+        DisciplineTag::Fire => [0.940, 0.340, 0.240],
+        DisciplineTag::Architecture => [0.450, 0.620, 0.850],
+        DisciplineTag::Civil | DisciplineTag::Other(_) => [0.640, 0.710, 0.790],
+    }
+}
+
+const fn clash_status_color(status: ClashStatus) -> [f32; 3] {
+    match status {
+        ClashStatus::Active => [0.960, 0.220, 0.220],
+        ClashStatus::Reviewed => [0.960, 0.620, 0.043],
+        ClashStatus::Approved => [0.231, 0.510, 0.965],
+        ClashStatus::Resolved => [0.063, 0.725, 0.506],
     }
 }
 
@@ -1395,6 +2230,26 @@ fn append_family_custom_json_meshes(
         let NodePayload::CustomJson(val) = &node.payload else {
             continue;
         };
+        if let Ok(wall) = WallSpec::deserialize(val) {
+            let dx = wall.end[0] - wall.start[0];
+            let dy = wall.end[1] - wall.start[1];
+            let len = dx.hypot(dy);
+            let thick = wall.assembly.total_thickness_m().max(0.05);
+            if len > 1e-4 && wall.height_m > 1e-4 {
+                let origin = shift_point_f64(
+                    [wall.start[0], wall.start[1], wall.base_elevation_m],
+                    origin_shift_m,
+                );
+                let rot_rad = dy.atan2(dx) as f32;
+                let inst_idx = push_part(node_id, None, [origin[0], origin[1]], rot_rad);
+                buffers.push_box(
+                    [origin[0], origin[1] - (thick as f32) * 0.5, origin[2]],
+                    [len as f32, thick as f32, wall.height_m as f32],
+                    inst_idx,
+                );
+            }
+            continue;
+        }
         let Some(origin_f64) = parse_json_vec3_f64(val.get("origin")) else {
             continue;
         };
@@ -1748,6 +2603,7 @@ impl Widget for AecrViewportWidget {
         let snap = match self.bridge.lock() {
             Ok(mut guard) => {
                 guard.last_size = (width, height);
+                guard.has_painted = true;
                 guard.dirty = false;
                 guard.latest.clone()
             }
@@ -2034,13 +2890,16 @@ fn rasterize_cpu_scene(
         if snap.show_electrical {
             draw_electrical_system_3d(&ctx, &mut color_buf, &mut depth_buf);
         }
+        if snap.show_clash_markers {
+            draw_clash_coordination_3d(&ctx, snap, &mut color_buf, &mut depth_buf);
+        }
         rasterize_xray_concrete_shells(
             &ctx,
             scene,
             &instance_states,
             &opaque_depth,
             &mut color_buf,
-            snap.show_mep_systems || snap.show_electrical,
+            snap.show_mep_systems || snap.show_electrical || snap.show_clash_markers,
         );
         Some(opaque_depth)
     } else {
@@ -2214,6 +3073,215 @@ fn rasterize_cpu_scene(
     }
 
     Some(color_buf)
+}
+
+/// Renders active external linked-model summary boxes and 3D clash intersection beacons.
+fn draw_clash_coordination_3d(
+    ctx: &RasterContext<'_>,
+    snap: &ViewportSnapshot,
+    color_buf: &mut [u8],
+    depth_buf: &mut [f32],
+) {
+    let shift = snap.origin_shift_m;
+
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut indices = Vec::new();
+    let mut vertex_instance = Vec::new();
+    let mut inst_colors: Vec<([f32; 3], bool)> = Vec::new();
+
+    {
+        let mut buffers = MeshBuffers {
+            positions: &mut positions,
+            normals: &mut normals,
+            indices: &mut indices,
+            vertex_instance: &mut vertex_instance,
+        };
+        for box_item in &snap.linked_summary {
+            let inst_idx = inst_colors.len() as i32;
+            inst_colors.push((
+                linked_discipline_color(&box_item.discipline),
+                box_item.participates_in_clash,
+            ));
+            let o = shift_point_f64(box_item.aabb_min, shift);
+            let size = [
+                (box_item.aabb_max[0] - box_item.aabb_min[0]).max(0.02) as f32,
+                (box_item.aabb_max[1] - box_item.aabb_min[1]).max(0.02) as f32,
+                (box_item.aabb_max[2] - box_item.aabb_min[2]).max(0.02) as f32,
+            ];
+            buffers.push_box(o, size, inst_idx);
+        }
+    }
+
+    let mut identity_transforms = Vec::with_capacity(inst_colors.len() * 16);
+    for _ in 0..inst_colors.len() {
+        identity_transforms.extend_from_slice(&[
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]);
+    }
+    let edges = extract_feature_edges(&positions, &indices, &vertex_instance, &identity_transforms);
+
+    for tri in indices.as_chunks::<3>().0 {
+        let (Ok(i0), Ok(i1), Ok(i2)) = (
+            usize::try_from(tri[0]),
+            usize::try_from(tri[1]),
+            usize::try_from(tri[2]),
+        ) else {
+            continue;
+        };
+        let inst_idx = usize::try_from(vertex_instance[i0]).unwrap_or(0);
+        let (base_col, opaque) = inst_colors
+            .get(inst_idx)
+            .copied()
+            .unwrap_or(([0.65, 0.72, 0.80], true));
+        let pts = [
+            [
+                positions[i0 * 3],
+                positions[i0 * 3 + 1],
+                positions[i0 * 3 + 2],
+            ],
+            [
+                positions[i1 * 3],
+                positions[i1 * 3 + 1],
+                positions[i1 * 3 + 2],
+            ],
+            [
+                positions[i2 * 3],
+                positions[i2 * 3 + 1],
+                positions[i2 * 3 + 2],
+            ],
+        ];
+        let nrm = [normals[i0 * 3], normals[i0 * 3 + 1], normals[i0 * 3 + 2]];
+        if opaque {
+            rasterize_world_tri_shaded(
+                ctx,
+                pts,
+                nrm,
+                0.24,
+                26.0,
+                |_| base_col,
+                color_buf,
+                depth_buf,
+            );
+        } else {
+            rasterize_world_tri_shaded_alpha(
+                ctx,
+                pts,
+                nrm,
+                0.15,
+                20.0,
+                0.35,
+                0.0,
+                |_| base_col,
+                color_buf,
+                depth_buf,
+            );
+        }
+    }
+
+    let edge_rgba = match ctx.theme {
+        ThemeMode::Dark => [15_u8, 23, 42, 200],
+        ThemeMode::Light => [30_u8, 41, 59, 185],
+    };
+    for (a, b, inst_idx) in edges {
+        if inst_colors.get(inst_idx).is_some_and(|(_, opq)| *opq) {
+            draw_edge_line_3d(
+                color_buf,
+                depth_buf,
+                ctx.width,
+                ctx.height,
+                &ctx.vp,
+                a,
+                b,
+                edge_rgba,
+                &ctx.section_planes,
+                ctx.section_enabled,
+            );
+        }
+    }
+
+    // Render 3D clash intersection beacons and translucent focus halo.
+    let mut b_pos = Vec::new();
+    let mut b_nrm = Vec::new();
+    let mut b_idx = Vec::new();
+    let mut b_vi = Vec::new();
+    let mut marker_colors: Vec<([f32; 3], bool)> = Vec::new();
+    {
+        let mut buffers = MeshBuffers {
+            positions: &mut b_pos,
+            normals: &mut b_nrm,
+            indices: &mut b_idx,
+            vertex_instance: &mut b_vi,
+        };
+        for marker in &snap.clash_markers {
+            if marker.status == ClashStatus::Resolved && !marker.selected {
+                continue;
+            }
+            let center = shift_point_f64(marker.point, shift);
+            let col = clash_status_color(marker.status);
+            let core_inst = marker_colors.len() as i32;
+            marker_colors.push((col, false));
+            let r = if marker.selected { 0.36_f32 } else { 0.24_f32 };
+            buffers.push_geodesic_ellipsoid(center, [r, r, r], 2, core_inst);
+            if marker.selected {
+                let halo_inst = marker_colors.len() as i32;
+                marker_colors.push((col, true));
+                let hr = r * 1.45;
+                buffers.push_geodesic_ellipsoid(center, [hr, hr, hr], 1, halo_inst);
+            }
+        }
+    }
+
+    for pass_halo in [false, true] {
+        for tri in b_idx.as_chunks::<3>().0 {
+            let (Ok(i0), Ok(i1), Ok(i2)) = (
+                usize::try_from(tri[0]),
+                usize::try_from(tri[1]),
+                usize::try_from(tri[2]),
+            ) else {
+                continue;
+            };
+            let inst_idx = usize::try_from(b_vi[i0]).unwrap_or(0);
+            let (col, is_halo) = marker_colors
+                .get(inst_idx)
+                .copied()
+                .unwrap_or(([0.96, 0.22, 0.22], false));
+            if is_halo != pass_halo {
+                continue;
+            }
+            let pts = [
+                [b_pos[i0 * 3], b_pos[i0 * 3 + 1], b_pos[i0 * 3 + 2]],
+                [b_pos[i1 * 3], b_pos[i1 * 3 + 1], b_pos[i1 * 3 + 2]],
+                [b_pos[i2 * 3], b_pos[i2 * 3 + 1], b_pos[i2 * 3 + 2]],
+            ];
+            let nrm = [b_nrm[i0 * 3], b_nrm[i0 * 3 + 1], b_nrm[i0 * 3 + 2]];
+            if is_halo {
+                rasterize_world_tri_shaded_alpha(
+                    ctx,
+                    pts,
+                    nrm,
+                    0.20,
+                    24.0,
+                    0.34,
+                    0.35,
+                    |_| col,
+                    color_buf,
+                    depth_buf,
+                );
+            } else {
+                rasterize_world_tri_shaded(
+                    ctx,
+                    pts,
+                    nrm,
+                    0.35,
+                    36.0,
+                    |_| col,
+                    color_buf,
+                    depth_buf,
+                );
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3548,7 +4616,7 @@ fn is_role_xray_for_mode(role: RebarXrayRole, snap: &ViewportSnapshot) -> bool {
             role,
             RebarXrayRole::FrameMember | RebarXrayRole::SuspendedSlab
         )
-    } else if snap.show_mep_systems || snap.show_electrical {
+    } else if snap.show_mep_systems || snap.show_electrical || snap.show_clash_markers {
         matches!(
             role,
             RebarXrayRole::FrameMember | RebarXrayRole::SuspendedSlab | RebarXrayRole::CoreWall

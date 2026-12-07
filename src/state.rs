@@ -5,8 +5,8 @@ use std::f64::consts::{FRAC_PI_4, PI};
 use std::path::PathBuf;
 
 use aecr::coordination::{
-    ClashReconcileReport, ClashRule, ClashSession, ClashStatus, DisciplineTag, LinkedElement,
-    LinkedModel,
+    ClashReconcileReport, ClashRecord, ClashRule, ClashSession, ClashStatus, DisciplineTag,
+    LinkedElement, LinkedModel,
 };
 use aecr_ai::{DiffReviewStatus, SpatialDiffSession};
 use aecr_arch::{LayerFunction, WallAssembly, WallLayer, WallSpec};
@@ -361,6 +361,8 @@ pub struct AppState {
     pub linked_models: Vec<LinkedModel>,
     /// Stateful 3D clash detection and revision-reconciliation session.
     pub clash_session: ClashSession,
+    /// Currently selected / focused clash record identifier in [`Self::clash_session`].
+    pub selected_clash_id: Option<String>,
     /// Chronological log of Sovereign AI MCP tool invocations and results.
     pub ai_log: Vec<AiLogEntry>,
     /// Active Sovereign AI (`blazr` / OpenAI-compatible) endpoint configuration.
@@ -997,6 +999,7 @@ impl AppState {
             cde,
             linked_models: Vec::new(),
             clash_session: ClashSession::new(),
+            selected_clash_id: None,
             ai_log: Vec::new(),
             ai_endpoint: AiEndpointConfig::default(),
             rate_book,
@@ -1576,16 +1579,24 @@ impl AppState {
 
     /// Opens or closes the collapsible bottom drawer on `tab`.
     pub fn set_bottom_drawer_tab(&mut self, tab: Option<BottomDrawerTab>) {
-        self.bottom_drawer_tab = tab;
+        if self.bottom_drawer_tab != tab {
+            let clash_changed = matches!(self.bottom_drawer_tab, Some(BottomDrawerTab::Clashes))
+                || matches!(tab, Some(BottomDrawerTab::Clashes));
+            self.bottom_drawer_tab = tab;
+            if clash_changed {
+                self.bump_scene_revision();
+            }
+        }
     }
 
     /// Toggles the collapsible bottom drawer for `tab` (closes if already active on `tab`).
     pub fn toggle_bottom_drawer(&mut self, tab: BottomDrawerTab) {
-        if self.bottom_drawer_tab == Some(tab) {
-            self.bottom_drawer_tab = None;
+        let next = if self.bottom_drawer_tab == Some(tab) {
+            None
         } else {
-            self.bottom_drawer_tab = Some(tab);
-        }
+            Some(tab)
+        };
+        self.set_bottom_drawer_tab(next);
     }
 
     /// Enables or disables side-by-side multi-view split (`Level 02 Plan` + `3D Structure`).
@@ -1724,6 +1735,7 @@ impl AppState {
             &BTreeMap::new(),
             rev_u32.max(1),
         );
+        self.sync_selected_clash_id();
         self.status_message = format!(
             "Clash check rev {}: {} active ({} new, {} persisting, {} resolved)",
             report.revision,
@@ -1734,6 +1746,95 @@ impl AppState {
         );
         self.bump_overlay_revision();
         report
+    }
+
+    /// Ensures [`Self::selected_clash_id`] points to a valid clash when any exist.
+    fn sync_selected_clash_id(&mut self) {
+        let still_exists = self
+            .selected_clash_id
+            .as_deref()
+            .is_some_and(|id| self.clash_session.get(id).is_some());
+        if !still_exists {
+            self.selected_clash_id = self
+                .clash_session
+                .clashes()
+                .iter()
+                .find(|c| c.status == ClashStatus::Active)
+                .or_else(|| self.clash_session.clashes().first())
+                .map(|c| c.id.clone());
+        }
+    }
+
+    /// Returns the currently selected [`ClashRecord`], falling back to the first active clash.
+    #[must_use]
+    pub fn active_clash(&self) -> Option<&ClashRecord> {
+        self.selected_clash_id
+            .as_deref()
+            .and_then(|id| self.clash_session.get(id))
+            .or_else(|| {
+                self.clash_session
+                    .clashes()
+                    .iter()
+                    .find(|c| c.status == ClashStatus::Active)
+            })
+            .or_else(|| self.clash_session.clashes().first())
+    }
+
+    /// Returns whether the 3D viewport should render linked coordination geometry and clash markers.
+    #[must_use]
+    pub fn shows_clash_markers(&self) -> bool {
+        self.studio_view == StudioView::ClashCoord
+            || self.bottom_drawer_tab == Some(BottomDrawerTab::Clashes)
+    }
+
+    /// Selects clash `clash_id`, highlights any matching host PIG element, and focuses the camera
+    /// on the 3D intersection point.
+    pub fn select_and_focus_clash(&mut self, clash_id: &str) -> Result<(), AppError> {
+        let rec = self
+            .clash_session
+            .get(clash_id)
+            .cloned()
+            .ok_or_else(|| AppError::InvalidInput(format!("clash '{clash_id}' not found")))?;
+        self.selected_clash_id = Some(rec.id.clone());
+
+        let host_node_id = self.bus.graph().nodes().values().find_map(|node| {
+            (node.guid == rec.guid_a || node.guid == rec.guid_b).then_some(node.id)
+        });
+        if let Some(nid) = host_node_id {
+            self.selected.clear();
+            self.selected.insert(nid);
+            self.recompute_overlay_states();
+        }
+
+        let target_dist = self.camera.distance.clamp(5.0, 9.0);
+        let next_proj = match self.camera.projection {
+            ProjectionMode::Orthographic { half_height } => ProjectionMode::Orthographic {
+                half_height: half_height.clamp(1.2, 4.0),
+            },
+            other => other,
+        };
+        if let Ok(focused) = OrbitCamera::new(
+            rec.clash_point,
+            self.camera.yaw_rad,
+            self.camera.pitch_rad,
+            target_dist,
+            next_proj,
+        ) {
+            self.camera = focused;
+        }
+        self.status_message = format!(
+            "Focused {} ({}) at ({:.2}, {:.2}, {:.2}) m",
+            rec.id, rec.status, rec.clash_point[0], rec.clash_point[1], rec.clash_point[2]
+        );
+        self.bump_overlay_revision();
+        Ok(())
+    }
+
+    /// Resolves the active plan level `(NodeId, name, elevation_m)` from `bus.graph()` and
+    /// `selected`.
+    #[must_use]
+    pub fn active_plan_level(&self) -> (Option<NodeId>, String, f64) {
+        resolve_active_plan_level(self.bus.graph(), &self.selected)
     }
 
     /// Records a persistent engineering decision (`status`, optional `comment`) on clash `id`.
@@ -2996,6 +3097,83 @@ fn record_tier1_pass(verification: &mut VerificationPipeline, rev: RevisionId) {
     let _ = verification.record_result(CheckKind::GeometricTakeoff, rev, rev, Vec::new());
 }
 
+/// Resolves the active plan level `(NodeId, name, elevation_m)` from `graph` and `selected`.
+#[must_use]
+pub fn resolve_active_plan_level(
+    graph: &PigGraph,
+    selected: &BTreeSet<NodeId>,
+) -> (Option<NodeId>, String, f64) {
+    let mut levels: Vec<(NodeId, String, f64)> = graph
+        .nodes()
+        .values()
+        .filter_map(|node| match &node.payload {
+            NodePayload::Level { elevation_m, name } if elevation_m.is_finite() => {
+                Some((node.id, name.clone(), *elevation_m))
+            }
+            _ => None,
+        })
+        .collect();
+    levels.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+
+    if levels.is_empty() {
+        return (None, "Level 01".to_owned(), 0.0);
+    }
+
+    for &sel_id in selected {
+        if let Some(found) = levels.iter().find(|(id, _, _)| *id == sel_id) {
+            return (Some(found.0), found.1.clone(), found.2);
+        }
+        if let Some(node) = graph.get(sel_id) {
+            for &inp in &node.inputs {
+                if let Some(found) = levels.iter().find(|(id, _, _)| *id == inp) {
+                    return (Some(found.0), found.1.clone(), found.2);
+                }
+            }
+            if let NodePayload::CustomJson(val) = &node.payload
+                && let Some(lvl_num) = val.get("level_id").and_then(serde_json::Value::as_u64)
+            {
+                let lvl_id = NodeId(lvl_num);
+                if let Some(found) = levels.iter().find(|(id, _, _)| *id == lvl_id) {
+                    return (Some(found.0), found.1.clone(), found.2);
+                }
+            }
+            if let Some(z0) = node_base_elevation_m(node)
+                && let Some(found) = levels.iter().rev().find(|(_, _, elev)| *elev <= z0 + 0.75)
+            {
+                return (Some(found.0), found.1.clone(), found.2);
+            }
+        }
+    }
+
+    if let Some(l02) = levels
+        .iter()
+        .find(|(_, name, _)| name.eq_ignore_ascii_case("Level 02"))
+    {
+        return (Some(l02.0), l02.1.clone(), l02.2);
+    }
+    let first = &levels[0];
+    (Some(first.0), first.1.clone(), first.2)
+}
+
+fn node_base_elevation_m(node: &PigNode) -> Option<f64> {
+    match &node.payload {
+        NodePayload::BoxSolid { origin, .. } | NodePayload::CylinderSolid { origin, .. } => {
+            origin[2].is_finite().then_some(origin[2])
+        }
+        NodePayload::CustomJson(val) => val
+            .get("base_elevation_m")
+            .and_then(serde_json::Value::as_f64)
+            .or_else(|| {
+                val.get("origin")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|arr| arr.get(2))
+                    .and_then(serde_json::Value::as_f64)
+            })
+            .filter(|z| z.is_finite()),
+        _ => None,
+    }
+}
+
 fn default_clash_rules() -> Vec<ClashRule> {
     vec![
         ClashRule {
@@ -3724,6 +3902,42 @@ mod tests {
             blank.effective_origin_shift_m(),
             [400_000.0, 4_500_000.0, 0.0]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn active_plan_level_and_clash_focus_update_from_graph_and_selection() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+
+        // Default Column C-204 resolves to Level 02 (+3.6 m).
+        let (_, name, elev) = state.active_plan_level();
+        assert_eq!(name, "Level 02");
+        assert!((elev - 3.6).abs() < 1e-9);
+
+        // Selecting a Level 03 column switches active plan level to Level 03 (+7.2 m).
+        let c301_id = state
+            .bus
+            .graph()
+            .nodes()
+            .values()
+            .find(|n| n.name == "Column C-301")
+            .map(|n| n.id)
+            .ok_or_else(|| AppError::InvalidInput("missing Column C-301".to_owned()))?;
+        state.select_node(Some(c301_id));
+        let (_, name3, elev3) = state.active_plan_level();
+        assert_eq!(name3, "Level 03");
+        assert!((elev3 - 7.2).abs() < 1e-9);
+
+        // Focusing CLASH-0002 updates selected_clash_id and centers camera on clash_point.
+        let target_clash = state
+            .clash_session
+            .get("CLASH-0002")
+            .cloned()
+            .ok_or_else(|| AppError::InvalidInput("missing CLASH-0002".to_owned()))?;
+        state.select_and_focus_clash("CLASH-0002")?;
+        assert_eq!(state.selected_clash_id.as_deref(), Some("CLASH-0002"));
+        assert_eq!(state.camera.target, target_clash.clash_point);
+        assert!(state.camera.distance <= 9.0);
         Ok(())
     }
 }

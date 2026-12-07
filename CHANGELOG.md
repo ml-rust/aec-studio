@@ -7,6 +7,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- `viewport`: replace static `PlanViewportPane` SVG with live `PigGraph` extraction (active level slice, grid axes, bay dimensions, column/beam/wall/slab/family footprints, and synchronized 2D/3D selection highlights).
+- `coordination`: bind `ClashCoordView` link counts, discipline badges, clash rows, and 3D clash reticle framing directly to live `linked_models` and `clash_session` state with X-ray translucent shells.
+- `renderer`: unify `GpuCompositor::upload_geometry` on `CachedCpuScene::pack_unified_gpu_mesh` so `CustomJson` families, rebar cages, discipline overlays, and clash markers upload with `f64` `origin_shift_m` parity and per-instance color/alpha shading.
+
 ## [0.10.0] - 2026-12-06
 
 ### Added

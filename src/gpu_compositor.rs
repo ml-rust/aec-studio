@@ -12,7 +12,7 @@ use bytemuck::{Pod, Zeroable};
 use wgpu_context::DeviceHandle;
 
 use crate::state::ThemeMode;
-use crate::viewport_bridge::ViewportSnapshot;
+use crate::viewport_bridge::{UnifiedSceneMesh, ViewportSnapshot, build_unified_gpu_mesh};
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -40,7 +40,8 @@ const DEFAULT_LIGHT_DIR: [f32; 3] = [0.42, -0.52, 0.74];
 const DEFAULT_AMBIENT: f32 = 0.40;
 const DEFAULT_WIRE_WIDTH_PX: f32 = 1.25;
 
-/// Vertex-pulling WGSL shader with 6 section planes, 4 render modes, and selection highlights.
+/// Vertex-pulling WGSL shader with 6 section planes, 4 render modes, per-instance RGBA colors,
+/// and selection highlights.
 const AECR_WGSL_SHADER: &str = r"
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
@@ -61,6 +62,7 @@ struct FrameUniforms {
 @group(0) @binding(4) var<storage, read> vertex_instance: array<i32>;
 @group(0) @binding(5) var<storage, read> instance_transforms: array<mat4x4<f32>>;
 @group(0) @binding(6) var<storage, read> instance_states: array<i32>;
+@group(0) @binding(7) var<storage, read> instance_colors: array<vec4<f32>>;
 
 struct VertexOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -68,6 +70,7 @@ struct VertexOut {
     @location(1) world_nrm: vec3<f32>,
     @location(2) bary: vec3<f32>,
     @location(3) @interpolate(flat) state: u32,
+    @location(4) @interpolate(flat) inst_color: vec4<f32>,
 };
 
 @vertex
@@ -89,6 +92,7 @@ fn vs_main(@builtin(vertex_index) vidx: u32) -> VertexOut {
     let inst_idx = u32(vertex_instance[vert_idx]);
     let model_mat = instance_transforms[inst_idx];
     let state = u32(instance_states[inst_idx]);
+    let inst_color = instance_colors[inst_idx];
 
     let world_pos4 = model_mat * vec4<f32>(local_pos, 1.0);
     let clip_pos = frame.view_proj * world_pos4;
@@ -118,6 +122,7 @@ fn vs_main(@builtin(vertex_index) vidx: u32) -> VertexOut {
     out.world_nrm = world_nrm;
     out.bary = bary;
     out.state = state;
+    out.inst_color = inst_color;
     return out;
 }
 
@@ -148,6 +153,10 @@ fn overlay_state_color(state: u32, base_rgb: vec3<f32>) -> vec3<f32> {
 fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let bary_fw = fwidth(in.bary);
 
+    if (in.state == 1u && frame.render_mode != 3u) {
+        discard;
+    }
+
     for (var i: u32 = 0u; i < 6u; i = i + 1u) {
         let plane = frame.section_planes[i];
         if (dot(plane.xyz, in.world_pos) + plane.w < 0.0) {
@@ -174,35 +183,38 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
     let a3 = smoothstep(vec3<f32>(0.0), edge_width, in.bary);
     let edge_factor = 1.0 - min(min(a3.x, a3.y), a3.z);
 
+    let alpha = select(frame.base_color.a, in.inst_color.a, in.inst_color.a > 0.0);
+    let inst_rgb = select(frame.base_color.rgb, in.inst_color.rgb, in.inst_color.a > 0.0);
+
     if (frame.render_mode == 2u) {
-        let surface_tint = frame.base_color.rgb * (0.28 + 0.14 * hemi);
+        let surface_tint = inst_rgb * (0.28 + 0.14 * hemi);
         let wire_col = select(
             frame.wire_color.rgb,
             overlay_state_color(in.state, frame.wire_color.rgb),
             in.state == 4u || in.state == 5u,
         );
         let wire_rgb = mix(surface_tint, wire_col, edge_factor);
-        return vec4<f32>(wire_rgb, 1.0);
+        return vec4<f32>(wire_rgb, alpha);
     }
 
     if (frame.render_mode == 3u) {
-        let state_rgb = overlay_state_color(in.state, frame.base_color.rgb);
+        let state_rgb = overlay_state_color(in.state, inst_rgb);
         let shaded = state_rgb * diffuse_term;
         let outlined = mix(shaded, frame.wire_color.rgb, edge_factor * 0.25);
-        return vec4<f32>(outlined, 1.0);
+        return vec4<f32>(outlined, alpha);
     }
 
     if (frame.render_mode == 1u) {
         let surface_rgb = select(
-            frame.base_color.rgb,
-            overlay_state_color(in.state, frame.base_color.rgb),
+            inst_rgb,
+            overlay_state_color(in.state, inst_rgb),
             in.state == 4u || in.state == 5u,
         );
         let half_vec = normalize(l_dir + vec3<f32>(0.0, 0.0, 1.0));
         let spec = pow(max(dot(nrm, half_vec), 0.0), 28.0) * 0.18;
         let lit = surface_rgb * diffuse_term + vec3<f32>(spec);
         let pbr_rgb = mix(lit, frame.wire_color.rgb, edge_factor * 0.12);
-        return vec4<f32>(pbr_rgb, frame.base_color.a);
+        return vec4<f32>(pbr_rgb, alpha);
     }
 
     // Clay (0u)
@@ -212,7 +224,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
         in.state == 4u,
     );
     let clay_rgb = clay_base * diffuse_term;
-    return vec4<f32>(clay_rgb, frame.base_color.a);
+    return vec4<f32>(clay_rgb, alpha);
 }
 ";
 
@@ -304,10 +316,45 @@ struct GpuSceneBuffers {
     _vertex_instance: wgpu::Buffer,
     _instance_transforms: wgpu::Buffer,
     instance_states: wgpu::Buffer,
+    _instance_colors: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    index_count: u32,
+    opaque_index_count: u32,
+    total_index_count: u32,
     instance_nodes: Vec<NodeId>,
     origin_shift_m: [f64; 3],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct UploadedSceneKey {
+    geometry_revision: u64,
+    origin_shift_m: [f64; 3],
+    show_rebar_cages: bool,
+    show_mep_systems: bool,
+    show_civil_site: bool,
+    show_electrical: bool,
+    show_thermal_envelope: bool,
+    show_clash_markers: bool,
+    theme: ThemeMode,
+    rebar_overlay_revision: Option<u64>,
+    clash_overlay_revision: Option<u64>,
+}
+
+impl UploadedSceneKey {
+    fn from_snapshot(snap: &ViewportSnapshot) -> Self {
+        Self {
+            geometry_revision: snap.geometry_revision,
+            origin_shift_m: snap.origin_shift_m,
+            show_rebar_cages: snap.show_rebar_cages,
+            show_mep_systems: snap.show_mep_systems,
+            show_civil_site: snap.show_civil_site,
+            show_electrical: snap.show_electrical,
+            show_thermal_envelope: snap.show_thermal_envelope,
+            show_clash_markers: snap.show_clash_markers,
+            theme: snap.theme,
+            rebar_overlay_revision: snap.show_rebar_cages.then_some(snap.overlay_revision),
+            clash_overlay_revision: snap.show_clash_markers.then_some(snap.overlay_revision),
+        }
+    }
 }
 
 /// Zero-readback GPU viewport compositor on `anyrender_vello_gpu`'s shared `wgpu` device.
@@ -315,10 +362,11 @@ pub struct GpuCompositor {
     handle: DeviceHandle,
     bind_group_layout: wgpu::BindGroupLayout,
     render_pipeline: wgpu::RenderPipeline,
+    alpha_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     targets: Option<GpuTargets>,
     scene_buffers: Option<GpuSceneBuffers>,
-    uploaded_geometry_revision: u64,
+    uploaded_key: Option<UploadedSceneKey>,
     uploaded_overlay_revision: u64,
     last_frame_revision: u64,
     last_frame_size: (u32, u32),
@@ -356,6 +404,7 @@ impl GpuCompositor {
                 storage_read_entry(4, wgpu::ShaderStages::VERTEX),
                 storage_read_entry(5, wgpu::ShaderStages::VERTEX),
                 storage_read_entry(6, wgpu::ShaderStages::VERTEX),
+                storage_read_entry(7, wgpu::ShaderStages::VERTEX),
             ],
         });
 
@@ -365,45 +414,22 @@ impl GpuCompositor {
             immediate_size: 0,
         });
 
-        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("aec-studio scene render pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: COLOR_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let render_pipeline = create_scene_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            "aec-studio scene render pipeline",
+            None,
+            Some(true),
+        );
+        let alpha_pipeline = create_scene_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            "aec-studio scene alpha pipeline",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            Some(false),
+        );
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("aec-studio frame uniforms"),
@@ -416,15 +442,24 @@ impl GpuCompositor {
             handle,
             bind_group_layout,
             render_pipeline,
+            alpha_pipeline,
             uniform_buffer,
             targets: None,
             scene_buffers: None,
-            uploaded_geometry_revision: 0,
+            uploaded_key: None,
             uploaded_overlay_revision: 0,
             last_frame_revision: 0,
             last_frame_size: (0, 0),
             last_frame_theme: ThemeMode::Dark,
         }
+    }
+
+    /// Packs the unified tessellated triangle mesh (B-Rep solids, `CustomJson` families, rebar
+    /// bars, active discipline overlays, and clash coordination geometry) from `snap`, shifted by
+    /// `snap.origin_shift_m` in `f64`.
+    #[must_use]
+    pub fn pack_unified_mesh(snap: &ViewportSnapshot) -> Option<UnifiedSceneMesh> {
+        build_unified_gpu_mesh(snap)
     }
 
     /// Packs [`OverlayState`] discriminants for `instance_nodes` into `i32` buffer values.
@@ -466,11 +501,8 @@ impl GpuCompositor {
 
         self.ensure_targets(render_ctx, width, height)?;
 
-        let origin_changed = self
-            .scene_buffers
-            .as_ref()
-            .is_some_and(|b| b.origin_shift_m != snap.origin_shift_m);
-        if self.uploaded_geometry_revision != snap.geometry_revision || origin_changed {
+        let desired_key = UploadedSceneKey::from_snapshot(snap);
+        if self.uploaded_key.as_ref() != Some(&desired_key) {
             self.upload_geometry(snap)?;
         } else if self.uploaded_overlay_revision != snap.overlay_revision {
             self.upload_overlay_states(snap);
@@ -530,11 +562,18 @@ impl GpuCompositor {
                 });
 
                 if let Some(buffers) = &self.scene_buffers
-                    && buffers.index_count > 0
+                    && buffers.total_index_count > 0
                 {
-                    pass.set_pipeline(&self.render_pipeline);
-                    pass.set_bind_group(0, &buffers.bind_group, &[]);
-                    pass.draw(0..buffers.index_count, 0..1);
+                    if buffers.opaque_index_count > 0 {
+                        pass.set_pipeline(&self.render_pipeline);
+                        pass.set_bind_group(0, &buffers.bind_group, &[]);
+                        pass.draw(0..buffers.opaque_index_count, 0..1);
+                    }
+                    if buffers.total_index_count > buffers.opaque_index_count {
+                        pass.set_pipeline(&self.alpha_pipeline);
+                        pass.set_bind_group(0, &buffers.bind_group, &[]);
+                        pass.draw(buffers.opaque_index_count..buffers.total_index_count, 0..1);
+                    }
                 }
             }
 
@@ -613,60 +652,48 @@ impl GpuCompositor {
     }
 
     fn upload_geometry(&mut self, snap: &ViewportSnapshot) -> Option<()> {
-        let mesh = snap.build_scene_mesh().ok()?;
+        let mesh = Self::pack_unified_mesh(snap)?;
+        let key = UploadedSceneKey::from_snapshot(snap);
 
         if mesh.is_empty() {
             self.scene_buffers = None;
-            self.uploaded_geometry_revision = snap.geometry_revision;
+            self.uploaded_key = Some(key);
             self.uploaded_overlay_revision = snap.overlay_revision;
             return Some(());
         }
 
-        let indices: Vec<i32> = mesh.indices.try_to_vec().ok()?;
-        let index_count = u32::try_from(indices.len()).ok()?;
+        let total_index_count = u32::try_from(mesh.indices.len()).ok()?;
+        let opaque_index_count = mesh.opaque_index_count.min(total_index_count);
         let indices_buf = create_storage_buffer(
             &self.handle.device,
             &self.handle.queue,
             "aec-studio indices",
-            &indices,
+            &mesh.indices,
         );
-        drop(indices);
-
-        let positions: Vec<f32> = mesh.positions.try_to_vec().ok()?;
         let positions_buf = create_storage_buffer(
             &self.handle.device,
             &self.handle.queue,
             "aec-studio positions",
-            &positions,
+            &mesh.positions,
         );
-        drop(positions);
-
-        let normals: Vec<f32> = mesh.normals.try_to_vec().ok()?;
         let normals_buf = create_storage_buffer(
             &self.handle.device,
             &self.handle.queue,
             "aec-studio normals",
-            &normals,
+            &mesh.normals,
         );
-        drop(normals);
-
-        let vertex_instance: Vec<i32> = mesh.vertex_instance.try_to_vec().ok()?;
         let vertex_instance_buf = create_storage_buffer(
             &self.handle.device,
             &self.handle.queue,
             "aec-studio vertex_instance",
-            &vertex_instance,
+            &mesh.vertex_instance,
         );
-        drop(vertex_instance);
-
-        let instance_transforms: Vec<f32> = mesh.instance_transforms.try_to_vec().ok()?;
         let instance_transforms_buf = create_storage_buffer(
             &self.handle.device,
             &self.handle.queue,
             "aec-studio instance_transforms",
-            &instance_transforms,
+            &mesh.instance_transforms,
         );
-        drop(instance_transforms);
 
         let instance_states =
             Self::pack_instance_states(&mesh.instance_nodes, &snap.overlay_states);
@@ -675,6 +702,12 @@ impl GpuCompositor {
             &self.handle.queue,
             "aec-studio instance_states",
             &instance_states,
+        );
+        let instance_colors_buf = create_storage_buffer(
+            &self.handle.device,
+            &self.handle.queue,
+            "aec-studio instance_colors",
+            &mesh.instance_colors,
         );
 
         let bind_group = self
@@ -712,6 +745,10 @@ impl GpuCompositor {
                         binding: 6,
                         resource: instance_states_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: instance_colors_buf.as_entire_binding(),
+                    },
                 ],
             });
 
@@ -722,12 +759,14 @@ impl GpuCompositor {
             _vertex_instance: vertex_instance_buf,
             _instance_transforms: instance_transforms_buf,
             instance_states: instance_states_buf,
+            _instance_colors: instance_colors_buf,
             bind_group,
-            index_count,
+            opaque_index_count,
+            total_index_count,
             instance_nodes: mesh.instance_nodes,
             origin_shift_m: mesh.origin_shift_m,
         });
-        self.uploaded_geometry_revision = snap.geometry_revision;
+        self.uploaded_key = Some(key);
         self.uploaded_overlay_revision = snap.overlay_revision;
         Some(())
     }
@@ -745,6 +784,55 @@ impl GpuCompositor {
         }
         self.uploaded_overlay_revision = snap.overlay_revision;
     }
+}
+
+fn create_scene_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    label: &str,
+    blend: Option<wgpu::BlendState>,
+    depth_write_enabled: Option<bool>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: COLOR_FORMAT,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled,
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 fn storage_read_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
@@ -767,7 +855,7 @@ fn create_storage_buffer<T: Pod>(
     data: &[T],
 ) -> wgpu::Buffer {
     let bytes = bytemuck::cast_slice(data);
-    let size = (bytes.len() as u64).max(4);
+    let size = (bytes.len() as u64).max(16);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size,
@@ -815,5 +903,94 @@ mod tests {
         overlays.remove(&NodeId(50));
         let repacked = GpuCompositor::pack_instance_states(&nodes, &overlays);
         assert_eq!(repacked, vec![4, 1, 2, 3, 0, 5, 0]);
+    }
+
+    #[test]
+    fn unified_gpu_mesh_packs_custom_json_families_and_respects_origin_shift()
+    -> Result<(), crate::error::AppError> {
+        use std::collections::BTreeMap;
+
+        use aecr_pig::FamilyParamValue;
+
+        use crate::error::AppError;
+        use crate::state::{AppState, StudioView};
+        use crate::viewport_bridge::ViewportSnapshot;
+
+        // 1. Blank project at geodetic GDM2000 coordinates with roof-gable-pitched + furn-plaza-bench.
+        let mut blank = AppState::new_blank_project()?;
+        blank.authoring.snap_tolerance_m = 0.0;
+        let base_origin = [400_000.0_f64, 4_500_000.0, 0.0];
+        let mut roof_overrides = BTreeMap::new();
+        roof_overrides.insert("width_m".to_owned(), FamilyParamValue::LengthM(12.0));
+        roof_overrides.insert("depth_m".to_owned(), FamilyParamValue::LengthM(8.0));
+        roof_overrides.insert("height_m".to_owned(), FamilyParamValue::LengthM(2.6));
+        let _ = blank.place_family_with_overrides(
+            "roof-gable-pitched",
+            "25deg-metal",
+            [base_origin[0], base_origin[1], 11.0],
+            false,
+            roof_overrides,
+        )?;
+        let _ = blank.place_family_with_overrides(
+            "furn-plaza-bench",
+            "2200-backless",
+            [base_origin[0] + 4.0, base_origin[1] - 3.0, 0.0],
+            false,
+            BTreeMap::new(),
+        )?;
+        blank.fit_view()?;
+
+        let snap = ViewportSnapshot::from_state(&blank);
+        assert!(snap.origin_shift_m[0] > 399_000.0);
+        assert!(snap.origin_shift_m[1] > 4_499_000.0);
+
+        let unified = GpuCompositor::pack_unified_mesh(&snap)
+            .ok_or_else(|| AppError::InvalidInput("pack_unified_mesh returned None".to_owned()))?;
+        assert!(!unified.is_empty());
+        assert!(
+            unified.indices.len() >= 100,
+            "expected rich faceted CustomJson roof+bench triangles, got {} indices",
+            unified.indices.len()
+        );
+        assert_eq!(unified.origin_shift_m, snap.origin_shift_m);
+        assert_eq!(unified.instance_colors.len(), unified.instance_nodes.len());
+        assert_eq!(unified.positions.len() / 3, unified.vertex_instance.len());
+
+        // Every vertex position must be pre-shifted near local origin (no large 400k/4.5M coords).
+        for xyz in unified.positions.as_chunks::<3>().0 {
+            assert!(
+                xyz[0].abs() < 30.0 && xyz[1].abs() < 30.0 && xyz[2].abs() < 30.0,
+                "expected origin-shifted local f32 vertex, got {xyz:?}"
+            );
+            let world_x = f64::from(xyz[0]) + unified.origin_shift_m[0];
+            let world_y = f64::from(xyz[1]) + unified.origin_shift_m[1];
+            assert!(
+                (world_x - base_origin[0]).abs() < 20.0 && (world_y - base_origin[1]).abs() < 20.0
+            );
+        }
+
+        // 2. Demo scene with rebar cages, discipline overlays, and clash markers appends GPU geometry.
+        let mut demo = AppState::with_demo_scene()?;
+        let base_mesh = GpuCompositor::pack_unified_mesh(&ViewportSnapshot::from_state(&demo))
+            .ok_or_else(|| AppError::InvalidInput("demo base mesh failed".to_owned()))?;
+
+        demo.set_show_rebar_cages(true);
+        let rebar_mesh = GpuCompositor::pack_unified_mesh(&ViewportSnapshot::from_state(&demo))
+            .ok_or_else(|| AppError::InvalidInput("demo rebar mesh failed".to_owned()))?;
+        assert!(rebar_mesh.indices.len() > base_mesh.indices.len());
+        assert!(rebar_mesh.opaque_index_count < rebar_mesh.indices.len() as u32);
+
+        demo.set_show_mep_systems(true);
+        let mep_mesh = GpuCompositor::pack_unified_mesh(&ViewportSnapshot::from_state(&demo))
+            .ok_or_else(|| AppError::InvalidInput("demo mep mesh failed".to_owned()))?;
+        assert!(mep_mesh.indices.len() > base_mesh.indices.len());
+
+        demo.set_show_mep_systems(false);
+        demo.set_studio_view(StudioView::ClashCoord);
+        let clash_mesh = GpuCompositor::pack_unified_mesh(&ViewportSnapshot::from_state(&demo))
+            .ok_or_else(|| AppError::InvalidInput("demo clash mesh failed".to_owned()))?;
+        assert!(clash_mesh.indices.len() > base_mesh.indices.len());
+
+        Ok(())
     }
 }
