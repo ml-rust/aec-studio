@@ -1,6 +1,6 @@
 //! Bridge connecting [`AppState`] to the `dioxus-native` 3D viewport widget with zero-readback GPU compositing and a CPU fallback.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use aecr::coordination::{ClashStatus, DisciplineTag};
@@ -11,8 +11,9 @@ use aecr_pig::{
     CadrGeometryCache, ElementGuid, NodeId, NodePayload, PigSnapshot, VerificationPipeline,
 };
 use aecr_view::{
-    FACE_MAX_X, FACE_MAX_Y, FACE_MAX_Z, LightingConfig, OrbitCamera, OverlayState, RenderMode,
-    SceneBuilder, SceneMesh, SectionBox, evaluate_architectural_shading,
+    FACE_MAX_X, FACE_MAX_Y, FACE_MAX_Z, INSTANCE_FLAG_HIDDEN, LightingConfig, OrbitCamera,
+    OverlayState, RenderMode, SceneBuilder, SceneMesh, SectionBox, VisibilityMode,
+    evaluate_architectural_shading, is_hidden_flag,
 };
 use anyrender::{AntiAliasing, Paint, PaintScene, RenderContext, ResourceId, Scene};
 use blitz_dom::node::ComputedStyles;
@@ -26,7 +27,7 @@ use wgpu_context::DeviceHandle;
 use crate::authoring::AuthoringTool;
 use crate::civil_detail::{CivilSurfaceKind, meridian_civil_site};
 use crate::electrical_detail::{ElectricalElementKind, meridian_electrical_system};
-use crate::gpu_compositor::GpuCompositor;
+use crate::gpu_compositor::{GpuCompositor, InstanceBatch, MeshSlice};
 use crate::mep_detail::{MepElementKind, meridian_mep_system};
 use crate::rebar_detail::{
     MemberRebarSchedule, build_member_rebar_schedule, cage_point_to_world,
@@ -119,6 +120,12 @@ pub struct UnifiedSceneMesh {
     pub instance_nodes: Vec<NodeId>,
     /// Per-instance base RGBA color (`rgb` tint and `alpha` opacity).
     pub instance_colors: Vec<[f32; 4]>,
+    /// Contiguous `u32` triangle indices consumed by hardware instanced draws.
+    pub instanced_indices: Vec<u32>,
+    /// Prototype index slices inside [`Self::instanced_indices`].
+    pub mesh_slices: Vec<MeshSlice>,
+    /// Hardware instanced draw batches pairing [`MeshSlice`] entries with contiguous instances.
+    pub instance_batches: Vec<InstanceBatch>,
     /// Geodetic `f64` world origin shift applied before narrowing coordinates to `f32`.
     pub origin_shift_m: [f64; 3],
 }
@@ -146,6 +153,8 @@ pub struct ViewportSnapshot {
     pub selected: BTreeSet<NodeId>,
     /// Per-node resolved visual [`OverlayState`] matching `aecr-view` priority order.
     pub overlay_states: BTreeMap<NodeId, OverlayState>,
+    /// Active O(1) isolate/hide visibility filter.
+    pub visibility: VisibilityMode,
     /// Active Z-up orbit camera.
     pub camera: OrbitCamera,
     /// Active viewport shading/overlay mode.
@@ -233,6 +242,7 @@ impl ViewportSnapshot {
             verification: state.verification.clone(),
             selected: state.selected.clone(),
             overlay_states: state.overlay_states.clone(),
+            visibility: state.visibility.clone(),
             camera: state.camera,
             render_mode: state.render_mode,
             lighting_preset: state.lighting_preset,
@@ -443,6 +453,7 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &AppState) {
         && (guard.latest.scene_revision != state.scene_revision
             || guard.latest.geometry_revision != state.geometry_revision
             || guard.latest.overlay_revision != state.overlay_revision
+            || guard.latest.visibility != state.visibility
             || guard.latest.theme != state.theme
             || guard.latest.show_rebar_cages != state.show_rebar_cages
             || guard.latest.show_mep_systems != state.show_mep_systems
@@ -759,21 +770,252 @@ impl CachedCpuScene {
             );
         }
 
-        let opaque_index_count = u32::try_from(opaque_indices.len()).unwrap_or(u32::MAX);
-        opaque_indices.extend_from_slice(&alpha_indices);
-
-        UnifiedSceneMesh {
+        pack_instanced_unified_scene(
             positions,
             normals,
-            indices: opaque_indices,
-            opaque_index_count,
+            opaque_indices,
+            alpha_indices,
             vertex_instance,
             instance_transforms,
             instance_nodes,
             instance_colors,
-            origin_shift_m: self.origin_shift_m,
+            self.origin_shift_m,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_instanced_unified_scene(
+    positions: Vec<f32>,
+    normals: Vec<f32>,
+    opaque_indices: Vec<i32>,
+    alpha_indices: Vec<i32>,
+    vertex_instance: Vec<i32>,
+    instance_transforms: Vec<f32>,
+    instance_nodes: Vec<NodeId>,
+    instance_colors: Vec<[f32; 4]>,
+    origin_shift_m: [f64; 3],
+) -> UnifiedSceneMesh {
+    let inst_count = instance_nodes.len();
+    let mut inst_opaque_tris: Vec<Vec<[usize; 3]>> = vec![Vec::new(); inst_count];
+    let mut inst_alpha_tris: Vec<Vec<[usize; 3]>> = vec![Vec::new(); inst_count];
+
+    for tri in opaque_indices.as_chunks::<3>().0 {
+        if let (Ok(i0), Ok(i1), Ok(i2)) = (
+            usize::try_from(tri[0]),
+            usize::try_from(tri[1]),
+            usize::try_from(tri[2]),
+        ) && let Some(&v_inst) = vertex_instance.get(i0)
+            && let Ok(inst) = usize::try_from(v_inst)
+            && inst < inst_count
+        {
+            inst_opaque_tris[inst].push([i0, i1, i2]);
         }
     }
+    for tri in alpha_indices.as_chunks::<3>().0 {
+        if let (Ok(i0), Ok(i1), Ok(i2)) = (
+            usize::try_from(tri[0]),
+            usize::try_from(tri[1]),
+            usize::try_from(tri[2]),
+        ) && let Some(&v_inst) = vertex_instance.get(i0)
+            && let Ok(inst) = usize::try_from(v_inst)
+            && inst < inst_count
+        {
+            inst_alpha_tris[inst].push([i0, i1, i2]);
+        }
+    }
+
+    struct ProtoGroup {
+        is_alpha: bool,
+        verts: Vec<([f32; 3], [f32; 3])>,
+        instances: Vec<(NodeId, [f32; 16], [f32; 4])>,
+    }
+
+    #[derive(Hash, PartialEq, Eq)]
+    struct ProtoKey {
+        is_alpha: bool,
+        verts: Vec<[i64; 6]>,
+    }
+
+    let mut group_map: HashMap<ProtoKey, usize> = HashMap::new();
+    let mut groups: Vec<ProtoGroup> = Vec::new();
+
+    for inst_idx in 0..inst_count {
+        let node_id = instance_nodes[inst_idx];
+        let color = instance_colors
+            .get(inst_idx)
+            .copied()
+            .unwrap_or([0.7, 0.7, 0.7, 1.0]);
+        let mat_off = inst_idx * 16;
+        let mut raw_mat = [
+            1.0_f32, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        if let Some(src) = instance_transforms.get(mat_off..mat_off + 16) {
+            raw_mat.copy_from_slice(src);
+        }
+        let is_identity = is_identity_mat4(&raw_mat);
+
+        for (is_alpha, tris) in [
+            (false, &inst_opaque_tris[inst_idx]),
+            (true, &inst_alpha_tris[inst_idx]),
+        ] {
+            if tris.is_empty() {
+                continue;
+            }
+            let mut min_pt = [f32::INFINITY; 3];
+            let mut verts = Vec::with_capacity(tris.len() * 3);
+            for &[i0, i1, i2] in tris {
+                for vi in [i0, i1, i2] {
+                    let p_off = vi * 3;
+                    let p = [
+                        positions.get(p_off).copied().unwrap_or(0.0),
+                        positions.get(p_off + 1).copied().unwrap_or(0.0),
+                        positions.get(p_off + 2).copied().unwrap_or(0.0),
+                    ];
+                    let n = [
+                        normals.get(p_off).copied().unwrap_or(0.0),
+                        normals.get(p_off + 1).copied().unwrap_or(0.0),
+                        normals.get(p_off + 2).copied().unwrap_or(1.0),
+                    ];
+                    for axis in 0..3 {
+                        min_pt[axis] = min_pt[axis].min(p[axis]);
+                    }
+                    verts.push((p, n));
+                }
+            }
+
+            let mut inst_mat = raw_mat;
+            if is_identity && min_pt.iter().all(|v| v.is_finite()) {
+                for (p, _) in &mut verts {
+                    p[0] -= min_pt[0];
+                    p[1] -= min_pt[1];
+                    p[2] -= min_pt[2];
+                }
+                inst_mat[12] = min_pt[0];
+                inst_mat[13] = min_pt[1];
+                inst_mat[14] = min_pt[2];
+            }
+
+            let key_verts: Vec<[i64; 6]> = verts
+                .iter()
+                .map(|&(p, n)| {
+                    [
+                        (f64::from(p[0]) * 10_000.0).round() as i64,
+                        (f64::from(p[1]) * 10_000.0).round() as i64,
+                        (f64::from(p[2]) * 10_000.0).round() as i64,
+                        (f64::from(n[0]) * 10_000.0).round() as i64,
+                        (f64::from(n[1]) * 10_000.0).round() as i64,
+                        (f64::from(n[2]) * 10_000.0).round() as i64,
+                    ]
+                })
+                .collect();
+            let key = ProtoKey {
+                is_alpha,
+                verts: key_verts,
+            };
+
+            if let Some(&g_idx) = group_map.get(&key) {
+                groups[g_idx].instances.push((node_id, inst_mat, color));
+            } else {
+                let g_idx = groups.len();
+                group_map.insert(key, g_idx);
+                groups.push(ProtoGroup {
+                    is_alpha,
+                    verts,
+                    instances: vec![(node_id, inst_mat, color)],
+                });
+            }
+        }
+    }
+
+    // Order opaque prototype batches before translucent batches for depth-sorted compositing.
+    groups.sort_by_key(|g| g.is_alpha);
+
+    let mut out_positions = Vec::new();
+    let mut out_normals = Vec::new();
+    let mut out_vertex_instance = Vec::new();
+    let mut out_instanced_indices = Vec::new();
+    let mut out_opaque_indices = Vec::new();
+    let mut out_alpha_indices = Vec::new();
+    let mut out_transforms = Vec::new();
+    let mut out_nodes = Vec::new();
+    let mut out_colors = Vec::new();
+    let mut mesh_slices = Vec::with_capacity(groups.len());
+    let mut instance_batches = Vec::with_capacity(groups.len());
+
+    for group in groups {
+        let first_instance = u32::try_from(out_nodes.len()).unwrap_or(u32::MAX);
+        let instance_count = u32::try_from(group.instances.len()).unwrap_or(u32::MAX);
+        let base_vertex = i32::try_from(out_positions.len() / 3).unwrap_or(i32::MAX);
+        let first_index = u32::try_from(out_instanced_indices.len()).unwrap_or(u32::MAX);
+        let index_count = u32::try_from(group.verts.len()).unwrap_or(u32::MAX);
+        let mesh_slice_idx = u32::try_from(mesh_slices.len()).unwrap_or(u32::MAX);
+
+        for (local_v, &(p, n)) in group.verts.iter().enumerate() {
+            out_positions.extend_from_slice(&p);
+            out_normals.extend_from_slice(&n);
+            out_vertex_instance.push(i32::try_from(first_instance).unwrap_or(0));
+            out_instanced_indices.push(u32::try_from(local_v).unwrap_or(u32::MAX));
+            let global_v = base_vertex.saturating_add(i32::try_from(local_v).unwrap_or(0));
+            if group.is_alpha {
+                out_alpha_indices.push(global_v);
+            } else {
+                out_opaque_indices.push(global_v);
+            }
+        }
+
+        mesh_slices.push(MeshSlice {
+            first_index,
+            index_count,
+            base_vertex,
+            is_alpha: group.is_alpha,
+        });
+        instance_batches.push(InstanceBatch {
+            mesh_slice_idx,
+            first_instance,
+            instance_count,
+        });
+
+        for (node_id, mat, color) in group.instances {
+            out_nodes.push(node_id);
+            out_transforms.extend_from_slice(&mat);
+            out_colors.push(color);
+        }
+    }
+
+    let opaque_index_count = u32::try_from(out_opaque_indices.len()).unwrap_or(u32::MAX);
+    out_opaque_indices.extend_from_slice(&out_alpha_indices);
+
+    UnifiedSceneMesh {
+        positions: out_positions,
+        normals: out_normals,
+        indices: out_opaque_indices,
+        opaque_index_count,
+        vertex_instance: out_vertex_instance,
+        instance_transforms: out_transforms,
+        instance_nodes: out_nodes,
+        instance_colors: out_colors,
+        instanced_indices: out_instanced_indices,
+        mesh_slices,
+        instance_batches,
+        origin_shift_m,
+    }
+}
+
+#[inline]
+fn is_identity_mat4(m: &[f32; 16]) -> bool {
+    const IDENTITY: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    m.iter()
+        .zip(IDENTITY.iter())
+        .all(|(&a, &b)| (a - b).abs() < 1e-6)
 }
 
 const CLASH_ELEMENT_A_RGB: [f32; 3] = [0.94, 0.16, 0.22];
@@ -2819,6 +3061,7 @@ pub struct AecrViewportWidget {
     last_frame_revision: u64,
     last_frame_size: (u32, u32),
     last_frame_theme: ThemeMode,
+    last_frame_visibility: VisibilityMode,
     cached_blob: Option<Blob<u8>>,
 }
 
@@ -2835,6 +3078,7 @@ impl AecrViewportWidget {
             last_frame_revision: 0,
             last_frame_size: (0, 0),
             last_frame_theme: ThemeMode::Dark,
+            last_frame_visibility: VisibilityMode::All,
             cached_blob: None,
         }
     }
@@ -2850,6 +3094,7 @@ impl AecrViewportWidget {
             && self.last_frame_revision == snap.scene_revision
             && self.last_frame_size == (width, height)
             && self.last_frame_theme == snap.theme
+            && self.last_frame_visibility == snap.visibility
     }
 
     fn store_cached_frame(
@@ -2864,6 +3109,7 @@ impl AecrViewportWidget {
         self.last_frame_revision = snap.scene_revision;
         self.last_frame_size = (width, height);
         self.last_frame_theme = snap.theme;
+        self.last_frame_visibility = snap.visibility.clone();
         blob
     }
 
@@ -2898,6 +3144,7 @@ impl AecrViewportWidget {
         self.last_frame_revision = snap.scene_revision;
         self.last_frame_size = (width, height);
         self.last_frame_theme = snap.theme;
+        self.last_frame_visibility = snap.visibility.clone();
         Some(resource_id)
     }
 
@@ -2938,6 +3185,7 @@ impl Widget for AecrViewportWidget {
             guard.dirty
                 || guard.latest.scene_revision != self.last_frame_revision
                 || guard.latest.theme != self.last_frame_theme
+                || guard.latest.visibility != self.last_frame_visibility
         })
     }
 
@@ -2982,6 +3230,7 @@ impl Widget for AecrViewportWidget {
                 &bounds,
                 AntiAliasing::Disabled,
             );
+            crate::gpu_sentinel::mark_first_frame_rendered();
             return out;
         }
 
@@ -3016,6 +3265,7 @@ impl Widget for AecrViewportWidget {
                 AntiAliasing::Disabled,
             );
         }
+        crate::gpu_sentinel::mark_first_frame_rendered();
         out
     }
 }
@@ -3073,8 +3323,11 @@ fn rasterize_cpu_scene(
         return Some(color_buf);
     }
 
-    let instance_states =
-        GpuCompositor::pack_instance_states(&scene.instance_nodes, &snap.overlay_states);
+    let instance_states = GpuCompositor::pack_instance_states(
+        &scene.instance_nodes,
+        &snap.overlay_states,
+        &snap.visibility,
+    );
     let default_xray_active =
         snap.show_rebar_cages || snap.show_mep_systems || snap.show_electrical;
     let instance_rgba: Vec<[f32; 4]> = scene
@@ -3223,9 +3476,15 @@ fn rasterize_cpu_scene(
     let edge_depth_buf = if xray_active {
         let opaque_depth = depth_buf.clone();
         if snap.show_rebar_cages {
-            let mut active_cages = scene.rebar_cages.clone();
+            let mut active_cages: Vec<MemberRebarSchedule> = scene
+                .rebar_cages
+                .iter()
+                .filter(|c| snap.visibility.is_visible(c.node_id))
+                .cloned()
+                .collect();
             for &sel_id in &snap.selected {
-                if !active_cages.iter().any(|c| c.node_id == sel_id)
+                if snap.visibility.is_visible(sel_id)
+                    && !active_cages.iter().any(|c| c.node_id == sel_id)
                     && let Some(node) = snap.snapshot.nodes.get(&sel_id)
                     && let Ok(Some(extra)) = build_member_rebar_schedule(node)
                 {
@@ -3301,7 +3560,11 @@ fn rasterize_cpu_scene(
         let edge_depth = edge_depth_buf.as_deref().unwrap_or(&depth_buf);
         let mut selected_edges: Vec<([f32; 3], [f32; 3])> = Vec::new();
         for &(a, b, inst_idx) in &scene.feature_edges {
-            let inst_state = instance_states.get(inst_idx).copied().unwrap_or(0);
+            let raw_inst_state = instance_states.get(inst_idx).copied().unwrap_or(0);
+            if is_hidden_flag(raw_inst_state) {
+                continue;
+            }
+            let inst_state = ((raw_inst_state as u32) & !INSTANCE_FLAG_HIDDEN) as i32;
             if inst_state == OverlayState::Added as i32
                 && snap.render_mode != RenderMode::DiffOverlay
             {
@@ -3420,6 +3683,7 @@ fn rasterize_cpu_scene(
     // Soft contact shadows beneath placed site trees and benches over ground or plaza apron (`z = 0.0015`).
     draw_family_contact_shadows(
         &snap.snapshot,
+        &snap.visibility,
         shift,
         &mut color_buf,
         &depth_buf,
@@ -3900,7 +4164,11 @@ fn load_vertex(
     let world_nrm = normalize3_f32(n_raw);
 
     let clip = mul_mat4_vec4(vp, [world_pos[0], world_pos[1], world_pos[2], 1.0]);
-    let state = u32::try_from(*instance_states.get(inst_idx)?).unwrap_or(0);
+    let packed_state = *instance_states.get(inst_idx)?;
+    if is_hidden_flag(packed_state) {
+        return None;
+    }
+    let state = (packed_state as u32) & !INSTANCE_FLAG_HIDDEN;
 
     Some(ClipVertex {
         clip,
@@ -4508,6 +4776,7 @@ fn continuous_displacement_color(world_pos: [f32; 3], profile: FeaElementProfile
 #[allow(clippy::too_many_arguments)]
 fn draw_family_contact_shadows(
     snapshot: &PigSnapshot,
+    visibility: &VisibilityMode,
     origin_shift_m: [f64; 3],
     color_buf: &mut [u8],
     depth_buf: &[f32],
@@ -4518,6 +4787,9 @@ fn draw_family_contact_shadows(
 ) {
     let shadow_z = (0.0015 - origin_shift_m[2]) as f32;
     for node in snapshot.nodes.values() {
+        if visibility.is_hidden(node.id) {
+            continue;
+        }
         let NodePayload::CustomJson(val) = &node.payload else {
             continue;
         };
@@ -7596,7 +7868,11 @@ fn draw_section_cut_caps_and_edges(
             ) else {
                 continue;
             };
-            let inst_state = instance_states.get(inst_idx).copied().unwrap_or(0);
+            let raw_inst_state = instance_states.get(inst_idx).copied().unwrap_or(0);
+            if is_hidden_flag(raw_inst_state) {
+                continue;
+            }
+            let inst_state = ((raw_inst_state as u32) & !INSTANCE_FLAG_HIDDEN) as i32;
             if inst_state == OverlayState::Added as i32
                 && ctx.render_mode != RenderMode::DiffOverlay
             {
@@ -9403,6 +9679,53 @@ mod tests {
                 .iter()
                 .all(|c| (c[3] - 1.0).abs() < 1e-4),
             "expected all instances opaque at project completion Day 120"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_rasterizer_culls_hidden_visibility_mode_triangles() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let full_rgba = render_cpu_rgba8(&ViewportSnapshot::from_state(&state), 160, 100)
+            .ok_or_else(|| AppError::InvalidInput("full cpu render failed".to_owned()))?;
+
+        // Isolate a single node and verify visible pixel count drops sharply compared to full scene.
+        state.select_node(Some(aecr_pig::NodeId(14)));
+        state.isolate_selected();
+        let isolated_rgba = render_cpu_rgba8(&ViewportSnapshot::from_state(&state), 160, 100)
+            .ok_or_else(|| AppError::InvalidInput("isolated cpu render failed".to_owned()))?;
+        assert_ne!(full_rgba, isolated_rgba);
+
+        let full_non_bg = full_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| **px != super::DARK_CLEAR_RGBA_U8)
+            .count();
+        let iso_non_bg = isolated_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| **px != super::DARK_CLEAR_RGBA_U8)
+            .count();
+        assert!(
+            iso_non_bg > 10 && iso_non_bg < full_non_bg,
+            "expected isolated render pixels ({iso_non_bg}) strictly below full scene ({full_non_bg})"
+        );
+
+        // Hiding the only isolated node leaves empty background pixels.
+        state.hide_selected();
+        let hidden_rgba = render_cpu_rgba8(&ViewportSnapshot::from_state(&state), 160, 100)
+            .ok_or_else(|| AppError::InvalidInput("hidden cpu render failed".to_owned()))?;
+        let hidden_non_bg = hidden_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| **px != super::DARK_CLEAR_RGBA_U8)
+            .count();
+        assert!(
+            hidden_non_bg < iso_non_bg,
+            "expected hidden scene pixels ({hidden_non_bg}) < isolated ({iso_non_bg})"
         );
         Ok(())
     }

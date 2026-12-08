@@ -1,6 +1,6 @@
 //! Headless reactive workbench state over `aecr-pig`, `aecr-view`, `aecr-cost`, and `aecr-ai`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -43,8 +43,9 @@ use aecr_sync::{
     CdeState, ConflictEntry, SyncApplyOutcome, WorksetRegistry, apply_delta, export_delta,
 };
 use aecr_view::{
-    LightingConfig, OrbitCamera, OverlayState, ProjectionMode, RenderMode, SceneBuilder, SceneBvh,
-    SectionBox,
+    LightingConfig, LocalTriangle, MeshProto, MeshProtoId, OrbitCamera, OverlayState, PickHit,
+    ProjectionMode, RenderMode, SceneBuilder, SceneBvh, SceneMesh, SectionBox, TlasInstance,
+    TwoLevelBvh, VisibilityMode,
 };
 use cadr::hlr::Aabb3;
 use numr::runtime::cpu::{CpuDevice, CpuRuntime};
@@ -646,6 +647,8 @@ pub struct SelectionSignalState {
     pub hovered_id: Option<NodeId>,
     /// Currently active viewport authoring tool.
     pub active_tool: AuthoringTool,
+    /// Whether an isolate/hide visibility filter is currently active (`visibility != All`).
+    pub visibility_filtered: bool,
 }
 
 impl SelectionSignalState {
@@ -657,6 +660,7 @@ impl SelectionSignalState {
             primary_selected: app.primary_selected(),
             hovered_id: app.hovered_id,
             active_tool: app.authoring.active_tool,
+            visibility_filtered: app.visibility != VisibilityMode::All,
         }
     }
 
@@ -910,6 +914,10 @@ pub struct AppState {
     pub typed_dim: TypedDimensionBuffer,
     /// CPU-side 12-bin SAH BVH for exact `f64` Möller-Trumbore ray picking.
     pub bvh: SceneBvh,
+    /// Two-level SAH TLAS/BLAS acceleration structure for instanced `f64` ray picking.
+    pub two_level_bvh: Option<TwoLevelBvh>,
+    /// O(1) element isolate/hide visibility filter applied to picking and rendering.
+    pub visibility: VisibilityMode,
     /// Tight world-space bounding box of the active scene in meters.
     pub world_bounds: Aabb3,
     /// Per-node resolved visual [`OverlayState`] matching `aecr-view` priority order.
@@ -1594,6 +1602,8 @@ impl AppState {
             authoring: AuthoringSession::default(),
             typed_dim: TypedDimensionBuffer::default(),
             bvh: SceneBvh::build(Vec::new()),
+            two_level_bvh: None,
+            visibility: VisibilityMode::All,
             world_bounds: Aabb3::empty(),
             overlay_states: BTreeMap::new(),
             workspace_role: WorkspaceRole::Structure,
@@ -4291,6 +4301,7 @@ impl AppState {
 
         self.world_bounds = mesh.world_bounds;
         self.expand_world_bounds_with_families(&snapshot);
+        self.two_level_bvh = build_two_level_bvh_from_scene_mesh(&mesh);
         self.bvh = bvh;
         self.recompute_overlay_states();
         self.recompile_boq()?;
@@ -4415,29 +4426,118 @@ impl AppState {
             .or_else(|| self.selected.iter().next().copied())
     }
 
-    /// Casts a world-space picking ray from viewport pixel `(x_px, y_px)` against [`SceneBvh`].
+    /// Isolates `ids` via [`VisibilityMode::AllowList`] without rebuilding scene geometry.
+    pub fn isolate_nodes(&mut self, ids: impl IntoIterator<Item = NodeId>) {
+        let allowed: HashSet<NodeId> = ids.into_iter().collect();
+        let count = allowed.len();
+        self.visibility = VisibilityMode::AllowList(allowed);
+        if let Some(hovered) = self.hovered_id
+            && self.visibility.is_hidden(hovered)
+        {
+            self.hovered_id = None;
+        }
+        self.status_message = format!("Isolated {count} element(s)");
+        self.bump_overlay_revision();
+    }
+
+    /// Isolates the currently selected elements via [`VisibilityMode::AllowList`] without
+    /// rebuilding scene geometry.
+    pub fn isolate_selected(&mut self) {
+        if self.selected.is_empty() {
+            self.status_message = "Select elements to isolate".to_owned();
+            return;
+        }
+        let ids: Vec<NodeId> = self.selected.iter().copied().collect();
+        self.isolate_nodes(ids);
+    }
+
+    /// Hides the currently selected elements via [`VisibilityMode`] without rebuilding geometry.
+    pub fn hide_selected(&mut self) {
+        if self.selected.is_empty() {
+            self.status_message = "Select elements to hide".to_owned();
+            return;
+        }
+        let hidden_count = self.selected.len();
+        match &mut self.visibility {
+            VisibilityMode::All => {
+                self.visibility = VisibilityMode::DenyList(self.selected.iter().copied().collect());
+            }
+            VisibilityMode::DenyList(denied) => {
+                denied.extend(self.selected.iter().copied());
+            }
+            VisibilityMode::AllowList(allowed) => {
+                for id in &self.selected {
+                    allowed.remove(id);
+                }
+            }
+        }
+        if let Some(hovered) = self.hovered_id
+            && self.visibility.is_hidden(hovered)
+        {
+            self.hovered_id = None;
+        }
+        self.selected.clear();
+        self.selected_ids.clear();
+        self.recompute_overlay_states();
+        self.status_message = format!("Hid {hidden_count} element(s)");
+        self.bump_overlay_revision();
+        self.sync_selection_to_engine();
+    }
+
+    /// Restores visibility of all elements (`VisibilityMode::All`) without rebuilding geometry.
+    pub fn show_all(&mut self) {
+        if self.visibility == VisibilityMode::All {
+            return;
+        }
+        self.visibility = VisibilityMode::All;
+        self.status_message = "Showing all elements".to_owned();
+        self.bump_overlay_revision();
+    }
+
+    fn pick_scene_screen(&self, x_px: f64, y_px: f64) -> Result<Option<PickHit>, AppError> {
+        let (w, h) = self.viewport_size;
+        let wf = f64::from(w.max(1));
+        let hf = f64::from(h.max(1));
+        let active_section = self.section_enabled.then_some(&self.section_box);
+        let hit = if let Some(ref tl) = self.two_level_bvh {
+            tl.pick_from_screen(
+                &self.camera,
+                x_px,
+                y_px,
+                wf,
+                hf,
+                active_section,
+                Some(&self.visibility),
+            )?
+        } else {
+            self.bvh.pick_from_screen_filtered(
+                &self.camera,
+                x_px,
+                y_px,
+                wf,
+                hf,
+                active_section,
+                Some(&self.visibility),
+            )?
+        };
+        Ok(hit)
+    }
+
+    /// Casts a world-space picking ray from viewport pixel `(x_px, y_px)` against [`TwoLevelBvh`]
+    /// (with fallback to [`SceneBvh`]).
     pub fn pick_at(&mut self, x_px: f64, y_px: f64) -> Result<Option<NodeId>, AppError> {
         self.pick_at_with_modifiers(x_px, y_px, false)
     }
 
-    /// Casts a world-space picking ray from viewport pixel `(x_px, y_px)` against [`SceneBvh`],
-    /// toggling membership when `shift` is held (`Shift+Click` multi-select).
+    /// Casts a world-space picking ray from viewport pixel `(x_px, y_px)` against [`TwoLevelBvh`]
+    /// (with fallback to [`SceneBvh`]), toggling membership when `shift` is held.
     pub fn pick_at_with_modifiers(
         &mut self,
         x_px: f64,
         y_px: f64,
         shift: bool,
     ) -> Result<Option<NodeId>, AppError> {
-        let (w, h) = self.viewport_size;
-        let active_section = self.section_enabled.then_some(&self.section_box);
-        let hit = self.bvh.pick_from_screen(
-            &self.camera,
-            x_px,
-            y_px,
-            f64::from(w.max(1)),
-            f64::from(h.max(1)),
-            active_section,
-        )?;
+        let hit = self.pick_scene_screen(x_px, y_px)?;
         let picked = hit.map(|h| h.node_id);
         if shift {
             if let Some(node_id) = picked {
@@ -4449,21 +4549,11 @@ impl AppState {
         Ok(picked)
     }
 
-    /// Updates [`Self::hovered_id`] by ray-picking against [`SceneBvh`] at pixel `(x_px, y_px)`
-    /// without mutating selection or triggering full-tree overlay recomputation.
+    /// Updates [`Self::hovered_id`] by ray-picking against [`TwoLevelBvh`] (or [`SceneBvh`]) at
+    /// pixel `(x_px, y_px)` without mutating selection or triggering full-tree overlay recomputation.
     pub fn hover_at(&mut self, x_px: f64, y_px: f64) -> Option<NodeId> {
-        let (w, h) = self.viewport_size;
-        let active_section = self.section_enabled.then_some(&self.section_box);
         let picked = self
-            .bvh
-            .pick_from_screen(
-                &self.camera,
-                x_px,
-                y_px,
-                f64::from(w.max(1)),
-                f64::from(h.max(1)),
-                active_section,
-            )
+            .pick_scene_screen(x_px, y_px)
             .ok()
             .flatten()
             .map(|hit| hit.node_id);
@@ -4686,11 +4776,7 @@ impl AppState {
         let (w, h) = self.viewport_size;
         let wf = f64::from(w.max(1));
         let hf = f64::from(h.max(1));
-        let active_section = self.section_enabled.then_some(&self.section_box);
-        let picked_pt = if let Some(hit) =
-            self.bvh
-                .pick_from_screen(&self.camera, x_px, y_px, wf, hf, active_section)?
-        {
+        let picked_pt = if let Some(hit) = self.pick_scene_screen(x_px, y_px)? {
             Some(hit.hit_point)
         } else {
             let ray = self.camera.screen_to_world_ray(x_px, y_px, wf, hf)?;
@@ -6329,6 +6415,153 @@ fn default_parametric_bay_script() -> ScriptGraph {
     graph
 }
 
+fn build_two_level_bvh_from_scene_mesh(mesh: &SceneMesh<CpuRuntime>) -> Option<TwoLevelBvh> {
+    if mesh.is_empty() {
+        return None;
+    }
+    let pos: Vec<f32> = mesh.positions.try_to_vec().ok()?;
+    let idx: Vec<i32> = mesh.indices.try_to_vec().ok()?;
+    let v_inst: Vec<i32> = mesh.vertex_instance.try_to_vec().ok()?;
+    let transforms: Vec<f32> = mesh.instance_transforms.try_to_vec().ok()?;
+
+    let n = mesh.vertex_count();
+    let k = mesh.instance_count();
+    if pos.len() != n * 3
+        || v_inst.len() != n
+        || transforms.len() != k * 16
+        || mesh.instance_nodes.len() != k
+    {
+        return None;
+    }
+
+    let mut world_pos = Vec::with_capacity(n);
+    for (v, &inst_raw) in v_inst.iter().enumerate().take(n) {
+        let inst = usize::try_from(inst_raw).ok()?;
+        if inst >= k {
+            return None;
+        }
+        let m_off = inst * 16;
+        let p_off = v * 3;
+        let lx = f64::from(pos[p_off]);
+        let ly = f64::from(pos[p_off + 1]);
+        let lz = f64::from(pos[p_off + 2]);
+        let wx = f64::from(transforms[m_off]) * lx
+            + f64::from(transforms[m_off + 4]) * ly
+            + f64::from(transforms[m_off + 8]) * lz
+            + f64::from(transforms[m_off + 12])
+            + mesh.origin_shift_m[0];
+        let wy = f64::from(transforms[m_off + 1]) * lx
+            + f64::from(transforms[m_off + 5]) * ly
+            + f64::from(transforms[m_off + 9]) * lz
+            + f64::from(transforms[m_off + 13])
+            + mesh.origin_shift_m[1];
+        let wz = f64::from(transforms[m_off + 2]) * lx
+            + f64::from(transforms[m_off + 6]) * ly
+            + f64::from(transforms[m_off + 10]) * lz
+            + f64::from(transforms[m_off + 14])
+            + mesh.origin_shift_m[2];
+        world_pos.push([wx, wy, wz]);
+    }
+
+    let mut inst_tris: Vec<Vec<[[f64; 3]; 3]>> = vec![Vec::new(); k];
+    for chunk in idx.as_chunks::<3>().0 {
+        let (Ok(i0), Ok(i1), Ok(i2)) = (
+            usize::try_from(chunk[0]),
+            usize::try_from(chunk[1]),
+            usize::try_from(chunk[2]),
+        ) else {
+            continue;
+        };
+        if i0 >= n || i1 >= n || i2 >= n {
+            continue;
+        }
+        let Ok(inst) = usize::try_from(v_inst[i0]) else {
+            continue;
+        };
+        if inst < k {
+            inst_tris[inst].push([world_pos[i0], world_pos[i1], world_pos[i2]]);
+        }
+    }
+
+    let mut proto_map: HashMap<Vec<[i64; 9]>, (u32, Aabb3)> = HashMap::new();
+    let mut protos: Vec<MeshProto> = Vec::new();
+    let mut instances: Vec<TlasInstance> = Vec::with_capacity(k);
+
+    for (inst, tris) in inst_tris.into_iter().enumerate() {
+        if tris.is_empty() {
+            continue;
+        }
+        let mut world_aabb = Aabb3::empty();
+        for tri in &tris {
+            for pt in tri {
+                world_aabb.expand_point(*pt);
+            }
+        }
+        if world_aabb.is_empty() {
+            continue;
+        }
+        let origin = world_aabb.min;
+        let mut key = Vec::with_capacity(tris.len());
+        let mut local_tris = Vec::with_capacity(tris.len());
+        for (tri_i, tri) in tris.iter().enumerate() {
+            let lv0 = [
+                tri[0][0] - origin[0],
+                tri[0][1] - origin[1],
+                tri[0][2] - origin[2],
+            ];
+            let lv1 = [
+                tri[1][0] - origin[0],
+                tri[1][1] - origin[1],
+                tri[1][2] - origin[2],
+            ];
+            let lv2 = [
+                tri[2][0] - origin[0],
+                tri[2][1] - origin[1],
+                tri[2][2] - origin[2],
+            ];
+            key.push([
+                (lv0[0] * 10_000.0).round() as i64,
+                (lv0[1] * 10_000.0).round() as i64,
+                (lv0[2] * 10_000.0).round() as i64,
+                (lv1[0] * 10_000.0).round() as i64,
+                (lv1[1] * 10_000.0).round() as i64,
+                (lv1[2] * 10_000.0).round() as i64,
+                (lv2[0] * 10_000.0).round() as i64,
+                (lv2[1] * 10_000.0).round() as i64,
+                (lv2[2] * 10_000.0).round() as i64,
+            ]);
+            let tri_u32 = u32::try_from(tri_i).unwrap_or(u32::MAX);
+            local_tris.push(LocalTriangle::new(lv0, lv1, lv2, tri_u32));
+        }
+
+        let (proto_idx, local_aabb) = if let Some(&existing) = proto_map.get(&key) {
+            existing
+        } else {
+            let pid = u32::try_from(protos.len()).ok()?;
+            let proto = MeshProto::new(MeshProtoId(pid), local_tris);
+            let local_aabb = proto.local_aabb();
+            protos.push(proto);
+            proto_map.insert(key, (pid, local_aabb));
+            (pid, local_aabb)
+        };
+
+        let inst_entry = TlasInstance::from_translation(
+            mesh.instance_nodes[inst],
+            proto_idx,
+            origin,
+            local_aabb,
+        )
+        .ok()?;
+        instances.push(inst_entry);
+    }
+
+    if instances.is_empty() {
+        None
+    } else {
+        Some(TwoLevelBvh::build(&protos, instances))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use aecr_pig::{NodeId, NodePayload};
@@ -7566,6 +7799,54 @@ mod tests {
         assert_eq!(blank.rendered_revision, blank.engine.revision());
         assert_eq!(blank.bus.graph().nodes().len(), 1);
         assert_eq!(blank.engine.read_world(|w| w.bus.graph().nodes().len()), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn two_level_bvh_and_visibility_isolate_hide_show_all_skip_geometry_rebuild()
+    -> Result<(), AppError> {
+        use aecr_view::VisibilityMode;
+
+        let mut state = AppState::with_demo_scene()?;
+        let tl = state.two_level_bvh.as_ref().ok_or_else(|| {
+            AppError::InvalidInput("expected TwoLevelBvh on demo scene".to_owned())
+        })?;
+        assert!(tl.instance_count() > 20);
+        assert!(
+            tl.blas_pool.len() < tl.instance_count(),
+            "expected shared BLAS prototypes across Meridian Office solids ({} blas vs {} insts)",
+            tl.blas_pool.len(),
+            tl.instance_count()
+        );
+
+        let (w, h) = state.viewport_size;
+        let cx = f64::from(w) * 0.5;
+        let cy = f64::from(h) * 0.5;
+        let first_hit = state
+            .pick_at(cx, cy)?
+            .ok_or_else(|| AppError::InvalidInput("expected center pick hit".to_owned()))?;
+
+        // Isolate selected element without bumping geometry_revision.
+        let geo_before = state.geometry_revision;
+        let ovl_before = state.overlay_revision;
+        state.isolate_selected();
+        assert_eq!(state.geometry_revision, geo_before);
+        assert!(state.overlay_revision > ovl_before);
+        assert!(matches!(state.visibility, VisibilityMode::AllowList(_)));
+        assert!(state.visibility.is_visible(first_hit));
+        assert_eq!(state.pick_at(cx, cy)?, Some(first_hit));
+
+        // Hiding the isolated element makes the exact same ray miss (or hit nothing).
+        state.hide_selected();
+        assert_eq!(state.geometry_revision, geo_before);
+        assert!(!state.visibility.is_visible(first_hit));
+        assert_ne!(state.pick_at(cx, cy)?, Some(first_hit));
+
+        // Show All restores VisibilityMode::All and picking without geometry rebuild.
+        state.show_all();
+        assert_eq!(state.geometry_revision, geo_before);
+        assert_eq!(state.visibility, VisibilityMode::All);
+        assert_eq!(state.pick_at(cx, cy)?, Some(first_hit));
         Ok(())
     }
 }

@@ -69,6 +69,8 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
 
     let cam_state = camera_signal.read().clone();
     let sel_state = selection_signal.read().clone();
+    let has_selection = !sel_state.selected_ids.is_empty();
+    let is_visibility_filtered = sel_state.visibility_filtered;
     let (
         active_tool,
         pending_start,
@@ -855,6 +857,45 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                             sync_bridge(&bridge.read(), &app);
                         },
                         "Measure"
+                    }
+                    if has_selection || is_visibility_filtered {
+                        div { class: "vp-hud-sep" }
+                        if has_selection {
+                            button {
+                                class: if is_visibility_filtered {
+                                    "vp-hud-btn active"
+                                } else {
+                                    "vp-hud-btn"
+                                },
+                                title: "Isolate selected element(s) via O(1) visibility allow-list",
+                                onclick: move |_| {
+                                    let next_sel = {
+                                        let mut app = state.write();
+                                        app.isolate_selected();
+                                        sync_bridge(&bridge.read(), &app);
+                                        app.selection_signal_state()
+                                    };
+                                    selection_signal.set(next_sel);
+                                },
+                                "Isolate"
+                            }
+                        }
+                        if is_visibility_filtered {
+                            button {
+                                class: "vp-hud-btn",
+                                title: "Show all elements (clear visibility filter)",
+                                onclick: move |_| {
+                                    let next_sel = {
+                                        let mut app = state.write();
+                                        app.show_all();
+                                        sync_bridge(&bridge.read(), &app);
+                                        app.selection_signal_state()
+                                    };
+                                    selection_signal.set(next_sel);
+                                },
+                                "Show All"
+                            }
+                        }
                     }
                 }
             }

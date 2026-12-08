@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use aecr_pig::NodeId;
-use aecr_view::{OverlayState, RenderMode};
+use aecr_view::{OverlayState, RenderMode, VisibilityMode};
 use anyrender::{RenderContext, ResourceId};
 use anyrender_vello_gpu::wgpu;
 use bytemuck::{Pod, Zeroable};
@@ -75,11 +75,30 @@ struct VertexOut {
     @location(4) @interpolate(flat) inst_color: vec4<f32>,
 };
 
-@vertex
-fn vs_main(@builtin(vertex_index) vidx: u32) -> VertexOut {
-    let vert_idx = u32(indices[vidx]);
-    let p_off = vert_idx * 3u;
+fn build_vertex_out(vert_idx: u32, inst_idx: u32, corner: u32) -> VertexOut {
+    let raw_state = bitcast<u32>(instance_states[inst_idx]);
+    let state = raw_state & 0x7FFFFFFFu;
+    let inst_color = instance_colors[inst_idx];
 
+    var bary = vec3<f32>(0.0, 0.0, 1.0);
+    if (corner == 0u) {
+        bary = vec3<f32>(1.0, 0.0, 0.0);
+    } else if (corner == 1u) {
+        bary = vec3<f32>(0.0, 1.0, 0.0);
+    }
+
+    if ((raw_state & 0x80000000u) != 0u) {
+        var hidden_out: VertexOut;
+        hidden_out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        hidden_out.world_pos = vec3<f32>(0.0, 0.0, 0.0);
+        hidden_out.world_nrm = vec3<f32>(0.0, 0.0, 1.0);
+        hidden_out.bary = bary;
+        hidden_out.state = state;
+        hidden_out.inst_color = inst_color;
+        return hidden_out;
+    }
+
+    let p_off = vert_idx * 3u;
     let local_pos = vec3<f32>(
         positions[p_off],
         positions[p_off + 1u],
@@ -91,11 +110,7 @@ fn vs_main(@builtin(vertex_index) vidx: u32) -> VertexOut {
         normals[p_off + 2u],
     );
 
-    let inst_idx = u32(vertex_instance[vert_idx]);
     let model_mat = instance_transforms[inst_idx];
-    let state = u32(instance_states[inst_idx]);
-    let inst_color = instance_colors[inst_idx];
-
     let world_pos4 = model_mat * vec4<f32>(local_pos, 1.0);
     let clip_pos = frame.view_proj * world_pos4;
 
@@ -110,14 +125,6 @@ fn vs_main(@builtin(vertex_index) vidx: u32) -> VertexOut {
     let nrm_len = length(world_nrm_raw);
     let world_nrm = select(vec3<f32>(0.0, 0.0, 1.0), world_nrm_raw / nrm_len, nrm_len > 1e-6);
 
-    let corner = vidx % 3u;
-    var bary = vec3<f32>(0.0, 0.0, 1.0);
-    if (corner == 0u) {
-        bary = vec3<f32>(1.0, 0.0, 0.0);
-    } else if (corner == 1u) {
-        bary = vec3<f32>(0.0, 1.0, 0.0);
-    }
-
     var out: VertexOut;
     out.clip_pos = clip_pos;
     out.world_pos = world_pos4.xyz;
@@ -126,6 +133,18 @@ fn vs_main(@builtin(vertex_index) vidx: u32) -> VertexOut {
     out.state = state;
     out.inst_color = inst_color;
     return out;
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vidx: u32) -> VertexOut {
+    let vert_idx = u32(indices[vidx]);
+    let inst_idx = u32(vertex_instance[vert_idx]);
+    return build_vertex_out(vert_idx, inst_idx, vidx % 3u);
+}
+
+@vertex
+fn vs_instanced(@builtin(vertex_index) vidx: u32, @builtin(instance_index) inst_idx: u32) -> VertexOut {
+    return build_vertex_out(vidx, inst_idx, vidx % 3u);
 }
 
 fn overlay_state_color(state: u32, base_rgb: vec3<f32>) -> vec3<f32> {
@@ -268,6 +287,30 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
 }
 ";
 
+/// Contiguous index range in the shared `u32` GPU index buffer for one prototype mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshSlice {
+    /// Starting index offset inside the `u32` GPU index buffer.
+    pub first_index: u32,
+    /// Number of triangle indices belonging to this prototype slice.
+    pub index_count: u32,
+    /// Signed base vertex offset added to each `u32` index before vertex fetch.
+    pub base_vertex: i32,
+    /// Whether instances using this prototype require alpha blending.
+    pub is_alpha: bool,
+}
+
+/// Contiguous instance range drawing one [`MeshSlice`] via hardware instancing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstanceBatch {
+    /// Zero-based index into the scene's [`MeshSlice`] table.
+    pub mesh_slice_idx: u32,
+    /// Starting instance index into `instance_transforms`, `instance_states`, and `instance_colors`.
+    pub first_instance: u32,
+    /// Number of consecutive instances drawn by this batch.
+    pub instance_count: u32,
+}
+
 /// Uniform block uploaded per frame matching the embedded `aecr.wgsl` shader.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -378,6 +421,7 @@ struct GpuSceneBuffers {
     _positions: wgpu::Buffer,
     _normals: wgpu::Buffer,
     _indices: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
     _vertex_instance: wgpu::Buffer,
     _instance_transforms: wgpu::Buffer,
     instance_states: wgpu::Buffer,
@@ -385,6 +429,8 @@ struct GpuSceneBuffers {
     bind_group: wgpu::BindGroup,
     opaque_index_count: u32,
     total_index_count: u32,
+    mesh_slices: Vec<MeshSlice>,
+    instance_batches: Vec<InstanceBatch>,
     instance_nodes: Vec<NodeId>,
     origin_shift_m: [f64; 3],
 }
@@ -428,14 +474,18 @@ pub struct GpuCompositor {
     bind_group_layout: wgpu::BindGroupLayout,
     render_pipeline: wgpu::RenderPipeline,
     alpha_pipeline: wgpu::RenderPipeline,
+    instanced_pipeline: wgpu::RenderPipeline,
+    instanced_alpha_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     targets: Option<GpuTargets>,
     scene_buffers: Option<GpuSceneBuffers>,
     uploaded_key: Option<UploadedSceneKey>,
     uploaded_overlay_revision: u64,
+    uploaded_visibility: VisibilityMode,
     last_frame_revision: u64,
     last_frame_size: (u32, u32),
     last_frame_theme: ThemeMode,
+    last_frame_visibility: VisibilityMode,
 }
 
 impl GpuCompositor {
@@ -483,6 +533,7 @@ impl GpuCompositor {
             device,
             &pipeline_layout,
             &shader,
+            "vs_main",
             "aec-studio scene render pipeline",
             None,
             Some(true),
@@ -491,7 +542,26 @@ impl GpuCompositor {
             device,
             &pipeline_layout,
             &shader,
+            "vs_main",
             "aec-studio scene alpha pipeline",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            Some(false),
+        );
+        let instanced_pipeline = create_scene_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            "vs_instanced",
+            "aec-studio instanced scene render pipeline",
+            None,
+            Some(true),
+        );
+        let instanced_alpha_pipeline = create_scene_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            "vs_instanced",
+            "aec-studio instanced scene alpha pipeline",
             Some(wgpu::BlendState::ALPHA_BLENDING),
             Some(false),
         );
@@ -508,14 +578,18 @@ impl GpuCompositor {
             bind_group_layout,
             render_pipeline,
             alpha_pipeline,
+            instanced_pipeline,
+            instanced_alpha_pipeline,
             uniform_buffer,
             targets: None,
             scene_buffers: None,
             uploaded_key: None,
             uploaded_overlay_revision: 0,
+            uploaded_visibility: VisibilityMode::All,
             last_frame_revision: 0,
             last_frame_size: (0, 0),
             last_frame_theme: ThemeMode::Dark,
+            last_frame_visibility: VisibilityMode::All,
         }
     }
 
@@ -527,19 +601,22 @@ impl GpuCompositor {
         build_unified_gpu_mesh(snap)
     }
 
-    /// Packs [`OverlayState`] discriminants for `instance_nodes` into `i32` buffer values.
+    /// Packs [`OverlayState`] discriminants and [`VisibilityMode`] bit-31 hidden flags for
+    /// `instance_nodes` into `i32` buffer values.
     #[must_use]
     pub fn pack_instance_states(
         instance_nodes: &[NodeId],
         overlay_states: &BTreeMap<NodeId, OverlayState>,
+        visibility: &VisibilityMode,
     ) -> Vec<i32> {
         instance_nodes
             .iter()
-            .map(|node_id| {
-                overlay_states
-                    .get(node_id)
+            .map(|&node_id| {
+                let overlay = overlay_states
+                    .get(&node_id)
                     .copied()
-                    .unwrap_or(OverlayState::Unchanged) as i32
+                    .unwrap_or(OverlayState::Unchanged) as u32;
+                (overlay | visibility.hidden_flag(node_id)) as i32
             })
             .collect()
     }
@@ -569,13 +646,16 @@ impl GpuCompositor {
         let desired_key = UploadedSceneKey::from_snapshot(snap);
         if self.uploaded_key.as_ref() != Some(&desired_key) {
             self.upload_geometry(snap)?;
-        } else if self.uploaded_overlay_revision != snap.overlay_revision {
+        } else if self.uploaded_overlay_revision != snap.overlay_revision
+            || self.uploaded_visibility != snap.visibility
+        {
             self.upload_overlay_states(snap);
         }
 
         let needs_draw = self.last_frame_revision != snap.scene_revision
             || self.last_frame_size != (width, height)
-            || self.last_frame_theme != snap.theme;
+            || self.last_frame_theme != snap.theme
+            || self.last_frame_visibility != snap.visibility;
 
         if needs_draw {
             let aspect = f64::from(width) / f64::from(height);
@@ -626,18 +706,39 @@ impl GpuCompositor {
                     multiview_mask: None,
                 });
 
-                if let Some(buffers) = &self.scene_buffers
-                    && buffers.total_index_count > 0
-                {
-                    if buffers.opaque_index_count > 0 {
-                        pass.set_pipeline(&self.render_pipeline);
-                        pass.set_bind_group(0, &buffers.bind_group, &[]);
-                        pass.draw(0..buffers.opaque_index_count, 0..1);
-                    }
-                    if buffers.total_index_count > buffers.opaque_index_count {
-                        pass.set_pipeline(&self.alpha_pipeline);
-                        pass.set_bind_group(0, &buffers.bind_group, &[]);
-                        pass.draw(buffers.opaque_index_count..buffers.total_index_count, 0..1);
+                if let Some(buffers) = &self.scene_buffers {
+                    if !buffers.instance_batches.is_empty() && !buffers.mesh_slices.is_empty() {
+                        pass.set_index_buffer(
+                            buffers.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        draw_instanced_pass(
+                            &mut pass,
+                            &self.instanced_pipeline,
+                            &buffers.bind_group,
+                            &buffers.mesh_slices,
+                            &buffers.instance_batches,
+                            false,
+                        );
+                        draw_instanced_pass(
+                            &mut pass,
+                            &self.instanced_alpha_pipeline,
+                            &buffers.bind_group,
+                            &buffers.mesh_slices,
+                            &buffers.instance_batches,
+                            true,
+                        );
+                    } else if buffers.total_index_count > 0 {
+                        if buffers.opaque_index_count > 0 {
+                            pass.set_pipeline(&self.render_pipeline);
+                            pass.set_bind_group(0, &buffers.bind_group, &[]);
+                            pass.draw(0..buffers.opaque_index_count, 0..1);
+                        }
+                        if buffers.total_index_count > buffers.opaque_index_count {
+                            pass.set_pipeline(&self.alpha_pipeline);
+                            pass.set_bind_group(0, &buffers.bind_group, &[]);
+                            pass.draw(buffers.opaque_index_count..buffers.total_index_count, 0..1);
+                        }
                     }
                 }
             }
@@ -646,6 +747,7 @@ impl GpuCompositor {
             self.last_frame_revision = snap.scene_revision;
             self.last_frame_size = (width, height);
             self.last_frame_theme = snap.theme;
+            self.last_frame_visibility = snap.visibility.clone();
         }
 
         self.targets.as_ref().map(|t| t.resource_id)
@@ -724,6 +826,7 @@ impl GpuCompositor {
             self.scene_buffers = None;
             self.uploaded_key = Some(key);
             self.uploaded_overlay_revision = snap.overlay_revision;
+            self.uploaded_visibility = snap.visibility.clone();
             return Some(());
         }
 
@@ -734,6 +837,13 @@ impl GpuCompositor {
             &self.handle.queue,
             "aec-studio indices",
             &mesh.indices,
+        );
+        let index_buffer = create_buffer_with_usage(
+            &self.handle.device,
+            &self.handle.queue,
+            "aec-studio instanced index buffer",
+            wgpu::BufferUsages::INDEX,
+            &mesh.instanced_indices,
         );
         let positions_buf = create_storage_buffer(
             &self.handle.device,
@@ -760,8 +870,11 @@ impl GpuCompositor {
             &mesh.instance_transforms,
         );
 
-        let instance_states =
-            Self::pack_instance_states(&mesh.instance_nodes, &snap.overlay_states);
+        let instance_states = Self::pack_instance_states(
+            &mesh.instance_nodes,
+            &snap.overlay_states,
+            &snap.visibility,
+        );
         let instance_states_buf = create_storage_buffer(
             &self.handle.device,
             &self.handle.queue,
@@ -821,6 +934,7 @@ impl GpuCompositor {
             _positions: positions_buf,
             _normals: normals_buf,
             _indices: indices_buf,
+            index_buffer,
             _vertex_instance: vertex_instance_buf,
             _instance_transforms: instance_transforms_buf,
             instance_states: instance_states_buf,
@@ -828,17 +942,24 @@ impl GpuCompositor {
             bind_group,
             opaque_index_count,
             total_index_count,
+            mesh_slices: mesh.mesh_slices,
+            instance_batches: mesh.instance_batches,
             instance_nodes: mesh.instance_nodes,
             origin_shift_m: mesh.origin_shift_m,
         });
         self.uploaded_key = Some(key);
         self.uploaded_overlay_revision = snap.overlay_revision;
+        self.uploaded_visibility = snap.visibility.clone();
         Some(())
     }
 
     fn upload_overlay_states(&mut self, snap: &ViewportSnapshot) {
         if let Some(buffers) = &self.scene_buffers {
-            let states = Self::pack_instance_states(&buffers.instance_nodes, &snap.overlay_states);
+            let states = Self::pack_instance_states(
+                &buffers.instance_nodes,
+                &snap.overlay_states,
+                &snap.visibility,
+            );
             if !states.is_empty() {
                 self.handle.queue.write_buffer(
                     &buffers.instance_states,
@@ -848,6 +969,36 @@ impl GpuCompositor {
             }
         }
         self.uploaded_overlay_revision = snap.overlay_revision;
+        self.uploaded_visibility = snap.visibility.clone();
+    }
+}
+
+fn draw_instanced_pass<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    pipeline: &'a wgpu::RenderPipeline,
+    bind_group: &'a wgpu::BindGroup,
+    mesh_slices: &[MeshSlice],
+    instance_batches: &[InstanceBatch],
+    alpha_pass: bool,
+) {
+    let mut pipeline_bound = false;
+    for batch in instance_batches {
+        let Some(slice) = mesh_slices.get(batch.mesh_slice_idx as usize) else {
+            continue;
+        };
+        if slice.is_alpha != alpha_pass || slice.index_count == 0 || batch.instance_count == 0 {
+            continue;
+        }
+        if !pipeline_bound {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pipeline_bound = true;
+        }
+        pass.draw_indexed(
+            slice.first_index..(slice.first_index + slice.index_count),
+            slice.base_vertex,
+            batch.first_instance..(batch.first_instance + batch.instance_count),
+        );
     }
 }
 
@@ -855,6 +1006,7 @@ fn create_scene_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
+    vertex_entry: &str,
     label: &str,
     blend: Option<wgpu::BlendState>,
     depth_write_enabled: Option<bool>,
@@ -864,7 +1016,7 @@ fn create_scene_pipeline(
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(vertex_entry),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             buffers: &[],
         },
@@ -919,12 +1071,22 @@ fn create_storage_buffer<T: Pod>(
     label: &str,
     data: &[T],
 ) -> wgpu::Buffer {
+    create_buffer_with_usage(device, queue, label, wgpu::BufferUsages::STORAGE, data)
+}
+
+fn create_buffer_with_usage<T: Pod>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    usage: wgpu::BufferUsages,
+    data: &[T],
+) -> wgpu::Buffer {
     let bytes = bytemuck::cast_slice(data);
     let size = (bytes.len() as u64).max(16);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        usage: usage | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     if !bytes.is_empty() {
@@ -935,12 +1097,12 @@ fn create_storage_buffer<T: Pod>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashSet};
 
     use aecr_pig::NodeId;
-    use aecr_view::OverlayState;
+    use aecr_view::{INSTANCE_FLAG_HIDDEN, OverlayState, VisibilityMode, is_hidden_flag};
 
-    use super::GpuCompositor;
+    use super::{GpuCompositor, UploadedSceneKey};
 
     #[test]
     fn pack_instance_states_maps_nodes_deterministically_without_mesh_rebuild() {
@@ -961,13 +1123,28 @@ mod tests {
         overlays.insert(NodeId(50), OverlayState::Selected);
         overlays.insert(NodeId(60), OverlayState::FailingCheck);
 
-        let packed = GpuCompositor::pack_instance_states(&nodes, &overlays);
+        let packed = GpuCompositor::pack_instance_states(&nodes, &overlays, &VisibilityMode::All);
         assert_eq!(packed, vec![0, 1, 2, 3, 4, 5, 0]);
+        assert!(packed.iter().all(|&s| !is_hidden_flag(s)));
 
         overlays.insert(NodeId(10), OverlayState::Selected);
         overlays.remove(&NodeId(50));
-        let repacked = GpuCompositor::pack_instance_states(&nodes, &overlays);
+        let repacked = GpuCompositor::pack_instance_states(&nodes, &overlays, &VisibilityMode::All);
         assert_eq!(repacked, vec![4, 1, 2, 3, 0, 5, 0]);
+
+        let allow = VisibilityMode::AllowList(HashSet::from([NodeId(20), NodeId(60)]));
+        let isolated = GpuCompositor::pack_instance_states(&nodes, &overlays, &allow);
+        assert!(is_hidden_flag(isolated[0]));
+        assert!(!is_hidden_flag(isolated[1]));
+        assert!(is_hidden_flag(isolated[2]));
+        assert!(!is_hidden_flag(isolated[5]));
+        assert_eq!((isolated[0] as u32) & !INSTANCE_FLAG_HIDDEN, 4);
+        assert_eq!((isolated[1] as u32) & !INSTANCE_FLAG_HIDDEN, 1);
+
+        let deny = VisibilityMode::DenyList(HashSet::from([NodeId(30)]));
+        let denied = GpuCompositor::pack_instance_states(&nodes, &overlays, &deny);
+        assert!(!is_hidden_flag(denied[0]));
+        assert!(is_hidden_flag(denied[2]));
     }
 
     #[test]
@@ -1055,6 +1232,25 @@ mod tests {
         let clash_mesh = GpuCompositor::pack_unified_mesh(&ViewportSnapshot::from_state(&demo))
             .ok_or_else(|| AppError::InvalidInput("demo clash mesh failed".to_owned()))?;
         assert!(clash_mesh.indices.len() > base_mesh.indices.len());
+
+        // 3. Instanced prototype slices & batches deduplicate Meridian Office columns/beams and
+        //    isolating via VisibilityMode::AllowList leaves UploadedSceneKey unchanged.
+        assert!(!base_mesh.mesh_slices.is_empty());
+        assert!(!base_mesh.instance_batches.is_empty());
+        assert!(
+            base_mesh
+                .instance_batches
+                .iter()
+                .any(|b| b.instance_count > 1),
+            "expected shared prototype batching across identical structural members"
+        );
+        demo.set_studio_view(StudioView::Model3D);
+        let key_before = UploadedSceneKey::from_snapshot(&ViewportSnapshot::from_state(&demo));
+        let geo_before = demo.geometry_revision;
+        demo.isolate_selected();
+        assert_eq!(demo.geometry_revision, geo_before);
+        let key_after = UploadedSceneKey::from_snapshot(&ViewportSnapshot::from_state(&demo));
+        assert_eq!(key_before, key_after);
 
         Ok(())
     }
