@@ -4,7 +4,9 @@
 
 pub mod ai_bridge;
 pub mod ai_client;
+pub mod assistant_state;
 pub mod authoring;
+pub mod automation;
 pub mod axp;
 pub mod cde;
 pub mod civil_detail;
@@ -34,8 +36,19 @@ pub use ai_client::{
     AiCompletionOutcome, AiEndpointConfig, apply_ai_outcome, axp_meta_tool_definitions,
     build_axp_chat_request, build_chat_request, parse_chat_tool_calls, send_ai_prompt,
 };
+pub use assistant_state::{
+    AssistantMessage, AssistantRole, AssistantTab, AssistantUiState, ContextMention,
+    ContextMentionKind, PersistentAssistantRuntime, PopupDragMode, PopupDragState, PopupRect,
+    SidebarDragItem, ToolTraceEntry, config_dir_path, default_llm_config_path,
+    default_session_rkyv_path, format_token_count, shared_axp_tokio_rt,
+};
 pub use authoring::{
     AuthoringSession, AuthoringTool, DEFAULT_AUTHORING_SNAP_TOLERANCE_M, ray_intersect_z_plane,
+};
+pub use automation::{
+    AutomationManifest, AutomationServerGuard, automation_run_dir, build_studio_automation_state,
+    compute_ui_tree, is_automation_enabled, latest_manifest_path, prune_stale_manifests,
+    start_automation_server, start_automation_server_in, sync_automation_snapshots,
 };
 pub use axp::{AecAxpHost, build_loopback_axp_router};
 pub use cde::{CdeSession, PromotionDecision};
