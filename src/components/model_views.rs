@@ -19,7 +19,7 @@ use dioxus_native::prelude::*;
 use serde::Deserialize as _;
 
 use crate::cde::PromotionDecision;
-use crate::components::ai_panel::AiPanel;
+use crate::components::assistant::AssistantDrawer;
 use crate::components::cde_panel::CdePanel;
 use crate::components::icons::{IconPlay, IconRedo, IconUndo};
 use crate::components::viewport::Viewport;
@@ -3501,7 +3501,7 @@ pub fn CodeAuditView() -> Element {
     }
 }
 
-/// Split studio view pairing the live 3D diff viewport with the AXP AI Assistant card.
+/// Split studio view pairing the live 3D diff viewport with the docked AI Assistant card.
 #[component]
 pub fn AiDiffView() -> Element {
     rsx! {
@@ -3510,20 +3510,8 @@ pub fn AiDiffView() -> Element {
                 Viewport { compact: true }
             }
             div { class: "split-right",
-                section { class: "studio-card full-height-card",
-                    div { class: "card-header",
-                        div { class: "ai-header-title-group",
-                            span { class: "ai-header-title", "AI Assistant" }
-                            span { class: "ai-protocol-chip", "AXP 0.1 · 6 Meta-Tools" }
-                        }
-                        div { class: "ai-live-status",
-                            span { class: "status-dot dot-success" }
-                            span { class: "ai-live-status-text", "Connected" }
-                        }
-                    }
-                    div { class: "card-scroll",
-                        AiPanel {}
-                    }
+                section { class: "studio-card full-height-card assistant-docked-card",
+                    AssistantDrawer { docked: true }
                 }
             }
         }

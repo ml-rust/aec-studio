@@ -13,7 +13,9 @@ use dioxus_native::CustomWidgetAttr;
 use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
 use dioxus_native::prelude::*;
 
+use crate::assistant_state::{AssistantUiState, PopupDragMode, PopupDragState};
 use crate::authoring::AuthoringTool;
+use crate::components::assistant::AssistantDrawer;
 use crate::state::{
     AppState, AppearanceProfile, CameraSignalState, NavigationMode, SelectionSignalState, ThemeMode,
 };
@@ -56,6 +58,8 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
     let mut camera_signal = use_context::<Signal<CameraSignalState>>();
     let mut selection_signal = use_context::<Signal<SelectionSignalState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let mut assistant = try_consume_context::<Signal<AssistantUiState>>();
+    let mut popup_drag = try_consume_context::<Signal<Option<PopupDragState>>>();
     let mut drag = use_signal(PointerDragState::default);
 
     let widget_attr = use_hook(|| {
@@ -214,27 +218,70 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         String::new()
     };
 
-    let mut set_preset_view = move |azimuth: f64, elevation: f64, label: &'static str| {
-        let next_cam = with_silent_app_mut(&mut state, |app| {
-            if let Ok(cam) = OrbitCamera::new(
-                app.camera.target,
-                azimuth,
-                elevation,
-                app.camera.distance,
-                app.camera.projection,
-            ) {
-                app.camera = cam;
-                app.status_message = format!("Camera preset: {label}");
-                app.bump_camera_revision();
-            }
-            sync_bridge(&bridge.read(), app);
-            app.camera_signal_state()
-        });
-        camera_signal.set(next_cam);
-    };
-
     rsx! {
-        section { class: "viewport-stage-shell",
+        section {
+            class: "viewport-stage-shell",
+            onmousemove: move |evt| {
+                let Some(active_drag) = popup_drag.as_ref().and_then(|s| *s.peek()) else {
+                    return;
+                };
+                let Some(ref mut ui_sig) = assistant else {
+                    return;
+                };
+                let coords = evt.client_coordinates();
+                let dx = coords.x as f32 - active_drag.start_pointer_x;
+                let dy = coords.y as f32 - active_drag.start_pointer_y;
+                if let Some((w, h)) = bridge_size(&bridge.read()) {
+                    let next_cam = with_silent_app_mut(&mut state, |app| {
+                        app.set_viewport_size(w, h);
+                        app.camera_signal_state()
+                    });
+                    if *camera_signal.peek() != next_cam {
+                        camera_signal.set(next_cam);
+                    }
+                }
+                let (vp_w, vp_h) = camera_signal.peek().viewport_size;
+                let vp_wf = vp_w as f32;
+                let vp_hf = vp_h as f32;
+                let mut next = active_drag.start_rect;
+                match active_drag.mode {
+                    PopupDragMode::Move => {
+                        let base_x = if active_drag.start_rect.docked_right {
+                            (vp_wf - active_drag.start_rect.width - 12.0).max(12.0)
+                        } else {
+                            active_drag.start_rect.x
+                        };
+                        next.x = base_x + dx;
+                        next.y += dy;
+                        next.docked_right = (next.x + next.width + 24.0) >= vp_wf;
+                    }
+                    PopupDragMode::ResizeBottomRight => {
+                        next.width += dx;
+                        next.height += dy;
+                        next.docked_right = false;
+                    }
+                    PopupDragMode::ResizeLeft => {
+                        let clamped_w = (active_drag.start_rect.width - dx).clamp(300.0, 640.0);
+                        let applied_dx = active_drag.start_rect.width - clamped_w;
+                        if !active_drag.start_rect.docked_right {
+                            next.x = active_drag.start_rect.x + applied_dx;
+                        }
+                        next.width = clamped_w;
+                    }
+                    PopupDragMode::ResizeBottom => {
+                        next.height += dy;
+                    }
+                }
+                next.clamp_to_viewport(vp_wf, vp_hf);
+                ui_sig.write().popup_rect = next;
+            },
+            onmouseup: move |_| {
+                if let Some(ref mut drag_sig) = popup_drag
+                    && drag_sig.peek().is_some()
+                {
+                    drag_sig.set(None);
+                }
+            },
             div {
                 class: "viewport-canvas-stage",
                 onmousedown: move |evt| {
@@ -814,184 +861,12 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
 
             // Live projected 3D ViewCube + ISO/FIT pills + RGB X/Y/Z orientation triad (top-right)
             if !compact {
-                {
-                    let vc_proj = project_viewcube_and_triad(camera.yaw_rad, camera.pitch_rad);
-                    let cube_vb = format!("0 0 {VIEWCUBE_SVG_W:.0} {VIEWCUBE_SVG_H:.0}");
-                    let triad_vb = format!("0 0 {TRIAD_SVG_W:.0} {TRIAD_SVG_H:.0}");
-                    let pivot_col = match theme {
-                        ThemeMode::Dark => "#94a3b8",
-                        ThemeMode::Light => "#475569",
-                    };
-                    rsx! {
-                        div { class: "viewcube-hud",
-                            div { class: "viewcube-stage",
-                                svg {
-                                    class: "viewcube-svg",
-                                    width: "{VIEWCUBE_SVG_W:.0}",
-                                    height: "{VIEWCUBE_SVG_H:.0}",
-                                    view_box: "{cube_vb}",
-                                    for face in &vc_proj.faces {
-                                        {
-                                            let (fill_col, stroke_col, _) =
-                                                viewcube_face_palette(face.kind, theme);
-                                            rsx! {
-                                                polygon {
-                                                    key: "vcf-{face.label}",
-                                                    points: "{face.points_attr}",
-                                                    fill: "{fill_col}",
-                                                    stroke: "{stroke_col}",
-                                                    stroke_width: "1.2",
-                                                    stroke_linejoin: "round",
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                for face in &vc_proj.faces {
-                                    {
-                                        let (_, _, text_col) =
-                                            viewcube_face_palette(face.kind, theme);
-                                        let hit_w = (face.span_x * 0.68).clamp(16.0, 56.0);
-                                        let hit_h = (face.span_y * 0.62).clamp(12.0, 44.0);
-                                        let btn_style = format!(
-                                            "left: {:.1}px; top: {:.1}px; width: {hit_w:.1}px; height: {hit_h:.1}px; color: {text_col};",
-                                            face.center_x, face.center_y
-                                        );
-                                        let yaw = face.preset_yaw;
-                                        let pitch = face.preset_pitch;
-                                        let lbl = face.label;
-                                        rsx! {
-                                            button {
-                                                key: "vcb-{face.label}",
-                                                class: "viewcube-face-btn",
-                                                style: "{btn_style}",
-                                                title: "{face.title}",
-                                                onclick: move |_| set_preset_view(yaw, pitch, lbl),
-                                                if face.show_label {
-                                                    span { class: "viewcube-face-text", "{face.label}" }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            div { class: "viewcube-actions",
-                                button {
-                                    class: "viewcube-mini-btn",
-                                    title: "Home Isometric View",
-                                    onclick: move |_| {
-                                        set_preset_view(-0.68, 0.36, "ISO");
-                                        let mut app = state.write();
-                                        let _ = app.fit_view();
-                                        sync_bridge(&bridge.read(), &app);
-                                    },
-                                    svg {
-                                        class: "viewcube-mini-icon",
-                                        width: "10",
-                                        height: "10",
-                                        view_box: "0 0 16 16",
-                                        fill: "none",
-                                        stroke: "currentColor",
-                                        stroke_width: "1.6",
-                                        stroke_linejoin: "round",
-                                        polygon { points: "8 1.5 14 5 14 11 8 14.5 2 11 2 5 8 1.5" }
-                                        polyline { points: "2.3 5.2 8 8.5 13.7 5.2" }
-                                        line { x1: "8", y1: "8.5", x2: "8", y2: "14.3" }
-                                    }
-                                    span { "ISO" }
-                                }
-                                button {
-                                    class: "viewcube-mini-btn",
-                                    title: "Fit Scene",
-                                    onclick: move |_| {
-                                        let mut app = state.write();
-                                        let _ = app.fit_view();
-                                        sync_bridge(&bridge.read(), &app);
-                                    },
-                                    svg {
-                                        class: "viewcube-mini-icon",
-                                        width: "10",
-                                        height: "10",
-                                        view_box: "0 0 16 16",
-                                        fill: "none",
-                                        stroke: "currentColor",
-                                        stroke_width: "1.6",
-                                        stroke_linecap: "round",
-                                        polyline { points: "5.5 2.5 2.5 2.5 2.5 5.5" }
-                                        polyline { points: "10.5 2.5 13.5 2.5 13.5 5.5" }
-                                        polyline { points: "2.5 10.5 2.5 13.5 5.5 13.5" }
-                                        polyline { points: "13.5 10.5 13.5 13.5 10.5 13.5" }
-                                    }
-                                    span { "FIT" }
-                                }
-                            }
-
-                            div { class: "viewcube-triad-wrap",
-                                svg {
-                                    class: "viewcube-triad-svg",
-                                    width: "{TRIAD_SVG_W:.0}",
-                                    height: "{TRIAD_SVG_H:.0}",
-                                    view_box: "{triad_vb}",
-                                    for axis in &vc_proj.triad_axes {
-                                        {
-                                            let axis_col = match theme {
-                                                ThemeMode::Dark => axis.color_dark,
-                                                ThemeMode::Light => axis.color_light,
-                                            };
-                                            rsx! {
-                                                if axis.length_2d >= 3.5 {
-                                                    line {
-                                                        key: "tr-l-{axis.label}",
-                                                        x1: "{vc_proj.triad_origin.0:.1}",
-                                                        y1: "{vc_proj.triad_origin.1:.1}",
-                                                        x2: "{axis.shaft_x:.1}",
-                                                        y2: "{axis.shaft_y:.1}",
-                                                        stroke: "{axis_col}",
-                                                        stroke_width: "2.0",
-                                                        stroke_linecap: "round",
-                                                    }
-                                                }
-                                                if !axis.arrow_points.is_empty() {
-                                                    polygon {
-                                                        key: "tr-a-{axis.label}",
-                                                        points: "{axis.arrow_points}",
-                                                        fill: "{axis_col}",
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    circle {
-                                        cx: "{vc_proj.triad_origin.0:.1}",
-                                        cy: "{vc_proj.triad_origin.1:.1}",
-                                        r: "2.2",
-                                        fill: "{pivot_col}",
-                                    }
-                                }
-                                for axis in &vc_proj.triad_axes {
-                                    {
-                                        let axis_col = match theme {
-                                            ThemeMode::Dark => axis.color_dark,
-                                            ThemeMode::Light => axis.color_light,
-                                        };
-                                        let lbl_style = format!(
-                                            "left: {:.1}px; top: {:.1}px; color: {axis_col};",
-                                            axis.label_x, axis.label_y
-                                        );
-                                        rsx! {
-                                            span {
-                                                key: "tr-t-{axis.label}",
-                                                class: "viewcube-triad-label tabular-nums",
-                                                style: "{lbl_style}",
-                                                "{axis.label}"
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                ViewCubeHud {
+                    yaw_rad: camera.yaw_rad,
+                    pitch_rad: camera.pitch_rad,
+                    theme,
+                    vp_width: vp_w,
+                    vp_height: vp_h,
                 }
             }
 
@@ -1171,6 +1046,282 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                             div { class: "rebar-legend-row",
                                 span { class: "rebar-dot thermal-dot-west" }
                                 span { class: "rebar-legend-text tabular-nums", "{peak_lbl}" }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !compact {
+                AssistantDrawer {}
+            }
+        }
+    }
+}
+
+/// Interactive 3D ViewCube + ISO/FIT quick buttons + RGB `X / Y / Z` orientation triad.
+///
+/// Isolated in its own component so floating Assistant open/drag layout updates never invalidate
+/// the 3D viewport canvas, and token streaming never triggers ViewCube repaints.
+#[derive(Props, Clone, Copy, PartialEq)]
+struct ViewCubeHudProps {
+    yaw_rad: f64,
+    pitch_rad: f64,
+    theme: ThemeMode,
+    vp_width: u32,
+    vp_height: u32,
+}
+
+fn apply_viewcube_preset(
+    mut state: Signal<AppState>,
+    mut camera_signal: Signal<CameraSignalState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    azimuth: f64,
+    elevation: f64,
+    label: &'static str,
+) {
+    let next_cam = with_silent_app_mut(&mut state, |app| {
+        if let Ok(cam) = OrbitCamera::new(
+            app.camera.target,
+            azimuth,
+            elevation,
+            app.camera.distance,
+            app.camera.projection,
+        ) {
+            app.camera = cam;
+            app.status_message = format!("Camera preset: {label}");
+            app.bump_camera_revision();
+        }
+        sync_bridge(&bridge.read(), app);
+        app.camera_signal_state()
+    });
+    camera_signal.set(next_cam);
+}
+
+#[component]
+fn ViewCubeHud(props: ViewCubeHudProps) -> Element {
+    let mut state = use_context::<Signal<AppState>>();
+    let camera_signal = use_context::<Signal<CameraSignalState>>();
+    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let assistant = try_consume_context::<Signal<AssistantUiState>>();
+
+    let default_w = props.vp_width;
+    let default_h = props.vp_height;
+    let viewcube_right_px = use_memo(move || -> i32 {
+        assistant
+            .as_ref()
+            .and_then(|sig| {
+                let ui = sig.read();
+                if !ui.open || !ui.floating || ui.detached {
+                    return None;
+                }
+                let (cur_w, cur_h) = bridge_size(&bridge.read()).unwrap_or((default_w, default_h));
+                let vp_w = cur_w.max(1) as f32;
+                let vp_h = cur_h.max(1) as f32;
+                let mut rect = ui.popup_rect;
+                rect.clamp_to_viewport(vp_w, vp_h);
+                let max_right = (vp_w - 118.0).max(10.0);
+                if rect.docked_right {
+                    Some((rect.width + 24.0).min(max_right).round() as i32)
+                } else if rect.x + rect.width > vp_w - 126.0 && rect.y < 200.0 {
+                    Some((vp_w - rect.x + 12.0).min(max_right).round() as i32)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(10)
+    });
+
+    let right_px = *viewcube_right_px.read();
+    let hud_style = format!("right: {right_px}px;");
+    let vc_proj = project_viewcube_and_triad(props.yaw_rad, props.pitch_rad);
+    let cube_vb = format!("0 0 {VIEWCUBE_SVG_W:.0} {VIEWCUBE_SVG_H:.0}");
+    let triad_vb = format!("0 0 {TRIAD_SVG_W:.0} {TRIAD_SVG_H:.0}");
+    let theme = props.theme;
+    let pivot_col = match theme {
+        ThemeMode::Dark => "#94a3b8",
+        ThemeMode::Light => "#475569",
+    };
+
+    rsx! {
+        div {
+            class: "viewcube-hud",
+            style: "{hud_style}",
+            div { class: "viewcube-stage",
+                svg {
+                    class: "viewcube-svg",
+                    width: "{VIEWCUBE_SVG_W:.0}",
+                    height: "{VIEWCUBE_SVG_H:.0}",
+                    view_box: "{cube_vb}",
+                    for face in &vc_proj.faces {
+                        {
+                            let (fill_col, stroke_col, _) = viewcube_face_palette(face.kind, theme);
+                            rsx! {
+                                polygon {
+                                    key: "vcf-{face.label}",
+                                    points: "{face.points_attr}",
+                                    fill: "{fill_col}",
+                                    stroke: "{stroke_col}",
+                                    stroke_width: "1.2",
+                                    stroke_linejoin: "round",
+                                }
+                            }
+                        }
+                    }
+                }
+                for face in &vc_proj.faces {
+                    {
+                        let (_, _, text_col) = viewcube_face_palette(face.kind, theme);
+                        let hit_w = (face.span_x * 0.68).clamp(16.0, 56.0);
+                        let hit_h = (face.span_y * 0.62).clamp(12.0, 44.0);
+                        let btn_style = format!(
+                            "left: {:.1}px; top: {:.1}px; width: {hit_w:.1}px; height: {hit_h:.1}px; color: {text_col};",
+                            face.center_x, face.center_y
+                        );
+                        let yaw = face.preset_yaw;
+                        let pitch = face.preset_pitch;
+                        let lbl = face.label;
+                        rsx! {
+                            button {
+                                key: "vcb-{face.label}",
+                                class: "viewcube-face-btn",
+                                style: "{btn_style}",
+                                title: "{face.title}",
+                                onclick: move |_| {
+                                    apply_viewcube_preset(
+                                        state,
+                                        camera_signal,
+                                        bridge,
+                                        yaw,
+                                        pitch,
+                                        lbl,
+                                    );
+                                },
+                                if face.show_label {
+                                    span { class: "viewcube-face-text", "{face.label}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            div { class: "viewcube-actions",
+                button {
+                    class: "viewcube-mini-btn",
+                    title: "Home Isometric View",
+                    onclick: move |_| {
+                        apply_viewcube_preset(
+                            state,
+                            camera_signal,
+                            bridge,
+                            -0.68,
+                            0.36,
+                            "ISO",
+                        );
+                        let mut app = state.write();
+                        let _ = app.fit_view();
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    svg {
+                        class: "viewcube-mini-icon",
+                        width: "10",
+                        height: "10",
+                        view_box: "0 0 16 16",
+                        fill: "none",
+                        stroke: "currentColor",
+                        stroke_width: "1.6",
+                        stroke_linejoin: "round",
+                        polygon { points: "8 1.5 14 5 14 11 8 14.5 2 11 2 5 8 1.5" }
+                        polyline { points: "2.3 5.2 8 8.5 13.7 5.2" }
+                        line { x1: "8", y1: "8.5", x2: "8", y2: "14.3" }
+                    }
+                    span { "ISO" }
+                }
+                button {
+                    class: "viewcube-mini-btn",
+                    title: "Fit Scene",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        let _ = app.fit_view();
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    svg {
+                        class: "viewcube-mini-icon",
+                        width: "10",
+                        height: "10",
+                        view_box: "0 0 16 16",
+                        fill: "none",
+                        stroke: "currentColor",
+                        stroke_width: "1.6",
+                        stroke_linecap: "round",
+                        polyline { points: "5.5 2.5 2.5 2.5 2.5 5.5" }
+                        polyline { points: "10.5 2.5 13.5 2.5 13.5 5.5" }
+                        polyline { points: "2.5 10.5 2.5 13.5 5.5 13.5" }
+                        polyline { points: "13.5 10.5 13.5 13.5 10.5 13.5" }
+                    }
+                    span { "FIT" }
+                }
+            }
+
+            div { class: "viewcube-triad-wrap",
+                svg {
+                    class: "viewcube-triad-svg",
+                    width: "{TRIAD_SVG_W:.0}",
+                    height: "{TRIAD_SVG_H:.0}",
+                    view_box: "{triad_vb}",
+                    for axis in &vc_proj.triad_axes {
+                        {
+                            let axis_col = match theme {
+                                ThemeMode::Dark => axis.color_dark,
+                                ThemeMode::Light => axis.color_light,
+                            };
+                            rsx! {
+                                if axis.length_2d >= 3.5 {
+                                    line {
+                                        key: "tr-l-{axis.label}",
+                                        x1: "{vc_proj.triad_origin.0:.1}",
+                                        y1: "{vc_proj.triad_origin.1:.1}",
+                                        x2: "{axis.shaft_x:.1}",
+                                        y2: "{axis.shaft_y:.1}",
+                                        stroke: "{axis_col}",
+                                        stroke_width: "2.0",
+                                        stroke_linecap: "round",
+                                    }
+                                }
+                                if !axis.arrow_points.is_empty() {
+                                    polygon {
+                                        key: "tr-a-{axis.label}",
+                                        points: "{axis.arrow_points}",
+                                        fill: "{axis_col}",
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    circle {
+                        cx: "{vc_proj.triad_origin.0:.1}",
+                        cy: "{vc_proj.triad_origin.1:.1}",
+                        r: "2.2",
+                        fill: "{pivot_col}",
+                    }
+                }
+                for axis in &vc_proj.triad_axes {
+                    {
+                        let axis_col = match theme {
+                            ThemeMode::Dark => axis.color_dark,
+                            ThemeMode::Light => axis.color_light,
+                        };
+                        let lbl_style = format!(
+                            "left: {:.1}px; top: {:.1}px; color: {axis_col};",
+                            axis.label_x, axis.label_y
+                        );
+                        rsx! {
+                            span {
+                                key: "tr-t-{axis.label}",
+                                class: "viewcube-triad-label tabular-nums",
+                                style: "{lbl_style}",
+                                "{axis.label}"
                             }
                         }
                     }

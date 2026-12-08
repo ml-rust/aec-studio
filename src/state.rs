@@ -20,7 +20,8 @@ use aecr::timeliner::{
 use aecr_ai::{DiffReviewStatus, SpatialDiffSession};
 use aecr_arch::{LayerFunction, WallAssembly, WallLayer, WallSpec};
 use aecr_axp::{
-    ActiveViewSnapshot, ActivityBus, BimSessionEngine, BimWorld, CameraCommand, WindowGeometry,
+    ActiveViewSnapshot, ActivityBus, BimSessionEngine, BimWorld, CameraCommand, LlmConfig,
+    WindowGeometry,
 };
 use aecr_cost::rebar::bbs_to_quantity_items;
 use aecr_cost::{
@@ -49,7 +50,6 @@ use cadr::hlr::Aabb3;
 use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 
 use crate::ai_bridge::AiLogEntry;
-use crate::ai_client::AiEndpointConfig;
 use crate::authoring::{AuthoringSession, AuthoringTool};
 use crate::cde::{CdeSession, PromotionDecision};
 use crate::civil_detail::{
@@ -870,8 +870,8 @@ pub struct AppState {
     pub lighting_preset: LightingPreset,
     /// Chronological log of Sovereign AI MCP tool invocations and results.
     pub ai_log: Vec<AiLogEntry>,
-    /// Active Sovereign AI (`blazr` / OpenAI-compatible) endpoint configuration.
-    pub ai_endpoint: AiEndpointConfig,
+    /// Active Sovereign AI (`blazr` / OpenAI-compatible) LLM configuration.
+    pub llm_config: LlmConfig,
     /// Active cost rate book used for BOQ compilation and AI diff cost deltas.
     pub rate_book: RateBook,
     /// Active region code for cost scaling.
@@ -1574,7 +1574,7 @@ impl AppState {
             script_eval,
             lighting_preset: LightingPreset::Daylight,
             ai_log: Vec::new(),
-            ai_endpoint: AiEndpointConfig::default(),
+            llm_config: LlmConfig::from_env(),
             rate_book,
             region,
             boq: None,
@@ -4812,6 +4812,80 @@ impl AppState {
         self.rebuild_cpu_scene()?;
         self.sync_to_engine();
         self.status_message = format!("Rejected AI diff group #{id}");
+        Ok(())
+    }
+
+    /// Discards staged AI diff group `id` from [`Self::diff_session`] completely.
+    pub fn discard_diff_group(&mut self, id: u64) -> Result<(), AppError> {
+        let existing: Vec<_> = self.diff_session.groups().to_vec();
+        if !existing.iter().any(|g| g.id == id) {
+            return Err(AppError::InvalidInput(format!(
+                "AI diff group #{id} not found"
+            )));
+        }
+        let mut rebuilt = SpatialDiffSession::new();
+        for g in existing {
+            if g.id == id {
+                continue;
+            }
+            let new_id = rebuilt
+                .stage_commands(
+                    g.label,
+                    g.commands,
+                    &self.bus,
+                    Some(&self.rate_book),
+                    Some(&self.region),
+                )?
+                .id;
+            match g.status {
+                DiffReviewStatus::Pending => {}
+                DiffReviewStatus::Accepted => rebuilt.accept_group(new_id)?,
+                DiffReviewStatus::Rejected => rebuilt.reject_group(new_id)?,
+            }
+        }
+        self.diff_session = rebuilt;
+        self.rebuild_cpu_scene()?;
+        self.sync_to_engine();
+        self.status_message = format!("Discarded AI diff group #{id}");
+        Ok(())
+    }
+
+    /// Re-previews staged AI diff group `id` against the current live PIG graph and resets it to `Pending`.
+    pub fn repreview_diff_group(&mut self, id: u64) -> Result<(), AppError> {
+        let existing: Vec<_> = self.diff_session.groups().to_vec();
+        if !existing.iter().any(|g| g.id == id) {
+            return Err(AppError::InvalidInput(format!(
+                "AI diff group #{id} not found"
+            )));
+        }
+        let mut rebuilt = SpatialDiffSession::new();
+        for g in existing {
+            let was_target = g.id == id;
+            let status = g.status;
+            let new_id = rebuilt
+                .stage_commands(
+                    g.label,
+                    g.commands,
+                    &self.bus,
+                    Some(&self.rate_book),
+                    Some(&self.region),
+                )?
+                .id;
+            if !was_target {
+                match status {
+                    DiffReviewStatus::Pending => {}
+                    DiffReviewStatus::Accepted => rebuilt.accept_group(new_id)?,
+                    DiffReviewStatus::Rejected => rebuilt.reject_group(new_id)?,
+                }
+            }
+        }
+        self.diff_session = rebuilt;
+        self.rebuild_cpu_scene()?;
+        self.sync_to_engine();
+        self.status_message = format!(
+            "Re-previewed AI diff group #{id} at rev {}",
+            self.bus.graph().revision().get()
+        );
         Ok(())
     }
 

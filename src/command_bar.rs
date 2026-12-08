@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use aecr_ai::AiToolCall;
+use aecr_axp::{AEC_CAPABILITY_NAMES, LlmProviderPreset, validate_base_url};
 use aecr_pig::{
     ActorId, NodeId, NodePayload, PlaceInstanceSpec, SnapEngine, SnapMask, SnapQuery, copy_nodes,
     linear_array, measure_between, move_nodes, rotate_nodes,
@@ -19,7 +20,6 @@ use crate::io::{
     export_sheet_file, export_sld_svg_file, import_ifc_file, open_project_store,
     publish_plan_sheet_set, save_project_store,
 };
-use crate::live_mcp::live_studio_mcp_tools;
 use crate::state::{AppState, WorkspaceRole};
 
 const DEFAULT_WALL_THICKNESS_M: f64 = 0.2;
@@ -828,15 +828,10 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
             format!("MCP tools ({}): {}", tools.len(), tools.join(", "))
         }
         ParsedCommand::McpTools => {
-            let tools = live_studio_mcp_tools();
-            let names: Vec<&str> = tools
-                .iter()
-                .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
-                .collect();
             format!(
-                "Live Studio MCP tools ({}): {}",
-                tools.len(),
-                names.join(", ")
+                "AXP capabilities ({}): {}",
+                AEC_CAPABILITY_NAMES.len(),
+                AEC_CAPABILITY_NAMES.join(", ")
             )
         }
         ParsedCommand::AiFailing => {
@@ -845,11 +840,8 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
         ParsedCommand::AiBoq => run_ai_boq_summary(state)?,
         ParsedCommand::AiEndpoint { base_url, model } => {
             let trimmed_url = base_url.trim();
-            if trimmed_url.is_empty() {
-                return Err(AppError::InvalidInput(
-                    "ai-endpoint URL must not be empty".to_owned(),
-                ));
-            }
+            let validated = validate_base_url(trimmed_url)?;
+            let normalized_url = validated.as_str().trim_end_matches('/').to_owned();
             let trimmed_model = match model.as_deref() {
                 Some(m) => {
                     let trimmed = m.trim();
@@ -862,13 +854,14 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
                 }
                 None => None,
             };
-            state.ai_endpoint.base_url = trimmed_url.to_owned();
+            state.llm_config.preset = LlmProviderPreset::detect_from_url(&normalized_url);
+            state.llm_config.base_url = normalized_url;
             if let Some(trimmed) = trimmed_model {
-                state.ai_endpoint.model = trimmed.to_owned();
+                state.llm_config.model = trimmed.to_owned();
             }
             format!(
                 "AI endpoint: {} (model: {})",
-                state.ai_endpoint.base_url, state.ai_endpoint.model
+                state.llm_config.base_url, state.llm_config.model
             )
         }
         ParsedCommand::AiJson(raw_json) => run_ai_tool_json(state, &raw_json)?,
@@ -1375,9 +1368,9 @@ mod tests {
         assert!(tools_msg.contains("propose_commands"));
 
         let mcp_tools_msg = execute_command_line(&mut state, "mcp-tools")?;
-        assert!(mcp_tools_msg.contains("13"));
-        assert!(mcp_tools_msg.contains("studio_get_session"));
-        assert!(mcp_tools_msg.contains("studio_stage_proposal"));
+        assert!(mcp_tools_msg.contains("23"));
+        assert!(mcp_tools_msg.contains("aec.query_elements"));
+        assert!(mcp_tools_msg.contains("aec.audit_model"));
 
         let failing_msg = execute_command_line(&mut state, "ai-failing")?;
         assert!(failing_msg.contains("get_failing_verifications"));
@@ -1391,8 +1384,8 @@ mod tests {
         )?;
         assert!(endpoint_msg.contains("http://127.0.0.1:9090/v1"));
         assert!(endpoint_msg.contains("qwen3-coder"));
-        assert_eq!(state.ai_endpoint.base_url, "http://127.0.0.1:9090/v1");
-        assert_eq!(state.ai_endpoint.model, "qwen3-coder");
+        assert_eq!(state.llm_config.base_url, "http://127.0.0.1:9090/v1");
+        assert_eq!(state.llm_config.model, "qwen3-coder");
 
         let raw_ai_msg = execute_command_line(
             &mut state,

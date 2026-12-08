@@ -7,6 +7,7 @@ use aecr_pig::{NodeId, NodeKind, NodePayload, PigNode};
 use aecr_view::OverlayState;
 use dioxus_native::prelude::*;
 
+use crate::assistant_state::{AssistantUiState, SidebarDragItem};
 use crate::civil_detail::{PAD_ELEVATION_M, ROAD_WIDTH_M, meridian_civil_site};
 use crate::electrical_detail::meridian_electrical_system;
 use crate::mep_detail::meridian_mep_system;
@@ -335,13 +336,14 @@ pub fn thermal_browser_groups() -> Vec<DisciplineBrowserGroup> {
 pub fn ProjectTree() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let mut assistant = try_consume_context::<Signal<AssistantUiState>>();
     let mut datums_expanded = use_signal(|| false);
     let selected_mep_id = use_signal(|| DEFAULT_MEP_ITEM_ID);
     let selected_civil_id = use_signal(|| DEFAULT_CIVIL_ITEM_ID);
     let selected_elec_id = use_signal(|| DEFAULT_ELECTRICAL_ITEM_ID);
     let selected_thermal_id = use_signal(|| DEFAULT_THERMAL_ITEM_ID);
 
-    let (tree_mode, levels_grouped, datums, selected, overlay_map) = {
+    let (tree_mode, levels_grouped, level_ids, datums, selected, overlay_map) = {
         let app = state.read();
         let mode = resolve_discipline_tree_mode(
             app.show_mep_systems,
@@ -353,6 +355,7 @@ pub fn ProjectTree() -> Element {
             (
                 mode,
                 BTreeMap::new(),
+                BTreeMap::new(),
                 Vec::new(),
                 BTreeSet::new(),
                 BTreeMap::new(),
@@ -360,9 +363,13 @@ pub fn ProjectTree() -> Element {
         } else {
             let mut by_level: BTreeMap<&'static str, BTreeMap<&'static str, Vec<PigNode>>> =
                 BTreeMap::new();
+            let mut lvl_id_map: BTreeMap<String, NodeId> = BTreeMap::new();
             let mut datum_nodes = Vec::new();
 
             for node in app.bus.graph().nodes().values() {
+                if let NodePayload::Level { name, .. } = &node.payload {
+                    lvl_id_map.insert(name.clone(), node.id);
+                }
                 if matches!(node.kind, NodeKind::Datum | NodeKind::Parameter) {
                     datum_nodes.push(node.clone());
                     continue;
@@ -380,6 +387,7 @@ pub fn ProjectTree() -> Element {
             (
                 mode,
                 by_level,
+                lvl_id_map,
                 datum_nodes,
                 app.selected.clone(),
                 app.overlay_states.clone(),
@@ -434,6 +442,7 @@ pub fn ProjectTree() -> Element {
                             .values()
                             .flatten()
                             .any(|n| selected.contains(&n.id));
+                        let lvl_node_id = level_ids.get(level_name).map_or(0, |id| id.get());
                         rsx! {
                             div { key: "lvl-{level_name}", class: "tree-level-block",
                                 div {
@@ -441,6 +450,14 @@ pub fn ProjectTree() -> Element {
                                         "tree-level-header tree-level-active"
                                     } else {
                                         "tree-level-header"
+                                    },
+                                    onmousedown: move |_| {
+                                        if let Some(ref mut ui) = assistant {
+                                            ui.write().sidebar_drag_item = Some(SidebarDragItem::Level {
+                                                name: level_name.to_owned(),
+                                                node_id: lvl_node_id,
+                                            });
+                                        }
                                     },
                                     span { class: "tree-chevron", "▾" }
                                     span { class: "tree-level-title", "{level_name}" }
@@ -455,6 +472,7 @@ pub fn ProjectTree() -> Element {
                                         &overlay_map,
                                         state,
                                         bridge,
+                                        assistant,
                                     )}
                                 }
                             }
@@ -505,6 +523,7 @@ pub fn ProjectTree() -> Element {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_category_group(
     level_name: &'static str,
     cat_name: &'static str,
@@ -513,6 +532,7 @@ fn render_category_group(
     overlay_map: &BTreeMap<NodeId, OverlayState>,
     mut state: Signal<AppState>,
     bridge: CopyValue<SharedViewportBridge>,
+    mut assistant: Option<Signal<AssistantUiState>>,
 ) -> Element {
     // Keep the tree compact and scannable: show selected item + up to 4 items per category,
     // with a clean "+N more" summary when a storey has 12 columns.
@@ -558,10 +578,19 @@ fn render_category_group(
                         "tree-row tree-row-indent"
                     };
                     let badge = non_ok_badge(overlay);
+                    let drag_name = node.name.clone();
                     rsx! {
                         div {
                             key: "node-{id.get()}",
                             class: "{row_class}",
+                            onmousedown: move |_| {
+                                if let Some(ref mut ui) = assistant {
+                                    ui.write().sidebar_drag_item = Some(SidebarDragItem::Element {
+                                        name: drag_name.clone(),
+                                        node_id: id.get(),
+                                    });
+                                }
+                            },
                             onclick: move |_| {
                                 let mut app = state.write();
                                 app.select_node(Some(id));

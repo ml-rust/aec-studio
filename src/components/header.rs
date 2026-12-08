@@ -4,12 +4,15 @@
 use aecr_sync::CdeState;
 use dioxus_native::prelude::*;
 
+use crate::assistant_state::AssistantUiState;
 use crate::authoring::AuthoringTool;
+use crate::automation::sync_automation_snapshots;
 use crate::command_bar::execute_command_line;
 use crate::components::icons::{
-    IconCube, IconFolderOpen, IconMoon, IconPlay, IconRedo, IconSave, IconSearch, IconSun, IconUndo,
+    IconCube, IconFolderOpen, IconMoon, IconPlay, IconRedo, IconSave, IconSearch, IconSparkles,
+    IconSun, IconUndo,
 };
-use crate::state::{AppState, BottomDrawerTab, InspectorTab, ThemeMode, WorkspaceRole};
+use crate::state::{AppState, BottomDrawerTab, InspectorTab, StudioView, ThemeMode, WorkspaceRole};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// Canonical `44px` top studio bar.
@@ -171,7 +174,7 @@ pub fn Header() -> Element {
                         input {
                             class: "command-pill-input",
                             r#type: "text",
-                            placeholder: "Search commands, elements, views...",
+                            placeholder: "Search commands…",
                             value: "{draft_val}",
                             onfocusin: move |_| state.write().set_text_input_focused(true),
                             onfocusout: move |_| state.write().set_text_input_focused(false),
@@ -192,7 +195,7 @@ pub fn Header() -> Element {
                             },
                         }
                         if draft_val.is_empty() {
-                            span { class: "header-search-placeholder", "Search commands, elements..." }
+                            span { class: "header-search-placeholder", "Search commands…" }
                         }
                     }
                     button {
@@ -283,6 +286,7 @@ pub fn Header() -> Element {
                     IconPlay {}
                     span { "Run Analysis" }
                 }
+                AssistantToggleButton {}
                 button {
                     class: "icon-btn",
                     title: if theme == ThemeMode::Dark {
@@ -302,6 +306,35 @@ pub fn Header() -> Element {
                     }
                 }
             }
+        }
+    }
+}
+
+#[component]
+fn AssistantToggleButton() -> Element {
+    let app_state = use_context::<Signal<AppState>>();
+    let mut assistant = try_consume_context::<Signal<AssistantUiState>>();
+    let is_open = assistant.as_ref().is_some_and(|sig| sig.read().open)
+        || matches!(app_state.read().studio_view, StudioView::AiDiff);
+    let cls = if is_open {
+        "btn-assistant-toggle active"
+    } else {
+        "btn-assistant-toggle"
+    };
+
+    rsx! {
+        button {
+            class: "{cls}",
+            r#type: "button",
+            title: "Toggle AI Assistant",
+            onclick: move |_| {
+                if let Some(ref mut ui) = assistant {
+                    ui.write().toggle_open();
+                    sync_automation_snapshots(&app_state.read(), &ui.read(), None);
+                }
+            },
+            IconSparkles {}
+            span { "Assistant" }
         }
     }
 }

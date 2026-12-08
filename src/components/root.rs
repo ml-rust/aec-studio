@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use aecr_axp::{ActivityBus, WindowGeometry};
 use aecr_pig::{FamilyParamValue, SnapCandidate, SnapKind};
 use aecr_view::{FACE_MAX_X, FACE_MAX_Z, ProjectionMode, RenderMode};
 use dioxus_native::prelude::*;
@@ -17,7 +18,9 @@ use dioxus_native::winit::event::{ElementState, WindowEvent};
 use dioxus_native::winit::keyboard::ModifiersState;
 use dioxus_native::winit::window::Window;
 
+use crate::assistant_state::{AssistantUiState, PopupDragState};
 use crate::authoring::{AuthoringTool, DEFAULT_AUTHORING_SNAP_TOLERANCE_M};
+use crate::automation::sync_automation_snapshots;
 use crate::components::bottom_drawer::BottomDrawer;
 use crate::components::command_palette::CommandPalette;
 use crate::components::header::Header;
@@ -99,6 +102,13 @@ pub struct StudioRootProps {
     /// open `PlaceFamily` mode for the `studio-family-library` screenshot.
     #[props(default)]
     pub seed_family_library_demo: bool,
+    /// Whether the floating AI Assistant drawer starts open on launch.
+    #[props(default)]
+    pub initial_assistant_open: bool,
+    /// Whether to seed a representative AI Assistant demonstration transcript with Markdown table,
+    /// collapsed action trace pill, and attached `@mention` chip for headless screenshot capture.
+    #[props(default)]
+    pub seed_assistant_demo: bool,
 }
 
 /// Returns the discipline-aware title for the active 3D viewport tab.
@@ -157,10 +167,18 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     let initial_section_cut = props.initial_section_cut;
     let initial_selected_name = props.initial_selected_name;
     let seed_family_library_demo = props.seed_family_library_demo;
+    let initial_assistant_open = props.initial_assistant_open;
+    let seed_assistant_demo = props.seed_assistant_demo;
+    let external_activity_bus = try_consume_context::<Option<Arc<ActivityBus>>>()
+        .flatten()
+        .or_else(try_consume_context::<Arc<ActivityBus>>);
 
     let init_result = use_hook(|| {
         AppState::with_rich_demo_scene()
             .map(|mut s| {
+                if let Some(bus) = external_activity_bus {
+                    s.activity_bus = bus;
+                }
                 s.set_viewport_size(904, 728);
                 s.set_theme(initial_theme);
                 s.set_studio_view(initial_view);
@@ -350,6 +368,19 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         let snapshot = state.peek();
         CopyValue::new(new_shared_bridge(&snapshot))
     });
+    let mut assistant_state: Signal<AssistantUiState> = use_context_provider(|| {
+        let mut ui = if seed_assistant_demo {
+            AssistantUiState::default()
+        } else {
+            AssistantUiState::with_persisted_config()
+        };
+        ui.open = initial_assistant_open;
+        if seed_assistant_demo {
+            crate::screenshots::seed_assistant_demo_conversation(&mut ui);
+        }
+        Signal::new(ui)
+    });
+    let mut popup_drag: Signal<Option<PopupDragState>> = use_context_provider(|| Signal::new(None));
 
     let (
         active_view,
@@ -364,6 +395,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     ) = {
         let current = state.read();
         sync_bridge(&bridge.read(), &current);
+        sync_automation_snapshots(&current, &assistant_state.peek(), None);
         let next_cam = current.camera_signal_state();
         if *camera_signal.peek() != next_cam {
             camera_signal.set(next_cam);
@@ -429,7 +461,17 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         if has_window {
             GlobalShortcutsHost {}
         }
-        div { class: "studio-shell", "data-theme": active_theme.as_attr(),
+        div {
+            class: "studio-shell",
+            "data-theme": active_theme.as_attr(),
+            onmouseup: move |_| {
+                if popup_drag.peek().is_some() {
+                    popup_drag.set(None);
+                }
+                if assistant_state.peek().sidebar_drag_item.is_some() {
+                    assistant_state.write().sidebar_drag_item = None;
+                }
+            },
             Header {}
             Toolstrip {}
             div { class: "{body_class}",
@@ -887,9 +929,34 @@ fn DraftRecoveryBannerBar(banner: DraftRecoveryBanner) -> Element {
 fn GlobalShortcutsHost() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let assistant_ctx = try_consume_context::<Signal<AssistantUiState>>();
+    let window_ctx = try_consume_context::<Arc<dyn Window>>();
     let mut modifiers = use_signal(ModifiersState::empty);
 
     dioxus_native::use_window_event(move |event, _target| match event {
+        WindowEvent::Moved(_)
+        | WindowEvent::SurfaceResized(_)
+        | WindowEvent::ScaleFactorChanged { .. } => {
+            if let Some(ref win) = window_ctx {
+                let pos = win.outer_position().map_or((0, 0), |p| (p.x, p.y));
+                let sz = win.surface_size();
+                let scale = win.scale_factor() as f32;
+                let geom = WindowGeometry {
+                    x: pos.0,
+                    y: pos.1,
+                    w: sz.width.max(1),
+                    h: sz.height.max(1),
+                    scale: if scale.is_finite() && scale > 0.0 {
+                        scale
+                    } else {
+                        1.0
+                    },
+                };
+                if let Some(assistant_sig) = assistant_ctx {
+                    sync_automation_snapshots(&state.peek(), &assistant_sig.peek(), Some(geom));
+                }
+            }
+        }
         WindowEvent::ModifiersChanged(mods) => {
             modifiers.set(mods.state());
         }
@@ -951,8 +1018,9 @@ mod tests {
     use dioxus_native::prelude::*;
 
     use super::{RootApp, StudioRoot, StudioRootProps, active_3d_tab_title};
+    use crate::assistant_state::{AssistantUiState, PopupDragState};
     use crate::authoring::AuthoringTool;
-    use crate::components::ai_panel::AiPanel;
+    use crate::components::assistant::AssistantDrawer;
     use crate::components::cde_panel::CdePanel;
     use crate::error::AppError;
     use crate::state::{AppState, BrowserTab, InspectorTab, StudioView, ThemeMode};
@@ -1041,6 +1109,8 @@ mod tests {
                     initial_section_cut: false,
                     initial_selected_name: sel,
                     seed_family_library_demo: false,
+                    initial_assistant_open: false,
+                    seed_assistant_demo: false,
                 },
             );
             dom.rebuild_in_place();
@@ -1078,6 +1148,8 @@ mod tests {
                         initial_section_cut: false,
                         initial_selected_name: None,
                         seed_family_library_demo: false,
+                        initial_assistant_open: false,
+                        seed_assistant_demo: false,
                     },
                 );
                 dom.rebuild_in_place();
@@ -1103,9 +1175,38 @@ mod tests {
                     initial_section_cut: false,
                     initial_selected_name: None,
                     seed_family_library_demo: false,
+                    initial_assistant_open: false,
+                    seed_assistant_demo: false,
                 },
             );
             palette_dom.rebuild_in_place();
+
+            let mut assistant_dom = VirtualDom::new_with_props(
+                StudioRoot,
+                StudioRootProps {
+                    initial_view: StudioView::Model3D,
+                    initial_theme: theme,
+                    open_command_palette: false,
+                    initial_tool: AuthoringTool::Select,
+                    seed_authoring_ghost: false,
+                    initial_analysis_overlay: false,
+                    initial_show_rebar_cages: false,
+                    initial_show_mep_systems: false,
+                    initial_show_civil_site: false,
+                    initial_show_electrical: false,
+                    initial_show_thermal_envelope: false,
+                    initial_browser_tab: BrowserTab::Model,
+                    initial_inspector_tab: InspectorTab::Properties,
+                    initial_bottom_drawer: None,
+                    initial_multiview_split: false,
+                    initial_section_cut: false,
+                    initial_selected_name: None,
+                    seed_family_library_demo: false,
+                    initial_assistant_open: true,
+                    seed_assistant_demo: true,
+                },
+            );
+            assistant_dom.rebuild_in_place();
         }
     }
 
@@ -1119,9 +1220,17 @@ mod tests {
             let snapshot = state.read();
             CopyValue::new(new_shared_bridge(&snapshot))
         });
+        let _assistant = use_context_provider(|| {
+            let ui = AssistantUiState {
+                open: true,
+                ..Default::default()
+            };
+            Signal::new(ui)
+        });
+        let _popup_drag = use_context_provider(|| Signal::new(None::<PopupDragState>));
         rsx! {
             CdePanel {}
-            AiPanel {}
+            AssistantDrawer { docked: true }
         }
     }
 

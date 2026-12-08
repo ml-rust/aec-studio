@@ -30,9 +30,6 @@ aecr-view = { version = "0.18", features = ["wgpu"] }
 anyrender = "0.15"
 anyrender_vello_cpu = "0.19"
 anyrender_vello_gpu = "0.12"
-axp-core = { version = "0.1", default-features = false }
-axp-proto = { version = "0.1", features = ["rkyv"] }
-axp-transport = { version = "0.1", default-features = false, features = ["sonic"] }
 axum = { version = "0.8", features = ["ws", "json"] }
 blake3 = "1.8"
 blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = ["custom-widget"] }

@@ -1,10 +1,11 @@
 //! Pure-Rust headless screenshot capture for `AEC Studio` via `DioxusDocument`,
 //! `blitz-paint`, `anyrender_vello_cpu`, and `png`.
 //!
-//! Captures the two-part 18-shot zero-overlap suite across Dark and Light themes (`36 PNGs`).
+//! Captures the two-part 23-shot zero-overlap suite across Dark and Light themes (`46 PNGs`).
 
 use std::path::{Path, PathBuf};
 
+use aecr_axp::ContextBudgetStatus;
 use anyrender::ImageRenderer as _;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use blitz_dom::Document as _;
@@ -12,6 +13,9 @@ use blitz_traits::shell::{ColorScheme, Viewport};
 use dioxus_native::prelude::VirtualDom;
 use dioxus_native::{DioxusDocument, DocumentConfig};
 
+use crate::assistant_state::{
+    AssistantMessage, AssistantTab, AssistantUiState, ContextMention, ToolTraceEntry,
+};
 use crate::authoring::AuthoringTool;
 use crate::components::{StudioRoot, StudioRootProps};
 use crate::error::AppError;
@@ -68,6 +72,11 @@ pub struct ScreenshotSpec {
     pub selected_name: Option<&'static str>,
     /// Whether to seed placed showcase families and activate `PlaceFamily` mode.
     pub seed_family_library_demo: bool,
+    /// Whether the floating AI Assistant drawer starts open during capture.
+    pub initial_assistant_open: bool,
+    /// Whether to seed a representative Assistant conversation with Markdown table,
+    /// collapsed action trace pill, and attached `@mention` chip.
+    pub seed_assistant_demo: bool,
 }
 
 impl ScreenshotSpec {
@@ -102,15 +111,59 @@ impl ScreenshotSpec {
             section_cut: false,
             selected_name: None,
             seed_family_library_demo: false,
+            initial_assistant_open: false,
+            seed_assistant_demo: false,
         }
     }
 }
 
-/// Returns the two-part 22-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
-/// themes at `1440 x 900` (`44 PNGs` total).
+/// Seeds a deterministic AI Assistant demonstration transcript exclusively for headless
+/// visual review screenshots (never invoked in interactive user sessions).
+pub fn seed_assistant_demo_conversation(ui: &mut AssistantUiState) {
+    ui.active_tab = AssistantTab::Chat;
+    ui.messages = vec![
+        AssistantMessage::user(
+            "Stage an east transfer wall on Level 02 along grid 4 and summarize quantity and cost delta.",
+        ),
+        AssistantMessage::assistant(
+            "### Staged East Transfer Wall\n\nStaged non-destructive proposal along Grid 4 (`Level 02`, **250 mm RC wall**). Review diff before committing:\n\n| Metric | Baseline | Proposed |\n| --- | --- | --- |\n| Concrete Volume | 42.80 m³ | 47.53 m³ |\n| Utilization (EC2) | 0.81 | **0.64** |",
+            vec![
+                ToolTraceEntry {
+                    tool: "read_state".to_owned(),
+                    detail: String::new(),
+                    done: true,
+                    ok: true,
+                    elapsed_ms: 180,
+                    summary: "Meridian Office Rev 1".to_owned(),
+                    expanded: false,
+                },
+                ToolTraceEntry {
+                    tool: "aec.propose_add_wall".to_owned(),
+                    detail: "Level 02 · 250 mm RC".to_owned(),
+                    done: true,
+                    ok: true,
+                    elapsed_ms: 1_220,
+                    summary: "Staged Spatial Diff #1".to_owned(),
+                    expanded: false,
+                },
+            ],
+            Some(1_400),
+        ),
+    ];
+    ui.mentions = vec![ContextMention::topic("@selection", "Column C-204 (#14)")];
+    ui.context_budget = Some(ContextBudgetStatus {
+        used_tokens: 1_840,
+        limit_tokens: 128_000,
+        percent: 1,
+        compacted_count: 0,
+    });
+}
+
+/// Returns the two-part 23-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
+/// themes at `1440 x 900` (`46 PNGs` total).
 #[must_use]
 pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
-    let mut shots = Vec::with_capacity(44);
+    let mut shots = Vec::with_capacity(46);
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
         // Part 1 (Hero — 6 shots)
         let mut beam = ScreenshotSpec::new(
@@ -186,7 +239,21 @@ pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
             DEFAULT_SHOT_HEIGHT,
         );
         diff.browser_tab = BrowserTab::Coord;
+        diff.seed_assistant_demo = true;
         shots.push(diff);
+
+        let mut assistant_overlay = ScreenshotSpec::new(
+            "studio-ai-assistant",
+            StudioView::Model3D,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        assistant_overlay.browser_tab = BrowserTab::Model;
+        assistant_overlay.inspector_tab = InspectorTab::Properties;
+        assistant_overlay.initial_assistant_open = true;
+        assistant_overlay.seed_assistant_demo = true;
+        shots.push(assistant_overlay);
 
         // Part 2 (Feature Coverage — 6 shots)
         let mut split = ScreenshotSpec::new(
@@ -409,6 +476,8 @@ pub fn render_shot_rgba8(spec: &ScreenshotSpec) -> Result<Vec<u8>, AppError> {
             initial_section_cut: spec.section_cut,
             initial_selected_name: spec.selected_name,
             seed_family_library_demo: spec.seed_family_library_demo,
+            initial_assistant_open: spec.initial_assistant_open,
+            seed_assistant_demo: spec.seed_assistant_demo,
         },
     );
 
@@ -520,18 +589,18 @@ mod tests {
     #[test]
     fn default_studio_shots_covers_eighteen_views_in_both_themes() {
         let shots = default_studio_shots();
-        assert_eq!(shots.len(), 44);
+        assert_eq!(shots.len(), 46);
         let dark_count = shots.iter().filter(|s| s.theme == ThemeMode::Dark).count();
         let light_count = shots.iter().filter(|s| s.theme == ThemeMode::Light).count();
-        assert_eq!(dark_count, 22);
-        assert_eq!(light_count, 22);
+        assert_eq!(dark_count, 23);
+        assert_eq!(light_count, 23);
 
         let dark_slugs: HashSet<&str> = shots
             .iter()
             .filter(|s| s.theme == ThemeMode::Dark)
             .map(|s| s.slug)
             .collect();
-        assert_eq!(dark_slugs.len(), 22);
+        assert_eq!(dark_slugs.len(), 23);
         assert!(dark_slugs.contains("studio-civil-sheet"));
         assert!(dark_slugs.contains("studio-authoring-beam"));
         assert!(dark_slugs.contains("studio-fea-results"));
@@ -540,6 +609,7 @@ mod tests {
         assert!(dark_slugs.contains("studio-schedule"));
         assert!(dark_slugs.contains("studio-clash-coord"));
         assert!(dark_slugs.contains("studio-spatial-diff"));
+        assert!(dark_slugs.contains("studio-ai-assistant"));
         assert!(dark_slugs.contains("studio-multiview-split"));
         assert!(dark_slugs.contains("studio-section-cut"));
         assert!(dark_slugs.contains("studio-code-audit"));
@@ -607,6 +677,14 @@ mod tests {
             .filter(|s| s.slug == "studio-command-palette" && s.open_command_palette)
             .count();
         assert_eq!(palette_shots, 2);
+
+        let assistant_shots = shots
+            .iter()
+            .filter(|s| {
+                s.slug == "studio-ai-assistant" && s.initial_assistant_open && s.seed_assistant_demo
+            })
+            .count();
+        assert_eq!(assistant_shots, 2);
     }
 
     #[test]

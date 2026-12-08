@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use aecr_axp::{AecAxpHost, AssistantHarness, BimSessionEngine, ContextBudgetStatus, LlmConfig};
-use axp_proto::SessionId;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
@@ -542,6 +541,8 @@ impl PersistentAssistantRuntime {
         engine.set_workspace_root(workspace.clone());
         let host = AecAxpHost::new(engine)?;
         let (sid, _token) = host.open_session(&workspace, None)?;
+        let session_id = sid.0.clone();
+        let _ = host.close(&sid);
         let harness = if sess_path.exists() {
             AssistantHarness::load_session_rkyv(&sess_path)
                 .unwrap_or_else(|_| AssistantHarness::new())
@@ -551,7 +552,7 @@ impl PersistentAssistantRuntime {
         Ok(Self {
             host,
             harness,
-            session_id: sid.0,
+            session_id,
             session_path: sess_path,
             workspace_root: workspace,
         })
@@ -567,12 +568,6 @@ impl PersistentAssistantRuntime {
         workspace_root: impl AsRef<Path>,
     ) -> Result<Self, AppError> {
         Self::open(engine, workspace_root, default_session_rkyv_path())
-    }
-
-    /// Returns the typed [`axp_proto::SessionId`] for AXP host and harness calls.
-    #[must_use]
-    pub fn axp_session_id(&self) -> SessionId {
-        SessionId(self.session_id.clone())
     }
 
     /// Saves the active [`AssistantHarness`] session atomically in `rkyv` format (`0600` on Unix).
@@ -676,6 +671,8 @@ pub struct AssistantUiState {
     pub unsent_draft: String,
     /// Inline feedback banner `(is_error, message)` in the Settings tab.
     pub settings_feedback: Option<(bool, String)>,
+    /// Compact feedback banner after manual/automatic context compaction, if any.
+    pub compact_note: Option<String>,
     /// `true` while an asynchronous endpoint connection probe is running.
     pub is_testing_connection: bool,
     /// `true` while manual context compaction is running.
@@ -728,6 +725,7 @@ impl AssistantUiState {
             prompt_history_idx: None,
             unsent_draft: String::new(),
             settings_feedback: None,
+            compact_note: None,
             is_testing_connection: false,
             is_compacting: false,
             runtime: Arc::new(tokio::sync::Mutex::new(None)),
@@ -800,6 +798,29 @@ impl AssistantUiState {
     /// Clears all attached `@mention` chips.
     pub fn clear_mentions(&mut self) {
         self.mentions.clear();
+    }
+
+    /// Clears the active UI conversation transcript and resets transient streaming/conflict state.
+    pub fn reset_thread_ui(&mut self) {
+        self.cancel_streaming();
+        self.messages.clear();
+        self.streaming_buffer.clear();
+        self.active_tool_traces.clear();
+        self.live_status_label = None;
+        self.elapsed_secs = 0;
+        self.is_streaming = false;
+        self.mentions.clear();
+        self.last_revision_conflict = None;
+        self.compact_note = None;
+        self.context_budget = Some(ContextBudgetStatus {
+            used_tokens: 0,
+            limit_tokens: self
+                .llm_config
+                .context_limit_tokens
+                .max(MIN_CONTEXT_WINDOW_TOKENS),
+            percent: 0,
+            compacted_count: 0,
+        });
     }
 
     /// Signals cooperative cancellation to the currently running turn.
