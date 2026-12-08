@@ -1,8 +1,9 @@
 //! Headless reactive workbench state over `aecr-pig`, `aecr-view`, `aecr-cost`, and `aecr-ai`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::{FRAC_PI_4, PI};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use aecr::coordination::{
     ClashReconcileReport, ClashRecord, ClashRule, ClashSession, ClashStatus, DisciplineTag,
@@ -18,6 +19,9 @@ use aecr::timeliner::{
 };
 use aecr_ai::{DiffReviewStatus, SpatialDiffSession};
 use aecr_arch::{LayerFunction, WallAssembly, WallLayer, WallSpec};
+use aecr_axp::{
+    ActiveViewSnapshot, ActivityBus, BimSessionEngine, BimWorld, CameraCommand, WindowGeometry,
+};
 use aecr_cost::rebar::bbs_to_quantity_items;
 use aecr_cost::{
     BoqCompiler, BoqDocument, ElementInput, ElementKind, RateBook, RegionCode, SlabTakeoff,
@@ -625,6 +629,7 @@ impl CameraSignalState {
         if changed {
             app.camera_revision = app.camera_revision.max(self.camera_rev).saturating_add(1);
             app.scene_revision = app.scene_revision.saturating_add(1);
+            app.sync_active_view_to_engine();
         }
     }
 }
@@ -679,6 +684,7 @@ impl SelectionSignalState {
             app.recompute_overlay_states();
             app.overlay_revision = app.overlay_revision.saturating_add(1);
             app.scene_revision = app.scene_revision.saturating_add(1);
+            app.sync_selection_to_engine();
         }
     }
 }
@@ -786,6 +792,14 @@ pub struct WorksharingConflict {
 /// Complete headless workbench state decoupled from display-server or GPU availability.
 #[derive(Debug, Clone)]
 pub struct AppState {
+    /// Single-authority headless BIM session engine shared across UI actions and `aecr-axp`.
+    pub engine: Arc<BimSessionEngine>,
+    /// Thread-safe in-process activity event bus for presence, SSE replay, and automation snapshots.
+    pub activity_bus: Arc<ActivityBus>,
+    /// Latest OS window geometry captured for physical UI-tree automation snapshots.
+    pub automation_window_geometry: Arc<std::sync::Mutex<Option<WindowGeometry>>>,
+    /// Last `BimSessionEngine::revision()` synchronized and built into CPU/GPU scene caches.
+    pub rendered_revision: u64,
     /// Transactional Command Bus owning the Parametric Intent Graph and undo/redo stacks.
     pub bus: CommandBus,
     /// Registry of pinned PIG nodes protected from in-place CAD modification.
@@ -1406,6 +1420,8 @@ impl AppState {
         state.project_dirty = false;
         state.select_node(Some(NodeId(14)));
         state.status_message = "Ready — Meridian Office loaded (Column C-204 selected)".to_owned();
+        state.sync_to_engine();
+        state.rendered_revision = state.engine.revision();
         Ok(state)
     }
 
@@ -1434,7 +1450,14 @@ impl AppState {
         state.project_dirty = false;
         state.undo_depth = 0;
         state.redo_depth = 0;
+        state.sync_to_engine();
+        state.rendered_revision = state.engine.revision();
         Ok(state)
+    }
+
+    /// Alias for [`Self::new_blank_project`].
+    pub fn new_blank() -> Result<Self, AppError> {
+        Self::new_blank_project()
     }
 
     /// Constructs the enriched multi-element architectural/structural pavilion demo scene with
@@ -1495,8 +1518,27 @@ impl AppState {
         let cde = CdeSession::new_default(bus.graph().revision(), bus.graph().root_hash())?;
         let script_graph = default_parametric_bay_script();
         let script_eval = ScriptEngine::evaluate(&script_graph).ok();
+        let civil_summary = meridian_civil_site().ok().map(|s| s.summary());
+        let sewerage_summary = compute_meridian_sewerage_summary(SewerCodePreset::En752).ok();
+
+        let mut initial_world = BimWorld::blank("Untitled");
+        initial_world.bus = bus.clone();
+        initial_world.rate_book = rate_book.clone();
+        initial_world.region = region.clone();
+        initial_world.verification = verification.clone();
+        initial_world.diff_session = diff_session.clone();
+        initial_world.civil_summary = civil_summary.clone();
+        initial_world.sewerage_summary = sewerage_summary.clone();
+        let engine = Arc::new(BimSessionEngine::from_world(initial_world));
+        let activity_bus = Arc::new(ActivityBus::new());
+        let automation_window_geometry = Arc::new(std::sync::Mutex::new(None));
+        let initial_engine_rev = engine.revision();
 
         let mut state = Self {
+            engine,
+            activity_bus,
+            automation_window_geometry,
+            rendered_revision: initial_engine_rev,
             bus,
             pin_registry: PinRegistry::new(),
             family_catalog: FamilyCatalog::with_starter_library(),
@@ -1525,9 +1567,9 @@ impl AppState {
             timeliner_playing: false,
             timeliner_cpm: None,
             timeliner_scurve: Vec::new(),
-            civil_summary: meridian_civil_site().ok().map(|s| s.summary()),
+            civil_summary,
             sewer_code_preset: SewerCodePreset::En752,
-            sewerage_summary: compute_meridian_sewerage_summary(SewerCodePreset::En752).ok(),
+            sewerage_summary,
             script_graph,
             script_eval,
             lighting_preset: LightingPreset::Daylight,
@@ -1596,6 +1638,8 @@ impl AppState {
             state.section_box = SectionBox::from_aabb(state.world_bounds)?;
             state.fit_view()?;
         }
+        state.sync_to_engine();
+        state.rendered_revision = state.engine.revision();
         Ok(state)
     }
 
@@ -1851,6 +1895,7 @@ impl AppState {
         self.status_message.clone_from(&msg);
         self.overlay_revision = self.overlay_revision.saturating_add(1);
         self.scene_revision = self.scene_revision.saturating_add(1);
+        self.sync_to_engine();
         Ok(msg)
     }
 
@@ -1935,6 +1980,7 @@ impl AppState {
             }
             self.status_message = format!("View: {}", view.label());
             self.bump_scene_revision();
+            self.sync_active_view_to_engine();
         }
     }
 
@@ -2469,6 +2515,7 @@ impl AppState {
         }
         self.status_message = format!("Placement level: {level_name} ({elev:+.1} m)");
         self.bump_overlay_revision_pub();
+        self.sync_active_view_to_engine();
     }
 
     /// Sets the placement rotation angle in degrees (`0`, `90`, `180`, `270`) for
@@ -2695,6 +2742,7 @@ impl AppState {
             report.resolved_clashes,
         );
         self.bump_overlay_revision();
+        self.sync_domain_to_engine();
         report
     }
 
@@ -3026,6 +3074,7 @@ impl AppState {
             );
             self.bump_overlay_revision();
         }
+        self.sync_domain_to_engine();
     }
 
     /// Advances or rewinds [`Self::timeliner_day`] by `delta` days.
@@ -3044,6 +3093,7 @@ impl AppState {
                 self.timeliner_day,
                 self.timeliner_total_days(),
             );
+            self.sync_domain_to_engine();
         }
     }
 
@@ -3059,6 +3109,7 @@ impl AppState {
         let summary = meridian_civil_site()?.summary();
         self.civil_summary = Some(summary);
         self.sewerage_summary = compute_meridian_sewerage_summary(self.sewer_code_preset).ok();
+        self.sync_domain_to_engine();
         self.civil_summary
             .as_ref()
             .ok_or_else(|| AppError::InvalidInput("civil site summary unavailable".to_owned()))
@@ -3087,6 +3138,7 @@ impl AppState {
                 self.status_message = format!("Sewerage solver error: {err}");
             }
         }
+        self.sync_domain_to_engine();
     }
 
     /// Switches the active architectural [`LightingPreset`] and triggers a 3D viewport repaint.
@@ -4033,6 +4085,7 @@ impl AppState {
         self.status_message = format!(
             "Tier 2 physics ({verdict}): {active_count} active discipline(s), {diag_count} diagnostic(s)"
         );
+        self.sync_domain_to_engine();
         Ok(report)
     }
 
@@ -4245,17 +4298,24 @@ impl AppState {
         Ok(())
     }
 
-    /// Applies one [`Command`] through [`CommandBus`], invalidates watched verification checks, and
-    /// rebuilds the scene.
+    /// Applies one [`Command`] through the single-authority [`BimSessionEngine`], updates
+    /// verification staleness, and synchronizes derived CPU/BVH/BOQ caches.
     pub fn apply_command(&mut self, actor: &str, command: Command) -> Result<(), AppError> {
-        let ts = self.next_timestamp();
-        let record = self.bus.apply(ActorId::new(actor), ts, command)?;
-        self.record_bus_commit(1);
-        self.after_graph_mutation(&record.affected_nodes)?;
+        self.ensure_engine_bus_synced();
+        let outcome = self
+            .engine
+            .apply_atomic_batch(actor, "UI Edit", vec![command], None)?;
+        let affected: Vec<NodeId> = outcome.affected_nodes.iter().copied().map(NodeId).collect();
+        self.engine.write_world(|w| {
+            w.verification.mark_stale_for_nodes(&affected);
+            let rev = w.bus.graph().revision();
+            record_tier1_pass(&mut w.verification, rev);
+        });
+        self.sync_from_engine()?;
         self.status_message = format!(
             "Committed rev {} ({} node(s) affected)",
-            record.revision.get(),
-            record.affected_nodes.len()
+            self.bus.graph().revision().get(),
+            outcome.affected_nodes.len()
         );
         Ok(())
     }
@@ -4265,38 +4325,32 @@ impl AppState {
         self.apply_command("inspector", Command::SetPayload { id, payload })
     }
 
-    /// Undoes the latest committed transaction on [`CommandBus`].
+    /// Undoes the latest committed transaction on the single-authority [`BimSessionEngine`].
     pub fn undo(&mut self) -> Result<(), AppError> {
-        let record = self.bus.undo()?;
-        self.undo_depth = if self.bus.can_undo() {
-            self.undo_depth.saturating_sub(1).max(1)
-        } else {
-            0
-        };
-        self.redo_depth = if self.bus.can_redo() {
-            self.redo_depth.saturating_add(1).max(1)
-        } else {
-            0
-        };
-        self.after_graph_mutation(&record.affected_nodes)?;
+        self.ensure_engine_bus_synced();
+        let outcome = self.engine.undo()?;
+        let affected: Vec<NodeId> = outcome.affected_nodes.iter().copied().map(NodeId).collect();
+        self.engine.write_world(|w| {
+            w.verification.mark_stale_for_nodes(&affected);
+            let rev = w.bus.graph().revision();
+            record_tier1_pass(&mut w.verification, rev);
+        });
+        self.sync_from_engine()?;
         self.status_message = format!("Undo -> rev {}", self.bus.graph().revision().get());
         Ok(())
     }
 
-    /// Redoes the most recently undone transaction on [`CommandBus`].
+    /// Redoes the most recently undone transaction on the single-authority [`BimSessionEngine`].
     pub fn redo(&mut self) -> Result<(), AppError> {
-        let record = self.bus.redo()?;
-        self.redo_depth = if self.bus.can_redo() {
-            self.redo_depth.saturating_sub(1).max(1)
-        } else {
-            0
-        };
-        self.undo_depth = if self.bus.can_undo() {
-            self.undo_depth.saturating_add(1).max(1)
-        } else {
-            0
-        };
-        self.after_graph_mutation(&record.affected_nodes)?;
+        self.ensure_engine_bus_synced();
+        let outcome = self.engine.redo()?;
+        let affected: Vec<NodeId> = outcome.affected_nodes.iter().copied().map(NodeId).collect();
+        self.engine.write_world(|w| {
+            w.verification.mark_stale_for_nodes(&affected);
+            let rev = w.bus.graph().revision();
+            record_tier1_pass(&mut w.verification, rev);
+        });
+        self.sync_from_engine()?;
         self.status_message = format!("Redo -> rev {}", self.bus.graph().revision().get());
         Ok(())
     }
@@ -4318,6 +4372,7 @@ impl AppState {
         }
         self.recompute_overlay_states();
         self.bump_overlay_revision();
+        self.sync_selection_to_engine();
     }
 
     /// Selects a single PIG node, replacing any prior multi-selection.
@@ -4348,6 +4403,7 @@ impl AppState {
         }
         self.recompute_overlay_states();
         self.bump_overlay_revision();
+        self.sync_selection_to_engine();
     }
 
     /// Returns the primary selected [`NodeId`], if any.
@@ -4745,6 +4801,7 @@ impl AppState {
     pub fn accept_diff_group(&mut self, id: u64) -> Result<(), AppError> {
         self.diff_session.accept_group(id)?;
         self.rebuild_cpu_scene()?;
+        self.sync_to_engine();
         self.status_message = format!("Accepted AI diff group #{id}");
         Ok(())
     }
@@ -4753,23 +4810,36 @@ impl AppState {
     pub fn reject_diff_group(&mut self, id: u64) -> Result<(), AppError> {
         self.diff_session.reject_group(id)?;
         self.rebuild_cpu_scene()?;
+        self.sync_to_engine();
         self.status_message = format!("Rejected AI diff group #{id}");
         Ok(())
     }
 
-    /// Commits all accepted AI diff groups atomically onto [`CommandBus`].
+    /// Commits all accepted AI diff groups atomically through [`BimSessionEngine`].
     pub fn commit_accepted_diffs(&mut self) -> Result<(), AppError> {
-        let ts = self.next_timestamp();
-        let committed =
-            self.diff_session
-                .commit_accepted(&mut self.bus, ActorId::new("ai-approved"), ts)?;
-        if let Some(record) = committed {
-            self.record_bus_commit(1);
-            self.after_graph_mutation(&record.affected_nodes)?;
+        self.ensure_engine_bus_synced();
+        let diff_matches = self
+            .engine
+            .read_world(|w| w.diff_session.groups() == self.diff_session.groups());
+        if !diff_matches {
+            self.sync_to_engine();
+        }
+        let committed = self
+            .engine
+            .commit_accepted_spatial_diffs("ai-approved", "Commit accepted Spatial Diff groups")?;
+        if let Some(outcome) = committed {
+            let affected: Vec<NodeId> =
+                outcome.affected_nodes.iter().copied().map(NodeId).collect();
+            self.engine.write_world(|w| {
+                w.verification.mark_stale_for_nodes(&affected);
+                let rev = w.bus.graph().revision();
+                record_tier1_pass(&mut w.verification, rev);
+            });
+            self.sync_from_engine()?;
             self.status_message = format!(
                 "Committed AI diff at rev {} ({} node(s))",
-                record.revision.get(),
-                record.affected_nodes.len()
+                self.bus.graph().revision().get(),
+                outcome.affected_nodes.len()
             );
         } else {
             self.status_message = "No accepted AI diff groups to commit".to_owned();
@@ -5018,6 +5088,445 @@ impl AppState {
     pub(crate) fn bump_camera_revision(&mut self) {
         self.camera_revision = self.camera_revision.saturating_add(1);
         self.scene_revision = self.scene_revision.saturating_add(1);
+        self.sync_active_view_to_engine();
+    }
+
+    /// Returns the workspace root directory for the AI Assistant (open project parent directory
+    /// or current working directory).
+    #[must_use]
+    pub fn assistant_workspace_root(&self) -> PathBuf {
+        self.active_project_path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    /// Builds a live [`aecr_axp::ActiveViewSnapshot`] from `AppState`'s camera, view, and units.
+    #[must_use]
+    pub fn build_active_view_snapshot(&self) -> ActiveViewSnapshot {
+        let projection = match self.camera.projection {
+            ProjectionMode::Perspective { .. } => "Perspective".to_owned(),
+            ProjectionMode::Orthographic { .. } => "Orthographic".to_owned(),
+        };
+        let active_view = match self.studio_view {
+            StudioView::Model3D if self.show_civil_site => "civil".to_owned(),
+            StudioView::Model3D => "3d".to_owned(),
+            StudioView::PlanSheet2D => "plan".to_owned(),
+            StudioView::CivilSheet => "civil".to_owned(),
+            _ => self.studio_view.slug().to_owned(),
+        };
+        ActiveViewSnapshot {
+            active_view,
+            camera_label: self.navigation_mode.label().to_owned(),
+            eye_m: self.camera.eye(),
+            target_m: self.camera.target,
+            up: self.camera.up(),
+            projection,
+            active_level: self.placement_level_name.clone(),
+            display_units: self.display_units.clone(),
+        }
+    }
+
+    /// Synchronizes `AppState`'s authoritative BIM domain state into `self.engine`.
+    pub fn sync_to_engine(&self) {
+        let selected_ids: Vec<String> = self
+            .active_selection_vec()
+            .into_iter()
+            .map(|id| id.get().to_string())
+            .collect();
+        let active_view = self.build_active_view_snapshot();
+        let workspace_root = self.assistant_workspace_root();
+        self.engine.write_world(|w| {
+            w.project_title = self.project_title.clone();
+            w.bus = self.bus.clone();
+            w.diff_session = self.diff_session.clone();
+            w.verification = self.verification.clone();
+            w.clash_session = self.clash_session.clone();
+            w.timeliner = self.timeliner.clone();
+            w.timeliner_day = self.timeliner_day;
+            w.timeliner_playing = self.timeliner_playing;
+            w.rate_book = self.rate_book.clone();
+            w.region = self.region.clone();
+            w.boq = self.boq.clone();
+            w.civil_summary = self.civil_summary.clone();
+            w.sewerage_summary = self.sewerage_summary.clone();
+            w.sewer_code_preset = self.sewer_code_preset;
+            w.active_view = active_view;
+            w.selected_ids = selected_ids;
+            w.workspace_root = Some(workspace_root);
+            w.placement_level_name = self.placement_level_name.clone();
+        });
+    }
+
+    fn sync_active_view_to_engine(&self) {
+        let active_view = self.build_active_view_snapshot();
+        let level_name = self.placement_level_name.clone();
+        self.engine.write_world(|w| {
+            w.active_view = active_view;
+            w.placement_level_name = level_name;
+        });
+    }
+
+    fn sync_selection_to_engine(&self) {
+        let selected_ids: Vec<String> = self
+            .active_selection_vec()
+            .into_iter()
+            .map(|id| id.get().to_string())
+            .collect();
+        self.engine.write_world(|w| {
+            w.selected_ids = selected_ids;
+        });
+    }
+
+    fn sync_domain_to_engine(&self) {
+        self.engine.write_world(|w| {
+            w.verification = self.verification.clone();
+            w.clash_session = self.clash_session.clone();
+            w.timeliner = self.timeliner.clone();
+            w.timeliner_day = self.timeliner_day;
+            w.timeliner_playing = self.timeliner_playing;
+            w.civil_summary = self.civil_summary.clone();
+            w.sewerage_summary = self.sewerage_summary.clone();
+            w.sewer_code_preset = self.sewer_code_preset;
+        });
+    }
+
+    fn ensure_engine_bus_synced(&self) {
+        let app_hash = self.bus.graph().root_hash();
+        let app_hist_len = self.bus.history().len();
+        let app_can_undo = self.bus.can_undo();
+        let app_can_redo = self.bus.can_redo();
+        let engine_matches = self.engine.read_world(|w| {
+            w.bus.graph().root_hash() == app_hash
+                && w.bus.history().len() == app_hist_len
+                && w.bus.can_undo() == app_can_undo
+                && w.bus.can_redo() == app_can_redo
+        });
+        if !engine_matches {
+            self.sync_to_engine();
+        }
+    }
+
+    /// Pulls authoritative domain changes and queued camera commands from `self.engine` into
+    /// `AppState`, rebuilding CPU BVH/BOQ/scene caches and updating `self.rendered_revision`.
+    pub fn sync_from_engine(&mut self) -> Result<(), AppError> {
+        let engine_rev = self.engine.revision();
+        let camera_cmds = self.engine.drain_camera_commands();
+
+        struct EngineSnapshot {
+            project_title: String,
+            bus: CommandBus,
+            diff_session: SpatialDiffSession,
+            verification: VerificationPipeline,
+            clash_session: ClashSession,
+            timeliner: TimeLinerSchedule,
+            timeliner_day: f64,
+            timeliner_playing: bool,
+            rate_book: RateBook,
+            region: RegionCode,
+            civil_summary: Option<CivilSiteSummary>,
+            sewerage_summary: Option<CivilSewerageSummary>,
+            sewer_code_preset: SewerCodePreset,
+            selected_ids: Vec<String>,
+            placement_level_name: String,
+            bus_changed: bool,
+            diff_changed: bool,
+            verification_changed: bool,
+            clash_changed: bool,
+            timeliner_changed: bool,
+            civil_changed: bool,
+        }
+
+        let prev_hist_len = self.bus.history().len();
+        let prev_bus_rev = self.bus.graph().revision().get();
+
+        let snap = self.engine.read_world(|w| {
+            let bus_changed = w.bus.graph().root_hash() != self.bus.graph().root_hash()
+                || w.bus.graph().revision() != self.bus.graph().revision()
+                || w.bus.history().len() != prev_hist_len
+                || w.bus.can_undo() != self.bus.can_undo()
+                || w.bus.can_redo() != self.bus.can_redo();
+            let diff_changed = w.diff_session.groups() != self.diff_session.groups();
+            let verification_changed = w.verification != self.verification;
+            let clash_changed = w.clash_session.clashes() != self.clash_session.clashes();
+            let timeliner_changed = w.timeliner != self.timeliner
+                || (w.timeliner_day - self.timeliner_day).abs() > 1e-9
+                || w.timeliner_playing != self.timeliner_playing;
+            let civil_changed = w.sewer_code_preset != self.sewer_code_preset
+                || w.sewerage_summary != self.sewerage_summary
+                || w.civil_summary != self.civil_summary;
+
+            EngineSnapshot {
+                project_title: w.project_title.clone(),
+                bus: w.bus.clone(),
+                diff_session: w.diff_session.clone(),
+                verification: w.verification.clone(),
+                clash_session: w.clash_session.clone(),
+                timeliner: w.timeliner.clone(),
+                timeliner_day: w.timeliner_day,
+                timeliner_playing: w.timeliner_playing,
+                rate_book: w.rate_book.clone(),
+                region: w.region.clone(),
+                civil_summary: w.civil_summary.clone(),
+                sewerage_summary: w.sewerage_summary.clone(),
+                sewer_code_preset: w.sewer_code_preset,
+                selected_ids: w.selected_ids.clone(),
+                placement_level_name: w.placement_level_name.clone(),
+                bus_changed,
+                diff_changed,
+                verification_changed,
+                clash_changed,
+                timeliner_changed,
+                civil_changed,
+            }
+        });
+
+        let needs_scene_rebuild =
+            self.rendered_revision != engine_rev || snap.bus_changed || snap.diff_changed;
+        let mut needs_overlay_refresh =
+            snap.verification_changed || snap.clash_changed || snap.timeliner_changed;
+
+        self.project_title = snap.project_title;
+        self.placement_level_name = snap.placement_level_name;
+        self.rate_book = snap.rate_book;
+        self.region = snap.region;
+
+        if snap.bus_changed {
+            self.bus = snap.bus;
+            let new_hist_len = self.bus.history().len();
+            let new_bus_rev = self.bus.graph().revision().get();
+
+            if !self.bus.can_undo() {
+                self.undo_depth = 0;
+            } else if new_hist_len > prev_hist_len {
+                let added = new_hist_len - prev_hist_len;
+                self.undo_depth = self.undo_depth.saturating_add(added).max(1);
+            } else if new_bus_rev < prev_bus_rev {
+                let steps = usize::try_from(prev_bus_rev - new_bus_rev).unwrap_or(1);
+                self.undo_depth = self.undo_depth.saturating_sub(steps).max(1);
+            } else if new_bus_rev > prev_bus_rev {
+                let steps = usize::try_from(new_bus_rev - prev_bus_rev).unwrap_or(1);
+                self.undo_depth = self.undo_depth.saturating_add(steps).max(1);
+            }
+
+            if !self.bus.can_redo() || new_hist_len > prev_hist_len {
+                self.redo_depth = 0;
+            } else if new_bus_rev < prev_bus_rev {
+                let steps = usize::try_from(prev_bus_rev - new_bus_rev).unwrap_or(1);
+                self.redo_depth = self.redo_depth.saturating_add(steps).max(1);
+            } else if new_bus_rev > prev_bus_rev {
+                let steps = usize::try_from(new_bus_rev - prev_bus_rev).unwrap_or(1);
+                self.redo_depth = self.redo_depth.saturating_sub(steps).max(1);
+            }
+
+            let rev = self.bus.graph().revision();
+            let root_hash = self.bus.graph().root_hash();
+            self.cde.sync_graph_head(rev, root_hash);
+            self.project_dirty = true;
+            self.next_timestamp_ns = self.next_timestamp_ns.max(
+                self.bus
+                    .history()
+                    .last()
+                    .map_or(1, |r| r.timestamp_utc_ns.saturating_add(1)),
+            );
+        }
+
+        if snap.diff_changed {
+            self.diff_session = snap.diff_session;
+        }
+        if snap.verification_changed {
+            self.verification = snap.verification;
+        } else if snap.bus_changed {
+            let rev = self.bus.graph().revision();
+            record_tier1_pass(&mut self.verification, rev);
+            let verif_copy = self.verification.clone();
+            self.engine.write_world(|w| w.verification = verif_copy);
+        }
+        if snap.clash_changed {
+            self.clash_session = snap.clash_session;
+            self.sync_selected_clash_id();
+        }
+        if snap.timeliner_changed {
+            let schedule_changed = self.timeliner != snap.timeliner;
+            self.timeliner = snap.timeliner;
+            self.timeliner_day = snap.timeliner_day;
+            self.timeliner_playing = snap.timeliner_playing;
+            if schedule_changed {
+                self.recompute_timeliner();
+            }
+        }
+        if snap.civil_changed {
+            self.civil_summary = snap.civil_summary;
+            self.sewerage_summary = snap.sewerage_summary;
+            self.sewer_code_preset = snap.sewer_code_preset;
+        }
+
+        let parsed_selection: Vec<NodeId> = snap
+            .selected_ids
+            .iter()
+            .filter_map(|s| s.parse::<u64>().ok().map(NodeId))
+            .filter(|id| self.bus.graph().get(*id).is_some())
+            .collect();
+        if parsed_selection != self.selected_ids
+            && !(snap.selected_ids.is_empty() && self.selected_ids.is_empty())
+        {
+            self.selected_ids = parsed_selection.clone();
+            self.selected = parsed_selection.into_iter().collect();
+            needs_overlay_refresh = true;
+        }
+
+        if needs_scene_rebuild {
+            self.rebuild_cpu_scene()?;
+        } else if needs_overlay_refresh {
+            self.recompute_overlay_states();
+            self.bump_overlay_revision();
+        }
+
+        for cmd in camera_cmds {
+            self.apply_engine_camera_command(cmd)?;
+        }
+
+        self.rendered_revision = engine_rev;
+        Ok(())
+    }
+
+    fn apply_engine_camera_command(&mut self, command: CameraCommand) -> Result<(), AppError> {
+        match command {
+            CameraCommand::SetOrbit {
+                eye_m,
+                target_m,
+                label,
+                ..
+            } => {
+                let to_target = [
+                    target_m[0] - eye_m[0],
+                    target_m[1] - eye_m[1],
+                    target_m[2] - eye_m[2],
+                ];
+                let dist = vec3_mag(to_target).max(0.05);
+                let fwd = [
+                    to_target[0] / dist,
+                    to_target[1] / dist,
+                    to_target[2] / dist,
+                ];
+                let pitch = (-fwd[2]).clamp(-1.0, 1.0).asin();
+                let yaw = if fwd[0].hypot(fwd[1]) > 1e-6 {
+                    (-fwd[0]).atan2(fwd[1])
+                } else {
+                    self.camera.yaw_rad
+                };
+                self.camera = OrbitCamera::new(target_m, yaw, pitch, dist, self.camera.projection)?;
+                self.status_message = format!("Camera: {label}");
+                self.bump_camera_revision();
+            }
+            CameraCommand::Preset { name } => {
+                let target = if self.world_bounds.is_empty() {
+                    self.camera.target
+                } else {
+                    [
+                        0.5 * (self.world_bounds.min[0] + self.world_bounds.max[0]),
+                        0.5 * (self.world_bounds.min[1] + self.world_bounds.max[1]),
+                        0.5 * (self.world_bounds.min[2] + self.world_bounds.max[2]),
+                    ]
+                };
+                let (yaw, pitch, proj, label) = match name.to_ascii_lowercase().as_str() {
+                    "top" | "plan" => (
+                        0.0,
+                        FRAC_PI_2 - 1e-3,
+                        ProjectionMode::Orthographic {
+                            half_height: (self.camera.distance * 0.4).max(0.5),
+                        },
+                        "Top",
+                    ),
+                    "front" | "south" => (
+                        0.0,
+                        0.0,
+                        ProjectionMode::Orthographic {
+                            half_height: (self.camera.distance * 0.4).max(0.5),
+                        },
+                        "Front",
+                    ),
+                    "back" | "north" => (
+                        PI,
+                        0.0,
+                        ProjectionMode::Orthographic {
+                            half_height: (self.camera.distance * 0.4).max(0.5),
+                        },
+                        "Back",
+                    ),
+                    "right" | "east" => (
+                        FRAC_PI_2,
+                        0.0,
+                        ProjectionMode::Orthographic {
+                            half_height: (self.camera.distance * 0.4).max(0.5),
+                        },
+                        "Right",
+                    ),
+                    "left" | "west" => (
+                        -FRAC_PI_2,
+                        0.0,
+                        ProjectionMode::Orthographic {
+                            half_height: (self.camera.distance * 0.4).max(0.5),
+                        },
+                        "Left",
+                    ),
+                    _ => (
+                        -0.68,
+                        0.36,
+                        ProjectionMode::Perspective {
+                            fov_y_rad: FRAC_PI_4,
+                        },
+                        "Isometric",
+                    ),
+                };
+                self.camera = OrbitCamera::new(target, yaw, pitch, self.camera.distance, proj)?;
+                self.status_message = format!("Camera preset: {label}");
+                self.bump_camera_revision();
+            }
+            CameraCommand::FitBuiltGeometry { .. } => {
+                self.fit_view()?;
+            }
+            CameraCommand::FocusNodes { node_ids } => {
+                let mut bounds = Aabb3::empty();
+                for raw in node_ids {
+                    let Some(node) = self.bus.graph().get(NodeId(raw)) else {
+                        continue;
+                    };
+                    match node.payload {
+                        NodePayload::BoxSolid { origin, size } => {
+                            bounds.expand_point(origin);
+                            bounds.expand_point([
+                                origin[0] + size[0],
+                                origin[1] + size[1],
+                                origin[2] + size[2],
+                            ]);
+                        }
+                        NodePayload::CylinderSolid {
+                            origin,
+                            radius,
+                            height,
+                            ..
+                        } => {
+                            let r = radius.abs();
+                            bounds.expand_point([origin[0] - r, origin[1] - r, origin[2]]);
+                            bounds.expand_point([origin[0] + r, origin[1] + r, origin[2] + height]);
+                        }
+                        _ => {}
+                    }
+                }
+                if !bounds.is_empty() {
+                    let (w, h) = self.viewport_size;
+                    let aspect = f64::from(w.max(1)) / f64::from(h.max(1));
+                    self.camera.fit_bounds(bounds, aspect)?;
+                    self.status_message = "Camera focused on selection".to_owned();
+                    self.bump_camera_revision();
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn bump_overlay_revision_pub(&mut self) {
@@ -5041,7 +5550,10 @@ impl AppState {
         self.cde.sync_graph_head(rev, root_hash);
         record_tier1_pass(&mut self.verification, rev);
         self.project_dirty = true;
-        self.rebuild_cpu_scene()
+        self.rebuild_cpu_scene()?;
+        self.sync_to_engine();
+        self.rendered_revision = self.engine.revision();
+        Ok(())
     }
 
     fn recompile_boq(&mut self) -> Result<(), AppError> {
@@ -6927,6 +7439,59 @@ mod tests {
         state.focus_node_in_3d(NodeId(14));
         assert_eq!(state.studio_view, StudioView::Model3D);
         assert!(state.selected.contains(&NodeId(14)));
+        Ok(())
+    }
+
+    #[test]
+    fn single_authority_engine_syncs_bidirectionally_between_ui_and_axp() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        assert_eq!(state.rendered_revision, state.engine.revision());
+        let initial_count = state.bus.graph().nodes().len();
+        assert_eq!(
+            state.engine.read_world(|w| w.bus.graph().nodes().len()),
+            initial_count
+        );
+
+        // 1. UI wall creation synchronizes into BimSessionEngine.
+        let wall_id = state.create_wall("Engine Sync Wall", [1.0, 2.0], [7.0, 2.0], 3.0, 0.2)?;
+        assert_eq!(state.bus.graph().nodes().len(), initial_count + 1);
+        assert!(
+            state
+                .engine
+                .read_world(|w| w.bus.graph().get(wall_id).is_some())
+        );
+
+        // 2. Mutation committed directly on BimSessionEngine via AXP refreshes AppState caches.
+        let axp_id = state.engine.read_world(|w| w.next_free_node_id());
+        let outcome = state.engine.apply_atomic_batch(
+            "aec-axp-test",
+            "Add AXP Partition Wall",
+            vec![aecr_pig::Command::UpsertNode {
+                node: aecr_axp::make_node(
+                    axp_id.0,
+                    "AXP Partition Wall",
+                    aecr_pig::NodeKind::SolidFeature,
+                    vec![NodeId(1)],
+                    aecr_pig::NodePayload::BoxSolid {
+                        origin: [3.0, 4.0, 0.0],
+                        size: [4.0, 0.25, 3.2],
+                    },
+                ),
+            }],
+            None,
+        )?;
+        assert!(outcome.post_revision > state.rendered_revision);
+        state.sync_from_engine()?;
+
+        assert_eq!(state.rendered_revision, state.engine.revision());
+        assert_eq!(state.bus.graph().nodes().len(), initial_count + 2);
+        assert!(state.bus.graph().get(axp_id).is_some());
+
+        // 3. Blank project helper initializes synchronized engine and activity bus.
+        let blank = AppState::new_blank()?;
+        assert_eq!(blank.rendered_revision, blank.engine.revision());
+        assert_eq!(blank.bus.graph().nodes().len(), 1);
+        assert_eq!(blank.engine.read_world(|w| w.bus.graph().nodes().len()), 1);
         Ok(())
     }
 }

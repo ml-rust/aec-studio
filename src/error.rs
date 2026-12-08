@@ -34,6 +34,9 @@ pub enum AppError {
     /// In-process AXP runtime, provider, or transport policy error.
     #[error("AXP runtime error: {0}")]
     Axp(#[from] axp_core::Error),
+    /// Headless `aecr-axp` session engine, LLM, or persistence error.
+    #[error("AECR AXP error: {0}")]
+    AecrAxp(#[from] aecr_axp::AecrAxpError),
     /// Sovereign AI HTTP client or chat-completion protocol error.
     #[error("AI client error: {0}")]
     AiClient(String),
