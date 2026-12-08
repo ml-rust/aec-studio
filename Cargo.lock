@@ -106,6 +106,7 @@ dependencies = [
  "aecr",
  "aecr-ai",
  "aecr-arch",
+ "aecr-axp",
  "aecr-civil",
  "aecr-cost",
  "aecr-draw",
@@ -119,6 +120,7 @@ dependencies = [
  "axp-proto",
  "axp-transport",
  "axum",
+ "blake3",
  "blitz-dom",
  "blitz-paint",
  "blitz-traits",
@@ -145,9 +147,7 @@ dependencies = [
 
 [[package]]
 name = "aecr"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9f16da0df2eca3836c692303b564fc690928610776cc627bfde9d8074d3c8d6"
+version = "0.18.0"
 dependencies = [
  "aecr-ai",
  "aecr-arch",
@@ -174,9 +174,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-ai"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3de8ea829cdb42617d270e0c78242402fdf5428e0af2866b70e3be3f1ccfc45"
+version = "0.18.0"
 dependencies = [
  "aecr-codes",
  "aecr-cost",
@@ -189,9 +187,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-arch"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7912c87afa0aa114fa55c2f3833c27d6b20f3584a378e27f099d53477e11e25b"
+version = "0.18.0"
 dependencies = [
  "aecr-codes",
  "aecr-cost",
@@ -203,10 +199,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "aecr-axp"
+version = "0.18.0"
+dependencies = [
+ "aecr",
+ "aecr-ai",
+ "aecr-arch",
+ "aecr-civil",
+ "aecr-codes",
+ "aecr-cost",
+ "aecr-draw",
+ "aecr-pig",
+ "axp-core",
+ "axp-proto",
+ "axp-transport",
+ "axum",
+ "blake3",
+ "bytes",
+ "futures-util",
+ "matlr",
+ "png",
+ "reqwest",
+ "rkyv",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "aecr-civil"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff938567ea7760e29ba01a288d5ad28001c8cfd732d2c5fabfb1ca5d7613ad4e"
+version = "0.18.0"
 dependencies = [
  "aecr-cost",
  "aecr-pig",
@@ -221,9 +245,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-codes"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fb989f9a56462c5597ea863ecbef74bab991755a992890541b4b03d48d7c124"
+version = "0.18.0"
 dependencies = [
  "aecr-pig",
  "serde",
@@ -233,9 +255,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-cost"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75e14f1859acbf86191b0f15c4961f9f8283b33b4794b01618d0dde6985db2e0"
+version = "0.18.0"
 dependencies = [
  "aecr-pig",
  "matlr",
@@ -246,9 +266,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-draw"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf26ee9a495f26d86164ca4a4826453a33aafde3e98875ca0899c96e5689a992"
+version = "0.18.0"
 dependencies = [
  "aecr-arch",
  "aecr-pig",
@@ -260,9 +278,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-pig"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f6f3b4f4a3a9b2ab06e128badfcb64ddc0e4c6627fd7ce8a1d19f322c35db8f"
+version = "0.18.0"
 dependencies = [
  "cadr",
  "electr",
@@ -282,9 +298,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-sync"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73b5c3d9dc0145148569b7541eee14f3d72946cd3b75dd179aeb1cde6a6b3ade"
+version = "0.18.0"
 dependencies = [
  "aecr-pig",
  "axum",
@@ -297,9 +311,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-view"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2620f5f3e6d9497dae1a7ac73a66476474c9bbc626a5baa158a82f6e44523777"
+version = "0.18.0"
 dependencies = [
  "aecr-ai",
  "aecr-pig",
@@ -764,6 +776,19 @@ name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+
+[[package]]
+name = "blake3"
+version = "1.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures 0.3.1",
+]
 
 [[package]]
 name = "blitz-dom"
@@ -1294,6 +1319,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-xid",
+]
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
 ]
 
 [[package]]
@@ -2367,6 +2401,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "futures-io"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
+
+[[package]]
 name = "futures-macro"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2396,9 +2436,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
  "futures-core",
+ "futures-io",
  "futures-macro",
  "futures-sink",
  "futures-task",
+ "memchr",
  "pin-project-lite",
  "slab",
 ]
@@ -5300,6 +5342,7 @@ dependencies = [
  "bytes",
  "encoding_rs",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -5324,12 +5367,14 @@ dependencies = [
  "tokio",
  "tokio-native-tls",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
 ]
 
@@ -6521,6 +6566,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-util"
+version = "0.7.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "futures-sink",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
 name = "toml"
 version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7005,6 +7063,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

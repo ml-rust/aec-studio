@@ -4,6 +4,8 @@
 aecr = { path = "../aecr" }
 aecr-ai = { path = "../aecr/crates/aecr-ai" }
 aecr-arch = { path = "../aecr/crates/aecr-arch" }
+aecr-axp = { path = "../aecr/crates/aecr-axp" }
+aecr-civil = { path = "../aecr/crates/aecr-civil" }
 aecr-cost = { path = "../aecr/crates/aecr-cost" }
 aecr-draw = { path = "../aecr/crates/aecr-draw" }
 aecr-pig = { path = "../aecr/crates/aecr-pig" }
