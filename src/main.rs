@@ -59,6 +59,41 @@ fn parse_launch_args() -> LaunchArgs {
 
 fn main() {
     let launch_args = parse_launch_args();
+    if !launch_args.assistant_window {
+        match aec_studio::prepare_startup_sentinel() {
+            Ok(aec_studio::SentinelAction::Continue(_)) => {}
+            Ok(aec_studio::SentinelAction::ReexecWithBackend {
+                next_backend,
+                banner,
+            }) => {
+                eprintln!(
+                    "aec-studio: GPU startup crash sentinel detected ({} -> {}); relaunching with WGPU_BACKEND={next_backend} (log: {})",
+                    banner.previous_backend,
+                    banner.active_backend,
+                    banner.log_path.display()
+                );
+                if let Ok(exe) = std::env::current_exe() {
+                    match std::process::Command::new(exe)
+                        .args(std::env::args_os().skip(1))
+                        .env("WGPU_BACKEND", &next_backend)
+                        .env("AECR_GPU_REEXEC", "1")
+                        .status()
+                    {
+                        Ok(exit) => std::process::exit(exit.code().unwrap_or(1)),
+                        Err(err) => {
+                            eprintln!(
+                                "aec-studio: failed to relaunch with WGPU_BACKEND={next_backend}: {err}"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("aec-studio: failed to prepare GPU startup crash-sentinel: {err}");
+            }
+        }
+    }
+
     if launch_args.assistant_window {
         let _ = DETACHED_ENDPOINT.set(launch_args.endpoint);
         let window_attrs = WindowAttributes::default()

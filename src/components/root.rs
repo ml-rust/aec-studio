@@ -33,6 +33,7 @@ use crate::components::sidebar::Sidebar;
 use crate::components::status_bar::StatusBar;
 use crate::components::toolstrip::Toolstrip;
 use crate::components::viewport::Viewport;
+use crate::gpu_sentinel::{GpuFallbackBanner, dismiss_fallback_banner, fallback_banner};
 use crate::shortcuts::{KeyChord, match_shortcut_for_focus};
 use crate::state::{
     AppState, BottomDrawerTab, BrowserTab, DraftRecoveryBanner, InspectorTab, NavigationMode,
@@ -381,6 +382,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         Signal::new(ui)
     });
     let mut popup_drag: Signal<Option<PopupDragState>> = use_context_provider(|| Signal::new(None));
+    let mut gpu_fallback_banner: Signal<Option<GpuFallbackBanner>> = use_signal(fallback_banner);
 
     let (
         active_view,
@@ -479,6 +481,15 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 div { class: "studio-center-col",
                     if let Some(banner) = pending_recovery {
                         DraftRecoveryBannerBar { banner }
+                    }
+                    if let Some(gpu_banner) = gpu_fallback_banner.read().clone() {
+                        GpuFallbackBannerBar {
+                            banner: gpu_banner,
+                            on_dismiss: move |_| {
+                                dismiss_fallback_banner();
+                                gpu_fallback_banner.set(None);
+                            },
+                        }
                     }
                     CenterTabBar {}
                     main { class: "studio-center-main",
@@ -925,6 +936,46 @@ fn DraftRecoveryBannerBar(banner: DraftRecoveryBanner) -> Element {
     }
 }
 
+/// Dismissible banner surfaced when a prior GPU driver crash forced a backend step-down.
+#[component]
+fn GpuFallbackBannerBar(banner: GpuFallbackBanner, on_dismiss: EventHandler<()>) -> Element {
+    let mut state = use_context::<Signal<AppState>>();
+    let log_path_display = banner.log_path.display().to_string();
+    let diag_summary = banner.diagnostic_summary;
+
+    rsx! {
+        div { class: "gpu-fallback-banner",
+            div { class: "gpu-fallback-info",
+                span { class: "pill-badge badge-warning", "GPU FALLBACK" }
+                span { class: "gpu-fallback-label",
+                    "{banner.previous_backend} → {banner.active_backend}"
+                }
+                input {
+                    class: "gpu-fallback-diag-input tabular-nums",
+                    r#type: "text",
+                    readonly: true,
+                    value: "{diag_summary}",
+                    onfocusin: move |_| state.write().set_text_input_focused(true),
+                    onfocusout: move |_| state.write().set_text_input_focused(false),
+                }
+                span {
+                    class: "gpu-fallback-log-path truncate tabular-nums",
+                    title: "{log_path_display}",
+                    "Log: {log_path_display}"
+                }
+            }
+            div { class: "draft-recovery-actions",
+                button {
+                    class: "btn",
+                    r#type: "button",
+                    onclick: move |_| on_dismiss.call(()),
+                    "Dismiss"
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn GlobalShortcutsHost() -> Element {
     let mut state = use_context::<Signal<AppState>>();
@@ -1269,6 +1320,34 @@ mod tests {
     #[test]
     fn draft_recovery_banner_headless_vdom_rebuilds_cleanly() {
         let mut dom = VirtualDom::new(DraftRecoveryBannerHarness);
+        dom.rebuild_in_place();
+    }
+
+    #[component]
+    fn GpuFallbackBannerHarness() -> Element {
+        let Ok(initial_state) = AppState::with_demo_scene() else {
+            return rsx! {};
+        };
+        let _state = use_context_provider(|| Signal::new(initial_state));
+        let banner = crate::gpu_sentinel::GpuFallbackBanner {
+            previous_backend: "vulkan".to_owned(),
+            active_backend: "gl".to_owned(),
+            log_path: std::path::PathBuf::from("/tmp/gpu_startup.log"),
+            diagnostic_summary:
+                "aec-studio | prior gpu crash on vulkan -> stepped down to WGPU_BACKEND=gl"
+                    .to_owned(),
+        };
+        rsx! {
+            super::GpuFallbackBannerBar {
+                banner,
+                on_dismiss: move |_| {},
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_fallback_banner_headless_vdom_rebuilds_cleanly() {
+        let mut dom = VirtualDom::new(GpuFallbackBannerHarness);
         dom.rebuild_in_place();
     }
 }

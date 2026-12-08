@@ -15,6 +15,7 @@ pub mod electrical_detail;
 pub mod error;
 pub mod fonts;
 pub mod gpu_compositor;
+pub mod gpu_sentinel;
 pub mod io;
 pub mod mep_detail;
 pub mod rebar_detail;
@@ -55,7 +56,11 @@ pub use fonts::{
     INTER_MEDIUM_TTF, INTER_REGULAR_TTF, JETBRAINS_MONO_TTF, build_bundled_font_context,
     register_bundled_fonts,
 };
-pub use gpu_compositor::{FrameUniforms, GpuCompositor};
+pub use gpu_compositor::{FrameUniforms, GpuCompositor, InstanceBatch, MeshSlice};
+pub use gpu_sentinel::{
+    GpuFallbackBanner, SentinelAction, dismiss_fallback_banner, fallback_banner,
+    mark_first_frame_rendered, prepare_startup_sentinel,
+};
 pub use io::{
     PavilionDuctSummary, SheetExportFormat, autosave_project_draft, clear_project_draft_wal,
     compile_plan_sheet_bytes, export_boq_csv, export_ifc_file, export_member_rebar_ifc43,
@@ -79,5 +84,6 @@ pub use viewport_bridge::{
     render_cpu_rgba8,
 };
 pub use virtual_table::{
-    VirtualRowBuffer, VirtualSlice, VirtualTableWindow, compute_virtual_slice,
+    ColumnarFilterCache, ColumnarTextIndex, VirtualRowBuffer, VirtualSlice, VirtualTableWindow,
+    compute_virtual_slice,
 };
