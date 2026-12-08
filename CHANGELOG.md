@@ -7,6 +7,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-08
+
+### Added
+
+- `viewport`: add indexed GPU instancing (`MeshSlice`, `InstanceBatch`, `vs_instanced` in `gpu_compositor.rs`), bit-31 `INSTANCE_FLAG_HIDDEN` GPU/CPU culling, `TwoLevelBvh` ray picking, and O(1) `VisibilityMode::AllowList` Isolate / Show All HUD controls with zero geometry re-upload.
+- `gpu`: add zero-`unsafe` pre-window startup Vulkan crash-sentinel (`src/gpu_sentinel.rs`) that steps down `WGPU_BACKEND` (`vulkan -> dx12 -> gl` on Windows, `vulkan -> gl` on Unix) via clean re-exec on stale sentinel and surfaces a dismissible copyable `GpuFallbackBannerBar` + log path.
+- `ui`: add `ColumnarTextIndex` and `ColumnarFilterCache` (`src/virtual_table.rs`, `<5 ms` on 50k rows with `Arc<[usize]>` cache reuse) wired into `CostBoq5DView` and virtualized `ScheduleView`.
+
+### Changed
+
+- `deps`: upgrade workspace engine dependencies to `aecr 0.19` and `ifcr 0.5`.
+
 ## [0.18.0] - 2026-12-08
 
 ### Added
