@@ -7,6 +7,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-08
+
+### Added
+
+- `assistant`: add floating, docked, and detached (`--assistant-window`) AI Assistant drawer (`src/components/assistant.rs`) backed by `aecr-axp` on an isolated `Signal<AssistantUiState>` with 33 ms coalesced token streaming, collapsible tool-trace pills, revision-aware Spatial Diff review cards, drag-to-chat + `@mention` picker, multi-line composer with `Stop` cancel and context budget meter, BYOK `Settings` tab, and 5 one-click AEC `Playbooks`.
+- `markdown`: add pure-Rust block-memoized Markdown renderer (`src/components/markdown.rs`) supporting headings, lists, `tabular-nums` tables, inline styles, and fenced code blocks.
+- `automation`: add opt-in loopback automation server (`--automation` / `AECR_AUTOMATION=1`, `src/automation.rs`) with CSPRNG bearer token, atomic `0600` per-PID + `latest.json` manifests, RAII cleanup guard, and semantic UI tree snapshots.
+- `viewport`: add `ViewCubeHud` horizontal auto-offset when the floating AI Assistant is open so viewport navigation stays unobstructed.
+
+### Changed
+
+- `state`: migrate `AppState` to single-authority `Arc<aecr_axp::BimSessionEngine>` + `Arc<aecr_axp::ActivityBus>` and deduplicate civil site/sewerage summaries onto `aecr-civil 0.18`.
+- `deps`: upgrade workspace engine dependencies to `aecr 0.18` and `aecr-axp 0.18`; remove legacy `ai_client`, `live_mcp`, `ai_panel`, and duplicate `src/axp/` modules.
+
 ## [0.17.0] - 2026-12-07
 
 ### Added
