@@ -4,12 +4,14 @@
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use aecr::coordination::{ClashKind, ClashRecord, ClashStatus, DisciplineTag, LinkedModel};
 use aecr::script::{ScriptNodeKind, ScriptValue};
 use aecr_ai::DiffReviewStatus;
 use aecr_arch::{SlabSpec, WallSpec};
-use aecr_cost::{BoqLineItem, format_minor_units};
+use aecr_cost::{BarBendingSchedule, BoqLineItem, CurrencyCode, format_minor_units};
 use aecr_draw::dossier::BeamDiagramSeries;
 use aecr_draw::{DrawingLayer, SheetPrimitive, TextAlign};
 use aecr_pig::{NodeId, NodeKind, NodePayload, PigGraph, PigNode, VerificationState};
@@ -35,24 +37,31 @@ use crate::state::{
     resolve_active_plan_level,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
-use crate::virtual_table::{VirtualRowBuffer, VirtualTableWindow, compute_virtual_slice};
+use crate::virtual_table::{
+    ColumnarFilterCache, ColumnarTextIndex, VirtualTableWindow, compute_virtual_slice,
+};
 
 const BOQ_ROW_HEIGHT_PX: f64 = 32.0;
 const BOQ_VIEWPORT_HEIGHT_PX: f64 = 384.0;
 const BOQ_OVERSCAN_ROWS: usize = 6;
+const SCHEDULE_ROW_HEIGHT_PX: f64 = 34.0;
+const SCHEDULE_VIEWPORT_HEIGHT_PX: f64 = 544.0;
 
-struct BoqSearchRow {
-    line: BoqLineItem,
-    search_key: String,
+struct BoqDataset {
+    revision: u64,
+    total_label: String,
+    line_count: usize,
+    region_code: String,
+    currency_code: String,
+    lines: Vec<BoqLineItem>,
+    currency: Option<CurrencyCode>,
+    bbs: Option<BarBendingSchedule>,
+    index: ColumnarTextIndex,
 }
 
-impl BoqSearchRow {
-    fn new(line: BoqLineItem) -> Self {
-        let search_key = format!(
-            "{} {} {}",
-            line.section_label, line.rate_code, line.description
-        );
-        Self { line, search_key }
+impl PartialEq for BoqDataset {
+    fn eq(&self, other: &Self) -> bool {
+        self.revision == other.revision
     }
 }
 
@@ -2940,8 +2949,83 @@ pub fn CostBoq5DView() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let mut search_query = use_signal(String::new);
     let mut scroll_top_px = use_signal(|| 0.0_f64);
+    let boq_rev_seq = use_hook(|| Arc::new(AtomicU64::new(0)));
+    let boq_filter_cache = use_hook(|| Arc::new(Mutex::new(ColumnarFilterCache::new())));
 
-    let (boq, bbs, variation_delta_label, pending_groups) = {
+    let boq_key = use_memo(move || {
+        let app = state.read();
+        let meta = app.boq.as_ref().map(|doc| {
+            (
+                doc.lines.len(),
+                doc.total_minor,
+                doc.region.as_str().to_owned(),
+                doc.currency.0.clone(),
+            )
+        });
+        (app.geometry_revision, meta)
+    });
+
+    let boq_rev_seq_clone = Arc::clone(&boq_rev_seq);
+    let boq_dataset = use_memo(move || -> Arc<BoqDataset> {
+        let _key = boq_key.read();
+        let revision = boq_rev_seq_clone.fetch_add(1, Ordering::Relaxed) + 1;
+        let app = state.peek();
+        let bbs = compile_pavilion_bbs(&app).ok();
+        let (total_label, line_count, region_code, currency_code, lines, currency) = match &app.boq
+        {
+            Some(doc) => (
+                format!(
+                    "{} {}",
+                    doc.currency.0,
+                    format_with_commas(&doc.total_formatted())
+                ),
+                doc.lines.len(),
+                doc.region.as_str().to_owned(),
+                doc.currency.0.clone(),
+                doc.lines.clone(),
+                Some(doc.currency.clone()),
+            ),
+            None => (
+                "0.00".to_owned(),
+                0,
+                "ISO".to_owned(),
+                "USD".to_owned(),
+                Vec::new(),
+                None,
+            ),
+        };
+        let mut index = ColumnarTextIndex::with_capacity(lines.len(), lines.len() * 48);
+        for line in &lines {
+            index.push_row_fields([
+                line.section_label.as_str(),
+                line.rate_code.as_str(),
+                line.description.as_str(),
+            ]);
+        }
+        Arc::new(BoqDataset {
+            revision,
+            total_label,
+            line_count,
+            region_code,
+            currency_code,
+            lines,
+            currency,
+            bbs,
+            index,
+        })
+    });
+
+    let boq_cache_clone = Arc::clone(&boq_filter_cache);
+    let filtered_indices = use_memo(move || -> Arc<[usize]> {
+        let ds = Arc::clone(&*boq_dataset.read());
+        let query = search_query.read();
+        match boq_cache_clone.lock() {
+            Ok(mut cache) => cache.filter(&ds.index, ds.revision, &query),
+            Err(_) => Arc::from([]),
+        }
+    });
+
+    let (variation_delta_label, pending_groups) = {
         let app = state.read();
         let pending = app
             .diff_session
@@ -2965,41 +3049,20 @@ pub fn CostBoq5DView() -> Element {
                 },
             )
             .unwrap_or_else(|| "0.00".to_owned());
-        (
-            app.boq.clone(),
-            compile_pavilion_bbs(&app).ok(),
-            delta_label,
-            pending,
-        )
+        (delta_label, pending)
     };
 
-    let (total_label, line_count, region_code, currency_code, lines, currency) = match boq {
-        Some(doc) => (
-            format!(
-                "{} {}",
-                doc.currency.0,
-                format_with_commas(&doc.total_formatted())
-            ),
-            doc.lines.len(),
-            doc.region.as_str().to_owned(),
-            doc.currency.0.clone(),
-            doc.lines,
-            Some(doc.currency),
-        ),
-        None => (
-            "0.00".to_owned(),
-            0,
-            "ISO".to_owned(),
-            "USD".to_owned(),
-            Vec::new(),
-            None,
-        ),
-    };
+    let ds = Arc::clone(&*boq_dataset.read());
+    let total_label = ds.total_label.as_str();
+    let line_count = ds.line_count;
+    let region_code = ds.region_code.as_str();
+    let currency_code = ds.currency_code.as_str();
+    let currency = ds.currency.clone();
+    let bbs = ds.bbs.as_ref();
 
     let query = search_query.read().clone();
-    let row_buffer = VirtualRowBuffer::new(lines.into_iter().map(BoqSearchRow::new).collect());
-    let filtered_indices = row_buffer.filter_indices(&query, |row| &row.search_key);
-    let filtered_count = filtered_indices.len();
+    let matched_indices = filtered_indices.read().clone();
+    let filtered_count = matched_indices.len();
     let total_height_px = (filtered_count as f64) * BOQ_ROW_HEIGHT_PX;
     let max_scroll_px = (total_height_px - BOQ_VIEWPORT_HEIGHT_PX).max(0.0);
     let current_scroll_px = (*scroll_top_px.read()).clamp(0.0, max_scroll_px);
@@ -3011,12 +3074,9 @@ pub fn CostBoq5DView() -> Element {
         overscan_rows: BOQ_OVERSCAN_ROWS,
     };
     let slice = compute_virtual_slice(&window);
-    let visible_rows: Vec<BoqLineItem> = filtered_indices
+    let visible_slice = matched_indices
         .get(slice.start_row..slice.end_row)
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|&idx| row_buffer.rows().get(idx).map(|r| r.line.clone()))
-        .collect();
+        .unwrap_or(&[]);
     let boq_count_badge = if query.trim().is_empty() {
         format!("{line_count} items")
     } else {
@@ -3180,34 +3240,36 @@ pub fn CostBoq5DView() -> Element {
                                             }
                                         }
                                     }
-                                    for line in visible_rows {
-                                        {
-                                            let amount = format_with_commas(&format_minor_units(
-                                                line.amount_minor,
-                                                &cur,
-                                            ));
-                                            let unit_rate = if line.net_qty.abs() > 1e-9 {
-                                                (line.amount_minor as f64 / 100.0) / line.net_qty
-                                            } else {
-                                                0.0
-                                            };
-                                            let rate_str =
-                                                format_with_commas(&format!("{unit_rate:.2}"));
-                                            let qty_str = if line.rate_code == "ISO-REBAR-HY" {
-                                                format_with_commas(&format!("{:.3}", line.net_qty))
-                                            } else {
-                                                format_with_commas(&format!("{:.2}", line.net_qty))
-                                            };
-                                            rsx! {
-                                                tr { key: "{line.item_no}", class: "boq-virtual-row",
-                                                    td { class: "tabular-nums", "{line.item_no}" }
-                                                    td { class: "field-label", "{line.section_label}" }
-                                                    td { class: "field-value-mono", "{line.rate_code}" }
-                                                    td { "{line.description}" }
-                                                    td { class: "num-col tabular-nums", "{qty_str}" }
-                                                    td { "{line.unit:?}" }
-                                                    td { class: "num-col tabular-nums", "{rate_str}" }
-                                                    td { class: "num-col tabular-nums", "{amount}" }
+                                    for &row_idx in visible_slice {
+                                        if let Some(line) = ds.lines.get(row_idx) {
+                                            {
+                                                let amount = format_with_commas(&format_minor_units(
+                                                    line.amount_minor,
+                                                    &cur,
+                                                ));
+                                                let unit_rate = if line.net_qty.abs() > 1e-9 {
+                                                    (line.amount_minor as f64 / 100.0) / line.net_qty
+                                                } else {
+                                                    0.0
+                                                };
+                                                let rate_str =
+                                                    format_with_commas(&format!("{unit_rate:.2}"));
+                                                let qty_str = if line.rate_code == "ISO-REBAR-HY" {
+                                                    format_with_commas(&format!("{:.3}", line.net_qty))
+                                                } else {
+                                                    format_with_commas(&format!("{:.2}", line.net_qty))
+                                                };
+                                                rsx! {
+                                                    tr { key: "{line.item_no}", class: "boq-virtual-row",
+                                                        td { class: "tabular-nums", "{line.item_no}" }
+                                                        td { class: "field-label", "{line.section_label}" }
+                                                        td { class: "field-value-mono", "{line.rate_code}" }
+                                                        td { "{line.description}" }
+                                                        td { class: "num-col tabular-nums", "{qty_str}" }
+                                                        td { "{line.unit:?}" }
+                                                        td { class: "num-col tabular-nums", "{rate_str}" }
+                                                        td { class: "num-col tabular-nums", "{amount}" }
+                                                    }
                                                 }
                                             }
                                         }
@@ -3232,7 +3294,7 @@ pub fn CostBoq5DView() -> Element {
             div { class: "studio-card table-card",
                 div { class: "card-header",
                     span { class: "card-title", "BS 8666:2020 Bar Bending Schedule" }
-                    if let Some(ref schedule) = bbs {
+                    if let Some(schedule) = bbs {
                         {
                             let mass_str =
                                 format_with_commas(&format!("{:.1}", schedule.total_mass_kg));
@@ -3275,7 +3337,7 @@ pub fn CostBoq5DView() -> Element {
                                         }
                                     }
                                     tbody {
-                                        for line in schedule.lines {
+                                        for line in &schedule.lines {
                                             {
                                                 let (dim_a, dim_b) = bbs_shape_dims(
                                                     &line.shape_code,
@@ -4825,7 +4887,19 @@ struct ScheduleRow {
     depth_mm: Option<i64>,
     length_m: f64,
     short_hash: String,
-    selected: bool,
+}
+
+struct ScheduleDataset {
+    revision: u64,
+    rows: Vec<ScheduleRow>,
+    structural_count: usize,
+    index: ColumnarTextIndex,
+}
+
+impl PartialEq for ScheduleDataset {
+    fn eq(&self, other: &Self) -> bool {
+        self.revision == other.revision
+    }
 }
 
 fn collect_schedule_rows(app: &AppState) -> Vec<ScheduleRow> {
@@ -4927,7 +5001,6 @@ fn collect_schedule_rows(app: &AppState) -> Vec<ScheduleRow> {
             depth_mm,
             length_m,
             short_hash,
-            selected: app.selected.contains(&node.id),
         });
     }
     rows
@@ -4939,11 +5012,57 @@ pub fn ScheduleView() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mut filter_query = use_signal(String::new);
+    let mut scroll_top_px = use_signal(|| 0.0_f64);
     let mut focused_cell: Signal<Option<(NodeId, ScheduleField)>> = use_signal(|| None);
+    let sched_rev_seq = use_hook(|| Arc::new(AtomicU64::new(0)));
+    let sched_filter_cache = use_hook(|| Arc::new(Mutex::new(ColumnarFilterCache::new())));
 
-    let (rows, rev, root_hash_short, can_undo, can_redo) = {
+    let sched_key = use_memo(move || {
         let app = state.read();
+        (
+            app.geometry_revision,
+            app.bus.graph().revision().get(),
+            app.bus.graph().root_hash(),
+        )
+    });
+
+    let sched_rev_seq_clone = Arc::clone(&sched_rev_seq);
+    let sched_dataset = use_memo(move || -> Arc<ScheduleDataset> {
+        let _key = sched_key.read();
+        let revision = sched_rev_seq_clone.fetch_add(1, Ordering::Relaxed) + 1;
+        let app = state.peek();
         let rows = collect_schedule_rows(&app);
+        let structural_count = rows
+            .iter()
+            .filter(|r| matches!(r.category, "Beam" | "Column" | "Wall"))
+            .count();
+        let mut index = ColumnarTextIndex::with_capacity(rows.len(), rows.len() * 48);
+        let mut id_buf = String::with_capacity(16);
+        for row in &rows {
+            id_buf.clear();
+            let _ = write!(id_buf, "{}", row.id.get());
+            index.push_row_fields([row.name.as_str(), row.category, row.level, id_buf.as_str()]);
+        }
+        Arc::new(ScheduleDataset {
+            revision,
+            rows,
+            structural_count,
+            index,
+        })
+    });
+
+    let sched_cache_clone = Arc::clone(&sched_filter_cache);
+    let filtered_indices = use_memo(move || -> Arc<[usize]> {
+        let ds = Arc::clone(&*sched_dataset.read());
+        let query = filter_query.read();
+        match sched_cache_clone.lock() {
+            Ok(mut cache) => cache.filter(&ds.index, ds.revision, &query),
+            Err(_) => Arc::from([]),
+        }
+    });
+
+    let (rev, root_hash_short, can_undo, can_redo, selected_nodes) = {
+        let app = state.read();
         let rev = app.bus.graph().revision().get();
         let root_hash_short: String = app
             .bus
@@ -4954,35 +5073,35 @@ pub fn ScheduleView() -> Element {
             .take(12)
             .collect();
         (
-            rows,
             rev,
             root_hash_short,
             app.bus.can_undo(),
             app.bus.can_redo(),
+            app.selected.clone(),
         )
     };
 
+    let ds = Arc::clone(&*sched_dataset.read());
+    let total_count = ds.rows.len();
+    let structural_count = ds.structural_count;
     let query = filter_query.read().clone();
-    let needle = query.trim().to_ascii_lowercase();
-    let total_count = rows.len();
-    let structural_count = rows
-        .iter()
-        .filter(|r| matches!(r.category, "Beam" | "Column" | "Wall"))
-        .count();
-    let filtered_rows: Vec<ScheduleRow> = if needle.is_empty() {
-        rows
-    } else {
-        rows.into_iter()
-            .filter(|r| {
-                r.name.to_ascii_lowercase().contains(&needle)
-                    || r.category.to_ascii_lowercase().contains(&needle)
-                    || r.level.to_ascii_lowercase().contains(&needle)
-                    || r.id.get().to_string().contains(&needle)
-            })
-            .collect()
+    let matched_indices = filtered_indices.read().clone();
+    let shown_count = matched_indices.len();
+    let total_height_px = (shown_count as f64) * SCHEDULE_ROW_HEIGHT_PX;
+    let max_scroll_px = (total_height_px - SCHEDULE_VIEWPORT_HEIGHT_PX).max(0.0);
+    let current_scroll_px = (*scroll_top_px.read()).clamp(0.0, max_scroll_px);
+    let window = VirtualTableWindow {
+        total_rows: shown_count,
+        scroll_top_px: current_scroll_px,
+        viewport_height_px: SCHEDULE_VIEWPORT_HEIGHT_PX,
+        row_height_px: SCHEDULE_ROW_HEIGHT_PX,
+        overscan_rows: BOQ_OVERSCAN_ROWS,
     };
-    let shown_count = filtered_rows.len();
-    let count_badge = if needle.is_empty() {
+    let slice = compute_virtual_slice(&window);
+    let visible_slice = matched_indices
+        .get(slice.start_row..slice.end_row)
+        .unwrap_or(&[]);
+    let count_badge = if query.trim().is_empty() {
         format!("{total_count} elements")
     } else {
         format!("{shown_count} / {total_count} elements")
@@ -5073,6 +5192,7 @@ pub fn ScheduleView() -> Element {
                                 onfocusout: move |_| state.write().set_text_input_focused(false),
                                 oninput: move |evt| {
                                     filter_query.set(evt.value());
+                                    scroll_top_px.set(0.0);
                                 },
                             }
                             if query.is_empty() {
@@ -5082,14 +5202,31 @@ pub fn ScheduleView() -> Element {
                         if !query.is_empty() {
                             button {
                                 class: "btn boq-clear-btn",
-                                onclick: move |_| filter_query.set(String::new()),
+                                onclick: move |_| {
+                                    filter_query.set(String::new());
+                                    scroll_top_px.set(0.0);
+                                },
                                 "Clear"
                             }
                         }
                         span { class: "pill-badge badge-muted tabular-nums", "{count_badge}" }
                     }
                 }
-                div { class: "card-scroll",
+                div {
+                    class: "card-scroll",
+                    onwheel: move |evt| {
+                        if max_scroll_px <= 0.0 {
+                            return;
+                        }
+                        let delta_y = evt.delta().strip_units().y;
+                        let step = if delta_y.abs() < 4.0 {
+                            delta_y * SCHEDULE_ROW_HEIGHT_PX
+                        } else {
+                            delta_y
+                        };
+                        let next = (*scroll_top_px.read() + step).clamp(0.0, max_scroll_px);
+                        scroll_top_px.set(next);
+                    },
                     table { class: "studio-table schedule-table",
                         thead {
                             tr {
@@ -5104,10 +5241,23 @@ pub fn ScheduleView() -> Element {
                             }
                         }
                         tbody {
-                            for row in filtered_rows.into_iter().take(48) {
-                                {
-                                    let nid = row.id;
-                                    let row_cls = if row.selected { "schedule-row-selected" } else { "" };
+                            if slice.top_spacer_px > 0.0 {
+                                tr { class: "virtual-spacer-row",
+                                    td {
+                                        colspan: "8",
+                                        style: "height: {slice.top_spacer_px:.1}px; padding: 0; border: none;",
+                                    }
+                                }
+                            }
+                            for &row_idx in visible_slice {
+                                if let Some(row) = ds.rows.get(row_idx) {
+                                    {
+                                        let nid = row.id;
+                                        let row_cls = if selected_nodes.contains(&nid) {
+                                            "schedule-row-selected"
+                                        } else {
+                                            ""
+                                        };
                                     let width_str = row.width_mm.map(|v| v.to_string()).unwrap_or_else(|| "-".to_owned());
                                     let depth_str = row.depth_mm.map(|v| v.to_string()).unwrap_or_else(|| "-".to_owned());
                                     let has_width = row.width_mm.is_some();
@@ -5236,6 +5386,15 @@ pub fn ScheduleView() -> Element {
                                             td { class: "num-col tabular-nums", "{row.length_m:.2}" }
                                             td { class: "merkle-hash tabular-nums", "{row.short_hash}" }
                                         }
+                                    }
+                                    }
+                                }
+                            }
+                            if slice.bottom_spacer_px > 0.0 {
+                                tr { class: "virtual-spacer-row",
+                                    td {
+                                        colspan: "8",
+                                        style: "height: {slice.bottom_spacer_px:.1}px; padding: 0; border: none;",
                                     }
                                 }
                             }
