@@ -7,6 +7,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-09
+
+### Added
+
+- `family-studio`: add `StudioView::FamilyStudio` in-app 2D constraint sketcher (`H`/`V`/`Coincident`/`Parallel`/`Perp`/`Dist`/`Angle`, live DOF badge, `Extrude`/`Revolve`/`Sweep`/`Loft`/`VoidCut` form ops, Tarjan SCC Formula Matrix, `Place in 3D`, and `.aecrf` package export).
+- `authoring`: add interactive curtain-wall bay split/merge/mullion/door actions (`edit_curtain_wall_demo`, `curtain-split`), roof skylight hosting (`add_roof_skylight`, `skylight`), civil pad cut/fill balancing (`balance_civil_grading_pad`, `grade-pad`), and ASCII DXF 3D contour-to-TIN import (`import_dxf_contours_tin`).
+- `multi-window`: generalize multi-process loopback AXP detached windows to support `--plan-window` (`DetachedPlanRoot`) and `--schedule-window` (`DetachedScheduleRoot`) alongside `--assistant-window` without duplicating 3D GPU VRAM.
+
+### Changed
+
+- `deps`: upgrade workspace engine dependencies to `aecr 0.26`.
+
 ## [0.25.0] - 2026-12-09
 
 ### Added
