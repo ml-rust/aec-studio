@@ -34,6 +34,7 @@ move <dx,dy,dz> | copy <dx,dy,dz> | rotate <px,py> <deg> | array <dx,dy,dz> <cou
 pin | unpin | measure <x0,y0,z0> <x1,y1,z1> | snap <x,y,z> | \
 families | place <family_id> <type_id> <x,y,z> | publish-set <dir> | \
 borrow | release | promote <shared|published> [waiver] | sync-url <url> | \
+branch-create <name> | branch-switch <name> | branch-merge <name> | bcf-url <url> <project_id> | \
 ai-tools | mcp-tools | ai-failing | ai-boq | ai-endpoint <url> [model] | ai <json> | \
 save <path> | open <path> | export-ifc <path> | export-ifc-rebar <path> | import-ifc <path> | \
 export-svg <path> | export-pdf <path> | export-dxf <path> | export-boq <path> | \
@@ -172,6 +173,19 @@ pub enum ParsedCommand {
     },
     /// Configure the remote `aecr-sync` HTTP synchronization server base URL.
     SyncUrl(String),
+    /// Create a new named collaboration branch forked from the active branch.
+    BranchCreate(String),
+    /// Switch the active collaboration branch to an existing named branch.
+    BranchSwitch(String),
+    /// Three-way Merkle merge an existing named branch into the active branch.
+    BranchMerge(String),
+    /// Configure the BCF 3.0 REST server base URL and project identifier.
+    BcfUrl {
+        /// BCF 3.0 REST server base URL.
+        url: String,
+        /// BCF 3.0 project identifier.
+        project_id: String,
+    },
     /// List canonical Sovereign AI MCP tool names.
     AiTools,
     /// List live open-session Studio MCP tools (session controls + canonical `aecr-ai` tools).
@@ -396,6 +410,25 @@ pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
         "sync-url" => {
             let [url] = expect_args(verb, args)?;
             Ok(ParsedCommand::SyncUrl(url.to_owned()))
+        }
+        "branch-create" => {
+            let [name] = expect_args(verb, args)?;
+            Ok(ParsedCommand::BranchCreate(name.to_owned()))
+        }
+        "branch-switch" => {
+            let [name] = expect_args(verb, args)?;
+            Ok(ParsedCommand::BranchSwitch(name.to_owned()))
+        }
+        "branch-merge" => {
+            let [name] = expect_args(verb, args)?;
+            Ok(ParsedCommand::BranchMerge(name.to_owned()))
+        }
+        "bcf-url" => {
+            let [url, project_id] = expect_args(verb, args)?;
+            Ok(ParsedCommand::BcfUrl {
+                url: url.to_owned(),
+                project_id: project_id.to_owned(),
+            })
         }
         "ai-tools" => {
             expect_args::<0>(verb, args)?;
@@ -873,6 +906,12 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
         ParsedCommand::SyncUrl(url) => {
             let normalized = state.cde.set_sync_url(&url)?;
             format!("Sync server URL: {normalized}")
+        }
+        ParsedCommand::BranchCreate(name) => state.create_named_branch(&name)?,
+        ParsedCommand::BranchSwitch(name) => state.switch_branch(&name)?,
+        ParsedCommand::BranchMerge(name) => state.merge_branch_three_way(&name)?,
+        ParsedCommand::BcfUrl { url, project_id } => {
+            state.configure_bcf_server(&url, &project_id)?
         }
         ParsedCommand::AiTools => {
             let tools = list_mcp_tools();
@@ -1692,6 +1731,45 @@ mod tests {
         assert!(state.active_project_path.is_none());
         assert!(!state.project_dirty);
         assert_eq!(state.display_units, "mm");
+        Ok(())
+    }
+
+    #[test]
+    fn collaboration_branch_and_bcf_commands_parse_and_execute() -> Result<(), AppError> {
+        assert_eq!(
+            parse_command_line("branch-create feat-core")?,
+            ParsedCommand::BranchCreate("feat-core".to_owned())
+        );
+        assert_eq!(
+            parse_command_line("branch-switch feat-core")?,
+            ParsedCommand::BranchSwitch("feat-core".to_owned())
+        );
+        assert_eq!(
+            parse_command_line("branch-merge feat-core")?,
+            ParsedCommand::BranchMerge("feat-core".to_owned())
+        );
+        assert_eq!(
+            parse_command_line("bcf-url http://127.0.0.1:4050/ proj-meridian")?,
+            ParsedCommand::BcfUrl {
+                url: "http://127.0.0.1:4050/".to_owned(),
+                project_id: "proj-meridian".to_owned(),
+            }
+        );
+
+        let mut state = AppState::new_blank_project()?;
+        let create_msg = execute_command_line(&mut state, "branch-create feat-core")?;
+        assert!(create_msg.contains("feat-core"));
+        assert!(state.branches.contains(&"feat-core".to_owned()));
+
+        let switch_msg = execute_command_line(&mut state, "branch-switch feat-core")?;
+        assert!(switch_msg.contains("feat-core"));
+        assert_eq!(state.active_branch, "feat-core");
+
+        let bcf_msg =
+            execute_command_line(&mut state, "bcf-url http://127.0.0.1:4050/ proj-meridian")?;
+        assert!(bcf_msg.contains("proj-meridian"));
+        assert_eq!(state.bcf_server_url, "http://127.0.0.1:4050");
+        assert_eq!(state.bcf_project_id, "proj-meridian");
         Ok(())
     }
 }

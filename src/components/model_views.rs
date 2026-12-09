@@ -15,7 +15,7 @@ use aecr_cost::{BarBendingSchedule, BoqLineItem, CurrencyCode, format_minor_unit
 use aecr_draw::dossier::BeamDiagramSeries;
 use aecr_draw::{DrawingLayer, OpeningScheduleCategory, SheetPrimitive, TextAlign};
 use aecr_pig::{NodeId, NodeKind, NodePayload, PigGraph, PigNode, VerificationState};
-use aecr_sync::CdeState;
+use aecr_sync::{CdeState, ConflictKind};
 use aecr_view::OrbitCamera;
 use dioxus_native::prelude::*;
 use serde::Deserialize as _;
@@ -3996,7 +3996,7 @@ pub fn SyncCdeView() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
 
-    let (cde_state, gate_decision, workset_rows, borrow_queue, conflicts) = {
+    let (cde_state, gate_decision, workset_rows, borrow_queue, conflicts, active_branch) = {
         let app = state.read();
         let st = app.cde.state();
         let decision = match st {
@@ -4023,7 +4023,8 @@ pub fn SyncCdeView() -> Element {
             .collect();
         let queue = app.workset_registry.pending_requests().to_vec();
         let conflicts = app.merge_conflicts.clone();
-        (st, decision, ws_rows, queue, conflicts)
+        let active_branch = app.active_branch.clone();
+        (st, decision, ws_rows, queue, conflicts, active_branch)
     };
 
     let stages = [
@@ -4070,6 +4071,9 @@ pub fn SyncCdeView() -> Element {
                     span { class: "view-subtitle tabular-nums",
                         "Container lifecycle gates, {leased_count} active workset lease(s), {queue_count} borrow request(s), {active_conflict_count} active merge conflict(s)"
                     }
+                }
+                span { class: "pill-badge badge-accent tabular-nums",
+                    "Branch: {active_branch}"
                 }
             }
 
@@ -4196,6 +4200,7 @@ pub fn SyncCdeView() -> Element {
                                         let req_actor = req.requester.clone();
                                         let req_node = req.node_id;
                                         let req_name = req.requester.as_str().to_owned();
+                                        let req_id = format!("{req_name}:{}", req_node.get());
                                         rsx! {
                                             div {
                                                 key: "bq-{req_node.get()}-{req_name}",
@@ -4206,19 +4211,36 @@ pub fn SyncCdeView() -> Element {
                                                     }
                                                     span { class: "borrow-queue-reason", "{req.reason}" }
                                                 }
-                                                button {
-                                                    class: "btn btn-active workset-btn",
-                                                    onclick: move |_| {
-                                                        let mut app = state.write();
-                                                        if let Err(err) = app.grant_workset_borrow(
-                                                            &req_actor,
-                                                            req_node,
-                                                        ) {
-                                                            app.status_message =
-                                                                format!("Grant error: {err}");
-                                                        }
-                                                    },
-                                                    "Grant"
+                                                div { class: "borrow-queue-actions",
+                                                    button {
+                                                        class: "btn btn-active workset-btn",
+                                                        onclick: move |_| {
+                                                            let mut app = state.write();
+                                                            if let Err(err) = app.grant_workset_borrow(
+                                                                &req_actor,
+                                                                req_node,
+                                                            ) {
+                                                                app.status_message =
+                                                                    format!("Grant error: {err}");
+                                                            }
+                                                            sync_bridge(&bridge.read(), &app);
+                                                        },
+                                                        "Grant"
+                                                    }
+                                                    button {
+                                                        class: "btn workset-btn workset-btn-danger",
+                                                        onclick: move |_| {
+                                                            let mut app = state.write();
+                                                            if let Err(err) =
+                                                                app.deny_borrow_request(&req_id)
+                                                            {
+                                                                app.status_message =
+                                                                    format!("Deny error: {err}");
+                                                            }
+                                                            sync_bridge(&bridge.read(), &app);
+                                                        },
+                                                        "Deny"
+                                                    }
                                                 }
                                             }
                                         }
@@ -4272,6 +4294,10 @@ pub fn SyncCdeView() -> Element {
                                         .take(10)
                                         .collect::<String>();
                                     let resolved = conflict.resolved;
+                                    let is_ri = matches!(
+                                        conflict.entry.kind,
+                                        ConflictKind::ReferentialIntegrity { .. }
+                                    );
                                     rsx! {
                                         div {
                                             key: "mc-{cid.get()}",
@@ -4283,15 +4309,22 @@ pub fn SyncCdeView() -> Element {
                                                     }
                                                     span { class: "workset-meta", "{conflict.parameter_label}" }
                                                 }
-                                                if let Some(res) = resolved {
-                                                    span { class: "pill-badge badge-success",
-                                                        match res {
-                                                            ConflictResolution::KeepLocal => "KEPT LOCAL",
-                                                            ConflictResolution::AcceptRemote => "ACCEPTED REMOTE",
+                                                div { class: "merge-conflict-badges",
+                                                    if is_ri {
+                                                        span { class: "pill-badge badge-warning",
+                                                            "ReferentialIntegrity"
                                                         }
                                                     }
-                                                } else {
-                                                    span { class: "pill-badge badge-danger", "UNRESOLVED" }
+                                                    if let Some(res) = resolved {
+                                                        span { class: "pill-badge badge-success",
+                                                            match res {
+                                                                ConflictResolution::KeepLocal => "KEPT LOCAL",
+                                                                ConflictResolution::AcceptRemote => "ACCEPTED REMOTE",
+                                                            }
+                                                        }
+                                                    } else {
+                                                        span { class: "pill-badge badge-danger", "UNRESOLVED" }
+                                                    }
                                                 }
                                             }
                                             div { class: "merge-diff-grid",

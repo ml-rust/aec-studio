@@ -4963,6 +4963,14 @@
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  flex: 1;
+}
+
+.borrow-queue-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .borrow-queue-title {
@@ -4992,6 +5000,51 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
+}
+
+.merge-conflict-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.viewport-peer-cursors {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 18;
+}
+
+.peer-cursor-pin {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transform: translate(-5px, -5px);
+  pointer-events: none;
+}
+
+.peer-cursor-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  background-color: var(--peer-color, #10b981);
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  flex-shrink: 0;
+}
+
+.peer-cursor-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background-color: var(--peer-color, #10b981);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
 }
 
 .merge-conflict-title-col {

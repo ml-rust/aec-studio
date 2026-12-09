@@ -748,7 +748,10 @@ fn render_discipline_browser(
 
 fn non_ok_badge(state: OverlayState) -> Option<(&'static str, &'static str)> {
     match state {
-        OverlayState::Unchanged | OverlayState::Selected => None,
+        OverlayState::Unchanged
+        | OverlayState::Selected
+        | OverlayState::BorrowedBySelf
+        | OverlayState::BorrowedByPeer => None,
         OverlayState::Added => Some(("badge-success", "ADD")),
         OverlayState::Modified => Some(("badge-warning", "MOD")),
         OverlayState::Deleted => Some(("badge-danger", "DEL")),

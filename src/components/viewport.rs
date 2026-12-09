@@ -24,7 +24,7 @@ use crate::thermal_detail::meridian_thermal_envelope;
 use crate::units::{DisplayUnitSystem, format_length_si};
 use crate::viewport_bridge::{
     AecrViewportWidget, SharedViewportBridge, bridge_size, hit_test_section_handle,
-    project_section_handles, sync_bridge,
+    project_peer_cursors, project_section_handles, sync_bridge,
 };
 
 /// Normalized trackpad or mouse-wheel gesture intent derived from a raw [`WheelDelta`].
@@ -153,6 +153,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         theme,
         viewport_size,
         drop_zone_active,
+        peer_presences,
     ) = {
         let app = state.read();
         (
@@ -179,6 +180,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
             app.theme,
             cam_state.viewport_size,
             app.drop_zone_active,
+            app.peer_presences.clone(),
         )
     };
 
@@ -278,6 +280,12 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
 
     let section_handles = if !compact && section_enabled {
         project_section_handles(&camera, &section_box, vp_wf, vp_hf)
+    } else {
+        Vec::new()
+    };
+
+    let peer_cursors = if !compact && !peer_presences.is_empty() {
+        project_peer_cursors(&camera, &peer_presences, vp_wf, vp_hf)
     } else {
         Vec::new()
     };
@@ -909,6 +917,33 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                                             class: "section-handle-pill tabular-nums",
                                             style: "{style}",
                                             "{hnd.label}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Live remote collaborator 3D cursor pins (rendered only when peers are present)
+                if !peer_cursors.is_empty() {
+                    div { class: "viewport-peer-cursors",
+                        for pin in &peer_cursors {
+                            if pin.visible {
+                                {
+                                    let [r, g, b, _] = pin.color_rgba;
+                                    let style = format!(
+                                        "left: {:.2}%; top: {:.2}%; --peer-color: rgb({r}, {g}, {b});",
+                                        (pin.x_px / vp_wf) * 100.0,
+                                        (pin.y_px / vp_hf) * 100.0
+                                    );
+                                    rsx! {
+                                        div {
+                                            key: "peer-{pin.actor_id.as_str()}",
+                                            class: "peer-cursor-pin",
+                                            style: "{style}",
+                                            span { class: "peer-cursor-dot" }
+                                            span { class: "peer-cursor-badge", "{pin.display_name}" }
                                         }
                                     }
                                 }

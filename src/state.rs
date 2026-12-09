@@ -48,7 +48,8 @@ use aecr_pig::{
     copy_nodes, move_nodes, rotate_nodes,
 };
 use aecr_sync::{
-    CdeState, ConflictEntry, SyncApplyOutcome, WorksetRegistry, apply_delta, export_delta,
+    CdeState, ConflictEntry, ConflictKind, PresenceFrame, SyncApplyOutcome, SyncEvent,
+    WorksetRegistry, apply_delta, export_delta, merge_three_way,
 };
 use aecr_view::{
     LightingConfig, LocalTriangle, MeshProto, MeshProtoId, OrbitCamera, OverlayState, PickHit,
@@ -1236,6 +1237,20 @@ pub struct AppState {
     pub workset_descriptors: Vec<WorksetDescriptor>,
     /// Active and resolved deterministic branch merge conflicts detected via `aecr_sync::apply_delta`.
     pub merge_conflicts: Vec<WorksharingConflict>,
+    /// Live ephemeral peer presence frames keyed by remote [`ActorId`].
+    pub peer_presences: BTreeMap<ActorId, PresenceFrame>,
+    /// Currently active collaboration branch name (default `"main"`).
+    pub active_branch: String,
+    /// Known collaboration branch names in creation order (default `["main"]`).
+    pub branches: Vec<String>,
+    /// Stored `(base_bus, tip_bus)` CommandBus pairs keyed by branch name for 3-way Merkle merges.
+    branch_buses: BTreeMap<String, (CommandBus, CommandBus)>,
+    /// Count of offline sync outbox entries pending push to the remote server.
+    pub outbox_pending_count: usize,
+    /// Configured BCF 3.0 REST server base URL (empty when unconfigured).
+    pub bcf_server_url: String,
+    /// Configured BCF 3.0 REST project identifier (empty when unconfigured).
+    pub bcf_project_id: String,
     /// Federated multi-discipline linked models transformed into host project coordinates.
     pub linked_models: Vec<LinkedModel>,
     /// Stateful 3D clash detection and revision-reconciliation session.
@@ -2001,6 +2016,13 @@ impl AppState {
             workset_registry: WorksetRegistry::new(),
             workset_descriptors: Vec::new(),
             merge_conflicts: Vec::new(),
+            peer_presences: BTreeMap::new(),
+            active_branch: "main".to_owned(),
+            branches: vec!["main".to_owned()],
+            branch_buses: BTreeMap::new(),
+            outbox_pending_count: 0,
+            bcf_server_url: String::new(),
+            bcf_project_id: String::new(),
             linked_models: Vec::new(),
             clash_session: ClashSession::new(),
             selected_clash_id: None,
@@ -2282,7 +2304,9 @@ impl AppState {
                 actor.as_str()
             );
             self.status_message.clone_from(&msg);
+            self.recompute_overlay_states();
             self.overlay_revision = self.overlay_revision.saturating_add(1);
+            self.scene_revision = self.scene_revision.saturating_add(1);
             return Ok(msg);
         }
         self.workset_registry
@@ -2293,7 +2317,9 @@ impl AppState {
             actor.as_str()
         );
         self.status_message.clone_from(&msg);
+        self.recompute_overlay_states();
         self.overlay_revision = self.overlay_revision.saturating_add(1);
+        self.scene_revision = self.scene_revision.saturating_add(1);
         Ok(msg)
     }
 
@@ -2319,7 +2345,69 @@ impl AppState {
             granter.as_str()
         );
         self.status_message.clone_from(&msg);
+        self.recompute_overlay_states();
         self.overlay_revision = self.overlay_revision.saturating_add(1);
+        self.scene_revision = self.scene_revision.saturating_add(1);
+        Ok(msg)
+    }
+
+    /// Denies and removes a pending borrow request matching `request_id` from
+    /// [`Self::workset_registry`] while preserving all active leases and remaining requests.
+    ///
+    /// Matches `request_id` against canonical `"<requester>:<node_id>"`, UI key
+    /// `"bq-<node_id>-<requester>"`, bare `"<node_id>"`, or `"<requester>"`.
+    pub fn deny_borrow_request(&mut self, request_id: &str) -> Result<String, AppError> {
+        let trimmed = request_id.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput(
+                "borrow request_id must not be empty".to_owned(),
+            ));
+        }
+
+        let Some(pos) = self
+            .workset_registry
+            .pending_requests()
+            .iter()
+            .position(|req| {
+                let canonical = format!("{}:{}", req.requester.as_str(), req.node_id.get());
+                let ui_key = format!("bq-{}-{}", req.node_id.get(), req.requester.as_str());
+                trimmed == canonical
+                    || trimmed == ui_key
+                    || trimmed == req.node_id.get().to_string()
+                    || trimmed == req.requester.as_str()
+            })
+        else {
+            return Err(AppError::InvalidInput(format!(
+                "no pending borrow request matching '{trimmed}'"
+            )));
+        };
+
+        let removed = self.workset_registry.pending_requests()[pos].clone();
+        let mut rebuilt = WorksetRegistry::new();
+        for (&node_id, lease) in self.workset_registry.leases() {
+            let _ = rebuilt.acquire(node_id, lease.owner.clone(), lease.acquired_utc_ns);
+        }
+        for (idx, req) in self.workset_registry.pending_requests().iter().enumerate() {
+            if idx != pos {
+                let _ = rebuilt.request_borrow(
+                    req.requester.clone(),
+                    req.node_id,
+                    req.requested_at_ms,
+                    req.reason.clone(),
+                );
+            }
+        }
+        self.workset_registry = rebuilt;
+
+        let msg = format!(
+            "Denied borrow request on #{} from '{}'",
+            removed.node_id.get(),
+            removed.requester.as_str()
+        );
+        self.status_message.clone_from(&msg);
+        self.recompute_overlay_states();
+        self.overlay_revision = self.overlay_revision.saturating_add(1);
+        self.scene_revision = self.scene_revision.saturating_add(1);
         Ok(msg)
     }
 
@@ -2342,8 +2430,424 @@ impl AppState {
             None => format!("Workset #{} is already available", node_id.get()),
         };
         self.status_message.clone_from(&msg);
+        self.recompute_overlay_states();
         self.overlay_revision = self.overlay_revision.saturating_add(1);
+        self.scene_revision = self.scene_revision.saturating_add(1);
         Ok(msg)
+    }
+
+    /// Applies a live [`SyncEvent`] received from an `aecr-sync` WebSocket or in-process stream,
+    /// updating peer presence frames, workset borrow leases, conflict alerts, and 3D overlay tints.
+    pub fn apply_sync_event(&mut self, event: SyncEvent) {
+        match event {
+            SyncEvent::Presence(frame) => {
+                if frame.actor_id != self.cde.actor {
+                    let should_update = self
+                        .peer_presences
+                        .get(&frame.actor_id)
+                        .is_none_or(|existing| frame.seq >= existing.seq);
+                    if should_update {
+                        self.peer_presences.insert(frame.actor_id.clone(), frame);
+                        self.overlay_revision = self.overlay_revision.saturating_add(1);
+                        self.scene_revision = self.scene_revision.saturating_add(1);
+                    }
+                }
+            }
+            SyncEvent::WorksetAcquired {
+                actor,
+                nodes,
+                timestamp_utc_ns,
+            } => {
+                let count = nodes.len();
+                for node_id in nodes {
+                    let _ = self
+                        .workset_registry
+                        .acquire(node_id, actor.clone(), timestamp_utc_ns);
+                }
+                self.status_message = format!(
+                    "Peer '{}' acquired {count} workset lease(s)",
+                    actor.as_str()
+                );
+                self.recompute_overlay_states();
+                self.overlay_revision = self.overlay_revision.saturating_add(1);
+                self.scene_revision = self.scene_revision.saturating_add(1);
+            }
+            SyncEvent::WorksetReleased { actor, nodes } => {
+                let count = nodes.len();
+                for node_id in nodes {
+                    let _ = self.workset_registry.release(node_id, &actor);
+                }
+                self.status_message = format!(
+                    "Peer '{}' released {count} workset lease(s)",
+                    actor.as_str()
+                );
+                self.recompute_overlay_states();
+                self.overlay_revision = self.overlay_revision.saturating_add(1);
+                self.scene_revision = self.scene_revision.saturating_add(1);
+            }
+            SyncEvent::BorrowRequested {
+                requester,
+                node_id,
+                requested_at_ms,
+                reason,
+            } => {
+                let _ = self.workset_registry.request_borrow(
+                    requester.clone(),
+                    node_id,
+                    requested_at_ms,
+                    reason,
+                );
+                self.status_message = format!(
+                    "Borrow requested on #{} by '{}'",
+                    node_id.get(),
+                    requester.as_str()
+                );
+                self.recompute_overlay_states();
+                self.overlay_revision = self.overlay_revision.saturating_add(1);
+                self.scene_revision = self.scene_revision.saturating_add(1);
+            }
+            SyncEvent::BorrowGranted {
+                granter,
+                requester,
+                node_id,
+                timestamp_utc_ns,
+            } => {
+                if self
+                    .workset_registry
+                    .grant_request(&granter, &requester, node_id, timestamp_utc_ns)
+                    .is_err()
+                {
+                    let _ = self.workset_registry.admin_force_relinquish(
+                        &granter,
+                        node_id,
+                        "remote borrow grant sync",
+                    );
+                    let _ =
+                        self.workset_registry
+                            .acquire(node_id, requester.clone(), timestamp_utc_ns);
+                }
+                self.status_message = format!(
+                    "Borrow granted on #{} to '{}'",
+                    node_id.get(),
+                    requester.as_str()
+                );
+                self.recompute_overlay_states();
+                self.overlay_revision = self.overlay_revision.saturating_add(1);
+                self.scene_revision = self.scene_revision.saturating_add(1);
+            }
+            SyncEvent::WorksetForceRelinquished {
+                admin,
+                node_id,
+                reason,
+                ..
+            } => {
+                let effective_reason = if reason.trim().is_empty() {
+                    "remote force relinquish"
+                } else {
+                    reason.as_str()
+                };
+                let _ =
+                    self.workset_registry
+                        .admin_force_relinquish(&admin, node_id, effective_reason);
+                self.status_message = format!(
+                    "Admin '{}' force-relinquished #{}",
+                    admin.as_str(),
+                    node_id.get()
+                );
+                self.recompute_overlay_states();
+                self.overlay_revision = self.overlay_revision.saturating_add(1);
+                self.scene_revision = self.scene_revision.saturating_add(1);
+            }
+            SyncEvent::DeltaApplied {
+                actor,
+                revision,
+                root_hash,
+                outcome,
+            } => {
+                if let SyncApplyOutcome::Conflicts { conflicts, .. } = &outcome {
+                    self.record_conflict_entries(conflicts, actor.as_str(), "remote");
+                }
+                let short_hash: String = root_hash.chars().take(10).collect();
+                let msg = format!(
+                    "Synced rev {} from '{}' ({short_hash})",
+                    revision.get(),
+                    actor.as_str()
+                );
+                self.cde.last_sync_summary.clone_from(&msg);
+                self.status_message = msg;
+                self.recompute_overlay_states();
+                self.overlay_revision = self.overlay_revision.saturating_add(1);
+                self.scene_revision = self.scene_revision.saturating_add(1);
+            }
+            SyncEvent::ResyncRequired {
+                revision,
+                root_hash,
+            } => {
+                let msg = format!("Resync required at rev {} ({root_hash})", revision.get());
+                self.cde.last_sync_summary.clone_from(&msg);
+                self.status_message = msg;
+                self.recompute_overlay_states();
+                self.overlay_revision = self.overlay_revision.saturating_add(1);
+            }
+            SyncEvent::Welcome {
+                revision,
+                root_hash,
+                cde_state,
+            } => {
+                let short_hash: String = root_hash.chars().take(10).collect();
+                let msg = format!(
+                    "Connected to sync room ({cde_state}, rev {}, {short_hash})",
+                    revision.get()
+                );
+                self.cde.last_sync_summary.clone_from(&msg);
+                self.status_message = msg;
+            }
+            SyncEvent::Negotiated {
+                accepted_ram_budget_bytes,
+                max_chunk_bytes,
+                window_bytes,
+            } => {
+                self.cde.last_sync_summary = format!(
+                    "Sync negotiated (budget {} MiB, chunk {} KiB, window {} KiB)",
+                    accepted_ram_budget_bytes / (1024 * 1024),
+                    max_chunk_bytes / 1024,
+                    window_bytes / 1024
+                );
+            }
+            SyncEvent::ContainerPromoted {
+                actor,
+                from_state,
+                to_state,
+                revision,
+                ..
+            } => {
+                let msg = format!(
+                    "Peer '{}' promoted CDE {from_state} -> {to_state} ({revision})",
+                    actor.as_str()
+                );
+                self.cde.last_sync_summary.clone_from(&msg);
+                self.status_message = msg;
+            }
+        }
+    }
+
+    /// Creates a new named collaboration branch forked from the active branch's current Command Bus.
+    pub fn create_named_branch(&mut self, name: &str) -> Result<String, AppError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+            return Err(AppError::InvalidInput(
+                "branch name must be non-empty without whitespace".to_owned(),
+            ));
+        }
+        if self.branches.iter().any(|b| b == trimmed) {
+            return Err(AppError::InvalidInput(format!(
+                "branch '{trimmed}' already exists"
+            )));
+        }
+
+        let current_tip = self.bus.clone();
+        self.branch_buses
+            .entry(self.active_branch.clone())
+            .and_modify(|(_, tip)| *tip = current_tip.clone())
+            .or_insert_with(|| (current_tip.clone(), current_tip.clone()));
+        self.branch_buses
+            .insert(trimmed.to_owned(), (current_tip.clone(), current_tip));
+        self.branches.push(trimmed.to_owned());
+
+        let msg = format!("Created branch '{trimmed}' from '{}'", self.active_branch);
+        self.status_message.clone_from(&msg);
+        Ok(msg)
+    }
+
+    /// Switches the active workbench [`CommandBus`] to an existing named branch.
+    pub fn switch_branch(&mut self, name: &str) -> Result<String, AppError> {
+        let trimmed = name.trim();
+        if !self.branches.iter().any(|b| b == trimmed) {
+            return Err(AppError::InvalidInput(format!(
+                "unknown branch '{trimmed}'"
+            )));
+        }
+        if trimmed == self.active_branch {
+            let msg = format!("Already on branch '{trimmed}'");
+            self.status_message.clone_from(&msg);
+            return Ok(msg);
+        }
+
+        let current_tip = self.bus.clone();
+        self.branch_buses
+            .entry(self.active_branch.clone())
+            .and_modify(|(_, tip)| *tip = current_tip.clone())
+            .or_insert_with(|| (current_tip.clone(), current_tip));
+
+        let target_tip = self
+            .branch_buses
+            .get(trimmed)
+            .map(|(_, tip)| tip.clone())
+            .ok_or_else(|| {
+                AppError::InvalidInput(format!("missing state for branch '{trimmed}'"))
+            })?;
+
+        self.bus = target_tip;
+        self.active_branch = trimmed.to_owned();
+        self.rebuild_cpu_scene()?;
+        self.recompute_overlay_states();
+        self.geometry_revision = self.geometry_revision.saturating_add(1);
+        self.overlay_revision = self.overlay_revision.saturating_add(1);
+        self.scene_revision = self.scene_revision.saturating_add(1);
+
+        let msg = format!("Switched to branch '{trimmed}'");
+        self.status_message.clone_from(&msg);
+        Ok(msg)
+    }
+
+    /// Runs a 3-way Merkle merge of `branch_name` into the active branch via
+    /// [`aecr_sync::merge_three_way`], surfacing node-overlap and
+    /// [`ConflictKind::ReferentialIntegrity`] conflicts into [`Self::merge_conflicts`].
+    pub fn merge_branch_three_way(&mut self, branch_name: &str) -> Result<String, AppError> {
+        let trimmed = branch_name.trim();
+        if !self.branches.iter().any(|b| b == trimmed) {
+            return Err(AppError::InvalidInput(format!(
+                "unknown branch '{trimmed}'"
+            )));
+        }
+        if trimmed == self.active_branch {
+            return Err(AppError::InvalidInput(format!(
+                "cannot merge branch '{trimmed}' into itself"
+            )));
+        }
+
+        let (remote_base, remote_tip) =
+            self.branch_buses.get(trimmed).cloned().ok_or_else(|| {
+                AppError::InvalidInput(format!("missing state for branch '{trimmed}'"))
+            })?;
+
+        let merge_result = match merge_three_way(&remote_base, &self.bus, &remote_tip) {
+            Ok(res) => res,
+            Err(_) => {
+                let active_base = self
+                    .branch_buses
+                    .get(&self.active_branch)
+                    .map(|(base, _)| base.clone())
+                    .ok_or_else(|| {
+                        AppError::InvalidInput(format!(
+                            "no common ancestor found between '{}' and '{trimmed}'",
+                            self.active_branch
+                        ))
+                    })?;
+                merge_three_way(&active_base, &self.bus, &remote_tip)?
+            }
+        };
+
+        let conflict_count = merge_result.conflicts.len();
+        let ri_count = merge_result
+            .conflicts
+            .iter()
+            .filter(|c| matches!(c.kind, ConflictKind::ReferentialIntegrity { .. }))
+            .count();
+
+        self.bus = merge_result.merged_bus;
+        let updated_tip = self.bus.clone();
+        self.branch_buses
+            .entry(self.active_branch.clone())
+            .and_modify(|(_, tip)| *tip = updated_tip.clone())
+            .or_insert_with(|| (remote_base, updated_tip));
+
+        if !merge_result.conflicts.is_empty() {
+            self.record_conflict_entries(&merge_result.conflicts, trimmed, trimmed);
+        }
+
+        self.rebuild_cpu_scene()?;
+        self.recompute_overlay_states();
+        self.geometry_revision = self.geometry_revision.saturating_add(1);
+        self.overlay_revision = self.overlay_revision.saturating_add(1);
+        self.scene_revision = self.scene_revision.saturating_add(1);
+
+        let msg = if conflict_count == 0 {
+            format!(
+                "Merged branch '{trimmed}' into '{}' cleanly",
+                self.active_branch
+            )
+        } else {
+            format!(
+                "Merged branch '{trimmed}' into '{}' with {conflict_count} conflict(s) ({ri_count} RI)",
+                self.active_branch
+            )
+        };
+        self.status_message.clone_from(&msg);
+        Ok(msg)
+    }
+
+    /// Configures the BCF 3.0 REST server base URL and project identifier.
+    pub fn configure_bcf_server(
+        &mut self,
+        url: &str,
+        project_id: &str,
+    ) -> Result<String, AppError> {
+        let normalized = crate::sync_http::normalize_base_url(url)?;
+        let trimmed_project = project_id.trim();
+        if trimmed_project.is_empty() {
+            return Err(AppError::InvalidInput(
+                "BCF project_id must not be empty".to_owned(),
+            ));
+        }
+        self.bcf_server_url = normalized.to_owned();
+        self.bcf_project_id = trimmed_project.to_owned();
+        let msg = format!("BCF 3.0 REST target: {normalized} (project '{trimmed_project}')");
+        self.status_message.clone_from(&msg);
+        Ok(msg)
+    }
+
+    fn record_conflict_entries(
+        &mut self,
+        entries: &[ConflictEntry],
+        remote_actor: &str,
+        remote_branch_label: &str,
+    ) {
+        for entry in entries {
+            let already_tracked = self.merge_conflicts.iter().any(|existing| {
+                existing.resolved.is_none()
+                    && existing.entry.node_id == entry.node_id
+                    && existing.entry.kind == entry.kind
+            });
+            if already_tracked {
+                continue;
+            }
+            let element_name = self
+                .bus
+                .graph()
+                .get(entry.node_id)
+                .map(|n| n.name.clone())
+                .unwrap_or_else(|| format!("Node #{}", entry.node_id.get()));
+            let (parameter_label, local_value, remote_value) = match &entry.kind {
+                ConflictKind::ReferentialIntegrity {
+                    detail,
+                    referenced_id,
+                } => (
+                    "Referential Integrity".to_owned(),
+                    detail.clone(),
+                    referenced_id.map_or_else(
+                        || "Dangling reference".to_owned(),
+                        |id| format!("Missing host #{}", id.get()),
+                    ),
+                ),
+                ConflictKind::NodeOverlap => (
+                    "Branch Node Overlap".to_owned(),
+                    format!("Branch '{}'", self.active_branch),
+                    format!("Branch '{remote_branch_label}'"),
+                ),
+            };
+            self.merge_conflicts.push(WorksharingConflict {
+                entry: entry.clone(),
+                element_name,
+                parameter_label,
+                local_actor: self.cde.actor.as_str().to_owned(),
+                local_value,
+                remote_actor: remote_actor.to_owned(),
+                remote_value,
+                remote_size_m: [0.45, 0.45, 3.0],
+                resolved: None,
+            });
+        }
     }
 
     /// Resolves an active merge conflict on `node_id` using `KeepLocal` or `AcceptRemote`.
@@ -4909,6 +5413,9 @@ impl AppState {
         let ts = self.next_timestamp();
         let count = self.cde.borrow_nodes(&nodes, ts)?;
         self.status_message = self.cde.last_sync_summary.clone();
+        self.recompute_overlay_states();
+        self.overlay_revision = self.overlay_revision.saturating_add(1);
+        self.scene_revision = self.scene_revision.saturating_add(1);
         Ok(count)
     }
 
@@ -4918,6 +5425,9 @@ impl AppState {
         let nodes: Vec<NodeId> = self.selected.iter().copied().collect();
         let count = self.cde.release_nodes(&nodes)?;
         self.status_message = self.cde.last_sync_summary.clone();
+        self.recompute_overlay_states();
+        self.overlay_revision = self.overlay_revision.saturating_add(1);
+        self.scene_revision = self.scene_revision.saturating_add(1);
         Ok(count)
     }
 
@@ -7344,6 +7854,21 @@ impl AppState {
             states.insert(id, OverlayState::Unchanged);
         }
 
+        let active_actor = &self.cde.actor;
+        for (&node_id, lease) in self
+            .workset_registry
+            .leases()
+            .iter()
+            .chain(self.cde.worksets.leases().iter())
+        {
+            let borrow_state = if lease.owner == *active_actor {
+                OverlayState::BorrowedBySelf
+            } else {
+                OverlayState::BorrowedByPeer
+            };
+            apply_overlay(&mut states, node_id, borrow_state);
+        }
+
         for group in self.diff_session.groups() {
             if group.status == DiffReviewStatus::Rejected {
                 continue;
@@ -8097,7 +8622,11 @@ fn octree_tile_from_gpu_payload(payload: &PointCloudTilePayload) -> OctreeTile {
 mod tests {
     use std::sync::Arc;
 
-    use aecr_pig::{NodeId, NodePayload};
+    use aecr_pig::{
+        ActorId, Command, ContentHash, DatumAnchor, ElementGuid, NodeId, NodeKind, NodePayload,
+        PigNode,
+    };
+    use aecr_sync::ConflictKind;
     use aecr_view::{
         FACE_MAX_Z, FACE_MIN_Z, OrbitCamera, OverlayState, ProjectionMode, RenderMode,
         VisibilityMode,
@@ -9763,6 +10292,176 @@ mod tests {
                 AppError::InvalidInput("missing staged Scan-to-BIM group".to_owned())
             })?;
         assert!(!staged.commands.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn presence_sync_event_updates_peer_presences_and_projects_cursor_pin() -> Result<(), AppError>
+    {
+        use crate::viewport_bridge::ViewportSnapshot;
+        use aecr_sync::{PresenceFrame, SyncEvent};
+
+        let mut state = AppState::with_demo_scene()?;
+        let target = state.camera.target;
+        let frame = PresenceFrame {
+            actor_id: ActorId::new("maya@arch"),
+            display_name: "Maya".to_owned(),
+            color_rgba: [16, 185, 129, 255],
+            camera_eye_mm: [0, 0, 5_000],
+            cursor_world_mm: [
+                (target[0] * 1000.0).round() as i64,
+                (target[1] * 1000.0).round() as i64,
+                (target[2] * 1000.0).round() as i64,
+            ],
+            selected_node_ids: vec![NodeId(14)],
+            seq: 1,
+        };
+
+        state.apply_sync_event(SyncEvent::Presence(frame));
+        assert_eq!(state.peer_presences.len(), 1);
+        assert!(
+            state
+                .peer_presences
+                .contains_key(&ActorId::new("maya@arch"))
+        );
+
+        let snap = ViewportSnapshot::from_state(&state);
+        assert_eq!(snap.peer_cursors.len(), 1);
+        let pin = &snap.peer_cursors[0];
+        assert_eq!(pin.display_name, "Maya");
+        assert!(pin.visible);
+        assert!(pin.x_px.is_finite() && pin.y_px.is_finite());
+        Ok(())
+    }
+
+    #[test]
+    fn borrow_ownership_tinting_assigns_self_and_peer_overlay_states() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        state.select_node(None);
+
+        // NodeId(11) is leased by sara@mep in demo worksharing -> BorrowedByPeer.
+        assert_eq!(
+            state.overlay_state_for(NodeId(11)),
+            OverlayState::BorrowedByPeer
+        );
+
+        // Acquire NodeId(16) as active actor -> BorrowedBySelf.
+        let _ = state.request_workset_borrow(NodeId(16), "Edit Level 02 Slab")?;
+        assert_eq!(
+            state.overlay_state_for(NodeId(16)),
+            OverlayState::BorrowedBySelf
+        );
+
+        // Selection retains higher priority than BorrowedByPeer.
+        state.select_node(Some(NodeId(11)));
+        assert_eq!(state.overlay_state_for(NodeId(11)), OverlayState::Selected);
+        Ok(())
+    }
+
+    #[test]
+    fn three_way_branch_merge_detects_referential_integrity_conflict() -> Result<(), AppError> {
+        let mut state = AppState::new_blank_project()?;
+        let actor = state.cde.actor.clone();
+
+        let wall_id = NodeId(500);
+        let door_id = NodeId(501);
+        let host_wall = PigNode {
+            id: wall_id,
+            guid: ElementGuid::from_seed(b"ri-test-host-wall"),
+            name: "Host Wall W-101".to_owned(),
+            kind: NodeKind::SolidFeature,
+            inputs: Vec::new(),
+            anchors: Vec::new(),
+            payload: NodePayload::BoxSolid {
+                origin: [0.0, 0.0, 0.0],
+                size: [6.0, 0.2, 3.0],
+            },
+            content_hash: ContentHash::ZERO,
+        };
+        let hosted_door = PigNode {
+            id: door_id,
+            guid: ElementGuid::from_seed(b"ri-test-hosted-door"),
+            name: "Door D-101".to_owned(),
+            kind: NodeKind::SolidFeature,
+            inputs: vec![wall_id],
+            anchors: vec![DatumAnchor::CenterlineParam {
+                host_id: wall_id,
+                t: 0.5,
+                lateral_offset_m: 0.0,
+            }],
+            payload: NodePayload::BoxSolid {
+                origin: [2.5, 0.0, 0.0],
+                size: [0.9, 0.2, 2.1],
+            },
+            content_hash: ContentHash::ZERO,
+        };
+        let ts0 = state.alloc_timestamp();
+        let _ = state.bus.apply_batch(
+            actor.clone(),
+            ts0,
+            vec![
+                Command::UpsertNode { node: host_wall },
+                Command::UpsertNode {
+                    node: hosted_door.clone(),
+                },
+            ],
+        )?;
+
+        // Fork a feature branch from main.
+        let _ = state.create_named_branch("arch-revision")?;
+
+        // On main, delete the host wall.
+        let ts1 = state.alloc_timestamp();
+        let _ = state
+            .bus
+            .apply(actor.clone(), ts1, Command::RemoveNode { id: wall_id })?;
+
+        // On arch-revision, modify the hosted door.
+        let _ = state.switch_branch("arch-revision")?;
+        let mut moved_door = hosted_door;
+        moved_door.payload = NodePayload::BoxSolid {
+            origin: [3.0, 0.0, 0.0],
+            size: [1.0, 0.2, 2.1],
+        };
+        let ts2 = state.alloc_timestamp();
+        let _ = state
+            .bus
+            .apply(actor, ts2, Command::UpsertNode { node: moved_door })?;
+
+        // Switch back to main and 3-way merge arch-revision -> ReferentialIntegrity conflict.
+        let _ = state.switch_branch("main")?;
+        let msg = state.merge_branch_three_way("arch-revision")?;
+        assert!(msg.contains("RI"));
+        assert!(state.merge_conflicts.iter().any(|c| {
+            c.entry.node_id == door_id
+                && matches!(
+                    c.entry.kind,
+                    ConflictKind::ReferentialIntegrity {
+                        referenced_id: Some(id),
+                        ..
+                    } if id == wall_id
+                )
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn deny_borrow_request_removes_pending_request_cleanly() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        assert_eq!(state.workset_registry.pending_requests().len(), 1);
+        let req_id = format!("{}:14", state.cde.actor.as_str());
+
+        let msg = state.deny_borrow_request(&req_id)?;
+        assert!(msg.contains("Denied borrow request on #14"));
+        assert!(state.workset_registry.pending_requests().is_empty());
+        assert_eq!(
+            state
+                .workset_registry
+                .owner_of(NodeId(14))
+                .map(ActorId::as_str),
+            Some("ali@struct")
+        );
+        assert!(state.deny_borrow_request(&req_id).is_err());
         Ok(())
     }
 }

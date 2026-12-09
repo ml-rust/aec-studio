@@ -8,8 +8,9 @@ use aecr::timeliner::ElementTimelineState;
 use aecr_ai::SpatialDiffSession;
 use aecr_arch::WallSpec;
 use aecr_pig::{
-    CadrGeometryCache, ElementGuid, NodeId, NodePayload, PigSnapshot, VerificationPipeline,
+    ActorId, CadrGeometryCache, ElementGuid, NodeId, NodePayload, PigSnapshot, VerificationPipeline,
 };
+use aecr_sync::PresenceFrame;
 use aecr_view::{
     FACE_MAX_X, FACE_MAX_Y, FACE_MAX_Z, INSTANCE_FLAG_HIDDEN, LightingConfig, OrbitCamera,
     OverlayState, RenderMode, SceneBuilder, SceneMesh, SectionBox, VisibilityMode,
@@ -102,6 +103,23 @@ pub struct ClashMarker {
     pub status: ClashStatus,
     /// Whether this clash is currently selected/focused in the studio.
     pub selected: bool,
+}
+
+/// Screen-space projected cursor badge for a remote collaborator's live presence frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerCursorPin {
+    /// Remote collaborator actor identifier.
+    pub actor_id: ActorId,
+    /// Human-readable collaborator display name shown in the viewport badge.
+    pub display_name: String,
+    /// Collaborator accent color `[r, g, b, a]`.
+    pub color_rgba: [u8; 4],
+    /// Projected horizontal position in logical viewport pixels.
+    pub x_px: f64,
+    /// Projected vertical position in logical viewport pixels.
+    pub y_px: f64,
+    /// Whether the projected point lies in front of the camera and inside viewport bounds.
+    pub visible: bool,
 }
 
 /// Unified tessellated triangle mesh ready for GPU upload or verification.
@@ -208,6 +226,8 @@ pub struct ViewportSnapshot {
     pub linked_summary: Vec<LinkedSummaryBox>,
     /// Active 3D clash intersection markers from `clash_session`.
     pub clash_markers: Vec<ClashMarker>,
+    /// Projected screen-space collaborator cursor pins from active [`AppState::peer_presences`].
+    pub peer_cursors: Vec<PeerCursorPin>,
     /// Active UI color theme driving viewport backdrop and grid palette.
     pub theme: ThemeMode,
     /// Active authoring tool (used for live 3D ghost solid preview).
@@ -246,6 +266,13 @@ impl ViewportSnapshot {
         } else {
             BTreeMap::new()
         };
+        let (vp_w, vp_h) = state.viewport_size;
+        let peer_cursors = project_peer_cursors(
+            &state.camera,
+            &state.peer_presences,
+            f64::from(vp_w.max(1)),
+            f64::from(vp_h.max(1)),
+        );
         Self {
             snapshot: state.bus.snapshot(),
             cadr_cache: state.cadr_cache.clone(),
@@ -277,6 +304,7 @@ impl ViewportSnapshot {
             appearance_rules: state.appearance_rules.clone(),
             linked_summary: clash_items.linked_summary,
             clash_markers: clash_items.clash_markers,
+            peer_cursors,
             theme: state.theme,
             active_tool: state.authoring.active_tool,
             pending_start: state.authoring.pending_start,
@@ -4739,8 +4767,19 @@ fn overlay_state_color(state: u32, base_rgb: [f32; 3]) -> [f32; 3] {
         3 => [0.937, 0.267, 0.267], // OverlayState::Deleted (#ef4444)
         4 => [0.231, 0.510, 0.965], // OverlayState::Selected (#3b82f6)
         5 => [0.925, 0.282, 0.600], // OverlayState::FailingCheck (#ec4899)
+        6 => mix_rgb3(base_rgb, [0.12, 0.78, 0.68], 0.45), // OverlayState::BorrowedBySelf
+        7 => mix_rgb3(base_rgb, [0.92, 0.45, 0.32], 0.55), // OverlayState::BorrowedByPeer
         _ => base_rgb,
     }
+}
+
+#[inline]
+fn mix_rgb3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
 }
 
 /// Classifies a structural PIG node into an FEA displacement profile so columns carry axial
@@ -7716,6 +7755,48 @@ fn project_world_f64(vp: &[[f64; 4]; 4], vp_w: f64, vp_h: f64, p: [f64; 3]) -> O
     let sx = (cx / cw * 0.5 + 0.5) * vp_w;
     let sy = (0.5 - cy / cw * 0.5) * vp_h;
     (sx.is_finite() && sy.is_finite()).then_some((sx, sy))
+}
+
+/// Projects active collaborator [`PresenceFrame`] 3D world cursors (in millimeters) through
+/// `camera` into screen-space [`PeerCursorPin`] overlays.
+#[must_use]
+pub fn project_peer_cursors(
+    camera: &OrbitCamera,
+    presences: &BTreeMap<ActorId, PresenceFrame>,
+    vp_w: f64,
+    vp_h: f64,
+) -> Vec<PeerCursorPin> {
+    if presences.is_empty() || vp_w <= 0.0 || vp_h <= 0.0 {
+        return Vec::new();
+    }
+    let aspect = vp_w / vp_h.max(1.0);
+    let Ok(vp) = camera.view_proj_f64(aspect) else {
+        return Vec::new();
+    };
+    let mut pins = Vec::with_capacity(presences.len());
+    for frame in presences.values() {
+        let world_m = [
+            frame.cursor_world_mm[0] as f64 * 0.001,
+            frame.cursor_world_mm[1] as f64 * 0.001,
+            frame.cursor_world_mm[2] as f64 * 0.001,
+        ];
+        let (x_px, y_px, visible) = match project_world_f64(&vp, vp_w, vp_h, world_m) {
+            Some((sx, sy)) => {
+                let in_bounds = sx >= 0.0 && sx <= vp_w && sy >= 0.0 && sy <= vp_h;
+                (sx, sy, in_bounds)
+            }
+            None => (0.0, 0.0, false),
+        };
+        pins.push(PeerCursorPin {
+            actor_id: frame.actor_id.clone(),
+            display_name: frame.display_name.clone(),
+            color_rgba: frame.color_rgba,
+            x_px,
+            y_px,
+            visible,
+        });
+    }
+    pins
 }
 
 /// Outward normal offset (meters) placing section drag grips cleanly outside cut faces.
