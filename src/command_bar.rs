@@ -38,7 +38,8 @@ ai-tools | mcp-tools | ai-failing | ai-boq | ai-endpoint <url> [model] | ai <jso
 save <path> | open <path> | export-ifc <path> | export-ifc-rebar <path> | import-ifc <path> | \
 export-svg <path> | export-pdf <path> | export-dxf <path> | export-boq <path> | \
 export-xlsx <path> | export-dossier <path> | export-bbs <path> | export-saf <path> | \
-export-sld <path> | clash-run | export-bcf <path>";
+export-sld <path> | clash-run | export-bcf <path> | \
+crs <epsg> [survey_x,y,z] [true_north_deg] | cloud-deviation | scan-to-bim";
 
 /// Parsed workbench command emitted by [`parse_command_line`].
 #[derive(Debug, Clone, PartialEq)]
@@ -220,6 +221,19 @@ pub enum ParsedCommand {
     ClashRun,
     /// Export tracked clashes as a buildingSMART BCF 3.0 `.bcfzip` archive.
     ExportBcf(PathBuf),
+    /// Configure project Coordinate Reference System (EPSG), optional survey point, and true north.
+    Crs {
+        /// EPSG registry code (for example, `32647` or `4326`).
+        epsg: u32,
+        /// Optional survey point `[east, north, elev]` in meters.
+        survey_point_m: [f64; 3],
+        /// Optional true north clockwise rotation in degrees.
+        true_north_deg: f64,
+    },
+    /// Run cloud-to-model deviation heatmap evaluation on active point-cloud tiles.
+    CloudDeviation,
+    /// Extract BIM primitives via RANSAC from active point-cloud tiles and stage into Spatial Diff.
+    ScanToBim,
 }
 
 /// Parses a single Rhino-style command bar string into a [`ParsedCommand`].
@@ -542,6 +556,42 @@ pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
         "export-bcf" => {
             let [path] = expect_args(verb, args)?;
             Ok(ParsedCommand::ExportBcf(PathBuf::from(path)))
+        }
+        "crs" => {
+            let (raw_epsg, survey_point_m, true_north_deg) = match args {
+                [epsg] => (epsg.as_str(), [0.0; 3], 0.0),
+                [epsg, raw_survey] => (
+                    epsg.as_str(),
+                    parse_tuple::<3>(raw_survey, "survey_point_m", "x,y,z")?,
+                    0.0,
+                ),
+                [epsg, raw_survey, raw_north] => (
+                    epsg.as_str(),
+                    parse_tuple::<3>(raw_survey, "survey_point_m", "x,y,z")?,
+                    parse_f64(raw_north, "true_north_deg")?,
+                ),
+                _ => {
+                    return Err(AppError::InvalidInput(
+                        "usage: crs <epsg> [survey_x,y,z] [true_north_deg]".to_owned(),
+                    ));
+                }
+            };
+            let epsg: u32 = raw_epsg.parse().map_err(|_| {
+                AppError::InvalidInput(format!("invalid EPSG integer code '{raw_epsg}'"))
+            })?;
+            Ok(ParsedCommand::Crs {
+                epsg,
+                survey_point_m,
+                true_north_deg,
+            })
+        }
+        "cloud-deviation" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::CloudDeviation)
+        }
+        "scan-to-bim" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::ScanToBim)
         }
         other => Err(AppError::InvalidInput(format!(
             "unknown command '{other}'; type 'help' for available commands"
@@ -967,6 +1017,13 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
                 path.display()
             )
         }
+        ParsedCommand::Crs {
+            epsg,
+            survey_point_m,
+            true_north_deg,
+        } => state.set_project_crs(epsg, survey_point_m, true_north_deg)?,
+        ParsedCommand::CloudDeviation => state.run_point_cloud_deviation_heatmap()?,
+        ParsedCommand::ScanToBim => state.run_scan_to_bim_extract()?,
     };
     state.status_message = msg.clone();
     Ok(msg)

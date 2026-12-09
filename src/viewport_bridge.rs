@@ -224,6 +224,8 @@ pub struct ViewportSnapshot {
     pub origin_shift_m: [f64; 3],
     /// Active RTE GPU point-cloud tile payloads streamed into [`GpuCompositor`].
     pub point_cloud_tiles: Vec<Arc<PointCloudTilePayload>>,
+    /// Monotonic counter bumped whenever streamed point-cloud tiles or colors change.
+    pub point_cloud_revision: u64,
     /// Monotonic counter bumped only when PIG geometry, nodes, or transforms change.
     pub geometry_revision: u64,
     /// Monotonic counter bumped when selection, verification, clash, or diff overlays change.
@@ -283,6 +285,7 @@ impl ViewportSnapshot {
             family_ghost: build_family_ghost_from_state(state),
             origin_shift_m: state.effective_origin_shift_m(),
             point_cloud_tiles: state.point_cloud_tiles.clone(),
+            point_cloud_revision: state.point_cloud_revision,
             geometry_revision: state.geometry_revision,
             overlay_revision: state.overlay_revision,
             scene_revision: state.scene_revision,
@@ -541,7 +544,8 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &AppState) {
             || guard.latest.preview_cursor != state.authoring.preview_cursor
             || guard.latest.family_ghost != next_ghost
             || guard.latest.origin_shift_m != state.effective_origin_shift_m()
-            || guard.latest.point_cloud_tiles.len() != state.point_cloud_tiles.len())
+            || guard.latest.point_cloud_tiles.len() != state.point_cloud_tiles.len()
+            || guard.latest.point_cloud_revision != state.point_cloud_revision)
     {
         guard.latest = ViewportSnapshot::from_state(state);
         guard.dirty = true;

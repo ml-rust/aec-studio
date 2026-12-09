@@ -73,6 +73,9 @@ pub enum AppError {
     /// Civil terrain, alignment, earthworks, or stormwater error (`aecr-civil`).
     #[error("civil site error: {0}")]
     Civil(#[from] aecr::civil::CivilError),
+    /// Scan-to-BIM primitive-to-PIG proposal error (`aecr::scan_to_bim`).
+    #[error("scan-to-BIM error: {0}")]
+    ScanToBim(#[from] aecr::scan_to_bim::ScanToBimError),
     /// Filesystem I/O error during save, open, import, or export.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

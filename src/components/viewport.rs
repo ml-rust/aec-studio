@@ -222,6 +222,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                 SnapKind::Midpoint => "Midpoint",
                 SnapKind::Center => "Center",
                 SnapKind::Perpendicular => "Perp",
+                SnapKind::PointCloud => "Point Cloud",
                 SnapKind::Nearest => "Nearest",
             })
             .unwrap_or("Endpoint");

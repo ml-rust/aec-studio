@@ -431,7 +431,8 @@ pub struct PointCloudTilePayload {
 }
 
 impl PointCloudTilePayload {
-    /// Converts a civil [`aecr_civil::OctreeTile`] into a GPU-ready [`PointCloudTilePayload`].
+    /// Converts a civil [`aecr_civil::OctreeTile`] into a GPU-ready [`PointCloudTilePayload`],
+    /// preserving per-point `rgb` colors when non-zero and falling back to classification/intensity.
     #[must_use]
     pub fn from_octree_tile(tile: &aecr_civil::OctreeTile) -> Self {
         let vertices = tile
@@ -439,15 +440,49 @@ impl PointCloudTilePayload {
             .iter()
             .enumerate()
             .map(|(idx, &pos_rel)| {
-                let class_code = tile.classification.get(idx).copied().unwrap_or(0);
-                let intensity = tile.intensity.get(idx).copied().unwrap_or(32_768);
-                let (r, g, b) = point_color_from_class_intensity(class_code, intensity);
+                let (r, g, b) = if let Some(&[cr, cg, cb]) = tile.rgb.get(idx)
+                    && (cr != 0 || cg != 0 || cb != 0)
+                {
+                    (cr, cg, cb)
+                } else {
+                    let class_code = tile.classification.get(idx).copied().unwrap_or(0);
+                    let intensity = tile.intensity.get(idx).copied().unwrap_or(32_768);
+                    point_color_from_class_intensity(class_code, intensity)
+                };
                 PointGpuVertex::new(pos_rel, r, g, b, 255)
             })
             .collect();
         Self {
             tile_id: tile.tile_id,
             tile_origin_m: tile.tile_origin_m,
+            vertices,
+        }
+    }
+
+    /// Converts a streamed [`aecr_civil::TileGpuPayload`] into a [`PointCloudTilePayload`].
+    #[must_use]
+    pub fn from_gpu_payload(payload: &aecr_civil::TileGpuPayload) -> Self {
+        let vertices = payload
+            .positions_rel_f32
+            .iter()
+            .enumerate()
+            .map(|(idx, &pos_rel)| {
+                let [r, g, b, a] = payload
+                    .colors_rgba8
+                    .get(idx)
+                    .copied()
+                    .unwrap_or([188, 204, 224, 255]);
+                let (r, g, b, a) = if r == 0 && g == 0 && b == 0 {
+                    (188, 204, 224, 255)
+                } else {
+                    (r, g, b, a)
+                };
+                PointGpuVertex::new(pos_rel, r, g, b, a)
+            })
+            .collect();
+        Self {
+            tile_id: payload.tile_id,
+            tile_origin_m: payload.rte_origin_m,
             vertices,
         }
     }
@@ -678,6 +713,14 @@ impl PointCloudSlotTracker {
         }
     }
 
+    /// Clears all resident slot bindings so subsequent frames re-upload vertex payloads.
+    pub fn clear(&mut self) {
+        self.tile_to_slot.clear();
+        for slot in &mut self.slots {
+            *slot = PointSlotEntry::default();
+        }
+    }
+
     /// Builds a camera-relative [`PointSlotUniform`] for `slot_idx` using `f64` subtraction.
     #[must_use]
     pub fn build_slot_uniform(&self, slot_idx: usize, cam_eye_m: [f64; 3]) -> PointSlotUniform {
@@ -864,6 +907,11 @@ impl PointCloudGpuRing {
             pipeline,
             point_size_px: DEFAULT_POINT_SIZE_PX,
         }
+    }
+
+    /// Invalidates all resident VRAM slots so updated tile colors or payloads re-upload.
+    pub fn invalidate_slots(&mut self) {
+        self.tracker.clear();
     }
 
     /// Stages dirty point-cloud tiles through the 3-frame staging ring, updates camera-relative
@@ -1165,6 +1213,7 @@ pub struct GpuCompositor {
     last_frame_theme: ThemeMode,
     last_frame_visibility: VisibilityMode,
     last_point_cloud_count: usize,
+    last_point_cloud_revision: u64,
 }
 
 impl GpuCompositor {
@@ -1277,6 +1326,7 @@ impl GpuCompositor {
             last_frame_theme: ThemeMode::Dark,
             last_frame_visibility: VisibilityMode::All,
             last_point_cloud_count: 0,
+            last_point_cloud_revision: 0,
         }
     }
 
@@ -1343,7 +1393,8 @@ impl GpuCompositor {
             || self.last_frame_size != (width, height)
             || self.last_frame_theme != snap.theme
             || self.last_frame_visibility != snap.visibility
-            || self.last_point_cloud_count != snap.point_cloud_tiles.len();
+            || self.last_point_cloud_count != snap.point_cloud_tiles.len()
+            || self.last_point_cloud_revision != snap.point_cloud_revision;
 
         if needs_draw {
             let aspect = f64::from(width) / f64::from(height);
@@ -1369,6 +1420,9 @@ impl GpuCompositor {
                     });
 
             let active_point_slots = if !snap.point_cloud_tiles.is_empty() {
+                if self.last_point_cloud_revision != snap.point_cloud_revision {
+                    self.point_cloud_ring.invalidate_slots();
+                }
                 let cam_eye = snap.camera.eye();
                 if let Ok(vp_cam_rel) = snap.camera.view_proj_f32(aspect, cam_eye) {
                     self.point_cloud_ring.prepare_and_stage(
@@ -1461,6 +1515,7 @@ impl GpuCompositor {
             self.last_frame_theme = snap.theme;
             self.last_frame_visibility = snap.visibility.clone();
             self.last_point_cloud_count = snap.point_cloud_tiles.len();
+            self.last_point_cloud_revision = snap.point_cloud_revision;
         }
 
         self.targets.as_ref().map(|t| t.resource_id)

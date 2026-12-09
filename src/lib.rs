@@ -39,7 +39,7 @@ pub use assistant_state::{
 };
 pub use authoring::{
     AlignmentGuide, AuthoringSession, AuthoringTool, DEFAULT_AUTHORING_SNAP_TOLERANCE_M,
-    WallLocationLine, ray_intersect_z_plane, wall_centerline_offset_m,
+    WallLocationLine, ray_intersect_z_plane, snap_ray_to_point_cloud, wall_centerline_offset_m,
 };
 pub use automation::{
     AutomationManifest, AutomationServerGuard, automation_run_dir, build_studio_automation_state,
@@ -68,12 +68,13 @@ pub use gpu_sentinel::{
     mark_first_frame_rendered, prepare_startup_sentinel,
 };
 pub use io::{
-    PavilionDuctSummary, SheetExportFormat, autosave_project_draft, clear_project_draft_wal,
-    compile_plan_sheet_bytes, export_boq_csv, export_ifc_file, export_member_rebar_ifc43,
-    export_selected_rebar_ifc43, export_sheet_file, export_sld_svg_file, import_ifc_file,
-    open_project_store, pavilion_duct_summary, pick_export_file_path, pick_import_ifc_path,
-    pick_open_aecr_path, pick_save_aecr_path, recover_project_store, save_project_store,
-    set_headless_file_dialogs,
+    DEFAULT_POINT_CLOUD_CACHE_BYTES, PavilionDuctSummary, PointCloudStreamHandle,
+    SheetExportFormat, autosave_project_draft, build_point_cloud_stream_from_samples,
+    clear_project_draft_wal, compile_plan_sheet_bytes, export_boq_csv, export_ifc_file,
+    export_member_rebar_ifc43, export_selected_rebar_ifc43, export_sheet_file, export_sld_svg_file,
+    import_ifc_file, load_point_cloud_e57_stream, load_point_cloud_las_stream, open_project_store,
+    pavilion_duct_summary, pick_export_file_path, pick_import_ifc_path, pick_open_aecr_path,
+    pick_save_aecr_path, recover_project_store, save_project_store, set_headless_file_dialogs,
 };
 pub use shortcuts::{
     KeyChord, NudgeStepKind, ShortcutAction, TWO_LETTER_CHORD_TIMEOUT_MS,
@@ -82,8 +83,8 @@ pub use shortcuts::{
 };
 pub use state::{
     AppState, AppearanceProfile, AppearanceRule, CameraSignalState, DockTab, DraftRecoveryBanner,
-    MeasureResult, MeasureState, NavigationMode, SelectionSignalState, StudioView, ThemeMode,
-    WorkspaceRole,
+    MeasureResult, MeasureState, NavigationMode, PointCloudDeviationVm, SelectionSignalState,
+    StudioView, ThemeMode, WorkspaceRole,
 };
 pub use sync_http::{
     sync_health, sync_remote_borrow, sync_remote_pull, sync_remote_push, sync_remote_push_as,

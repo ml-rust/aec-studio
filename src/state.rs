@@ -9,6 +9,7 @@ use aecr::coordination::{
     ClashReconcileReport, ClashRecord, ClashRule, ClashSession, ClashStatus, DisciplineTag,
     LinkedElement, LinkedModel,
 };
+use aecr::scan_to_bim::{ScanToBimConfig, extraction_to_proposal_batch};
 use aecr::script::{
     DEFAULT_OUT_PORT, ScriptEdge, ScriptEngine, ScriptEvalResult, ScriptGraph, ScriptNode,
     ScriptNodeKind,
@@ -23,6 +24,10 @@ use aecr_arch::{LayerFunction, WallAssembly, WallLayer, WallSpec};
 use aecr_axp::{
     ActiveViewSnapshot, ActivityBus, BimSessionEngine, BimWorld, CameraCommand, LlmConfig,
     WindowGeometry,
+};
+use aecr_civil::{
+    CrsDefinition, DeviationTolerance, OctreeTile, OctreeTileSource, RansacConfig,
+    extract_primitives_from_tiles,
 };
 use aecr_cost::rebar::bbs_to_quantity_items;
 use aecr_cost::{
@@ -39,8 +44,8 @@ use aecr_pig::{
     ActorId, CadrGeometryCache, CheckKind, Command, CommandBus, ContentHash, DatumAnchor,
     Diagnostic, DiagnosticSeverity, ElementGuid, FamilyCatalog, FamilyCategory, FamilyParamValue,
     NodeId, NodeKind, NodePayload, PigGraph, PigNode, PinRegistry, PlaceInstanceSpec, RevisionId,
-    SharedCoordinates, VerificationPipeline, VerificationState, VerificationTier, copy_nodes,
-    move_nodes, rotate_nodes,
+    SharedCoordinates, SnapMask, VerificationPipeline, VerificationState, VerificationTier,
+    copy_nodes, move_nodes, rotate_nodes,
 };
 use aecr_sync::{
     CdeState, ConflictEntry, SyncApplyOutcome, WorksetRegistry, apply_delta, export_delta,
@@ -66,7 +71,8 @@ use crate::civil_detail::{
 };
 use crate::dxf_underlay::DxfUnderlay;
 use crate::error::AppError;
-use crate::gpu_compositor::PointCloudTilePayload;
+use crate::gpu_compositor::{PointCloudTilePayload, PointGpuVertex};
+use crate::io::PointCloudStreamHandle;
 use crate::shortcuts::{NudgeStepKind, ShortcutAction};
 use crate::units::{DisplayUnitSystem, format_length_si};
 
@@ -921,6 +927,25 @@ fn format_mm_thousands(value: i64) -> String {
     out
 }
 
+/// Summary of the most recent cloud-to-model deviation heatmap evaluation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointCloudDeviationVm {
+    /// Total number of evaluated point-cloud samples.
+    pub sample_count: usize,
+    /// Number of samples within `±5 mm` tolerance (green).
+    pub ok_count: usize,
+    /// Number of samples within `(5 mm, 15 mm]` tolerance (amber).
+    pub warn_count: usize,
+    /// Number of samples exceeding `15 mm` tolerance (red).
+    pub fail_count: usize,
+    /// Root-mean-square deviation in millimeters.
+    pub rms_mm: f64,
+    /// 95th percentile absolute deviation in millimeters.
+    pub p95_abs_mm: f64,
+    /// Maximum absolute deviation in millimeters.
+    pub max_abs_mm: f64,
+}
+
 /// Fine-grained reactive camera and section-box state provided as a dedicated Dioxus `Signal`.
 ///
 /// Kept synchronized with [`AppState`] so high-frequency viewport orbit, pan, zoom, walk/fly, and
@@ -944,6 +969,8 @@ pub struct CameraSignalState {
     pub drop_zone_active: bool,
     /// Loaded RTE GPU point-cloud tiles ready for [`crate::gpu_compositor::PointCloudGpuRing`].
     pub point_cloud_tiles: Vec<Arc<PointCloudTilePayload>>,
+    /// Monotonic counter incremented whenever streamed point-cloud tiles or colors change.
+    pub point_cloud_revision: u64,
     /// Monotonic camera/section revision incremented on every camera or section-box update.
     pub camera_rev: u64,
 }
@@ -961,6 +988,7 @@ impl CameraSignalState {
             viewport_scale_factor: app.viewport_scale_factor,
             drop_zone_active: app.drop_zone_active,
             point_cloud_tiles: app.point_cloud_tiles.clone(),
+            point_cloud_revision: app.point_cloud_revision,
             camera_rev: app.camera_revision,
         }
     }
@@ -991,6 +1019,9 @@ impl CameraSignalState {
         if changed {
             app.camera_revision = app.camera_revision.max(self.camera_rev).saturating_add(1);
             app.scene_revision = app.scene_revision.saturating_add(1);
+            if app.point_cloud_stream.is_some() {
+                let _ = app.refresh_point_cloud_frustum();
+            }
             app.sync_active_view_to_engine();
         }
     }
@@ -1327,6 +1358,8 @@ pub struct AppState {
     pub ortho_enabled: bool,
     /// Whether CAD object snapping (`Snaps`) is enabled in the status bar.
     pub snaps_enabled: bool,
+    /// Per-category CAD object snap filter mask (including [`aecr_pig::SnapKind::PointCloud`]).
+    pub snap_mask: SnapMask,
     /// Active global CAD display-unit system governing readouts and inspector inputs.
     pub display_unit_system: DisplayUnitSystem,
     /// Active engineering display units string (default `"mm"`).
@@ -1375,8 +1408,14 @@ pub struct AppState {
     pub viewport_scale_factor: f64,
     /// `true` while an OS file drag-and-drop operation is hovering over the studio window.
     pub drop_zone_active: bool,
+    /// Disk-backed out-of-core point-cloud streaming handle, when a `.las`/`.laz`/`.e57` scan is loaded.
+    pub point_cloud_stream: Option<PointCloudStreamHandle>,
     /// Loaded RTE GPU point-cloud tiles ready for [`crate::gpu_compositor::PointCloudGpuRing`].
     pub point_cloud_tiles: Vec<Arc<PointCloudTilePayload>>,
+    /// Monotonic counter incremented whenever streamed point-cloud tiles or colors change.
+    pub point_cloud_revision: u64,
+    /// Summary of the most recent cloud-to-model deviation heatmap evaluation, if run.
+    pub point_cloud_deviation: Option<PointCloudDeviationVm>,
     /// Monotonic counter incremented only when PIG geometry, nodes, or transforms change.
     pub geometry_revision: u64,
     /// Monotonic counter incremented when selection, verification, clash, or diff overlays change.
@@ -2022,6 +2061,7 @@ impl AppState {
             bottom_drawer_tab: None,
             ortho_enabled: true,
             snaps_enabled: true,
+            snap_mask: SnapMask::all(),
             display_unit_system: DisplayUnitSystem::Mm,
             display_units: "mm".to_owned(),
             view_scale: "1:100".to_owned(),
@@ -2046,7 +2086,10 @@ impl AppState {
             viewport_size: (DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H),
             viewport_scale_factor: 1.0,
             drop_zone_active: false,
+            point_cloud_stream: None,
             point_cloud_tiles: Vec::new(),
+            point_cloud_revision: 0,
+            point_cloud_deviation: None,
             geometry_revision: 1,
             overlay_revision: 1,
             scene_revision: 1,
@@ -6301,44 +6344,12 @@ impl AppState {
                 Ok(msg)
             }
             "las" | "laz" => {
-                let start_tile_id = self
-                    .point_cloud_tiles
-                    .iter()
-                    .map(|t| t.tile_id)
-                    .max()
-                    .unwrap_or(0)
-                    .saturating_add(1);
-                let (tiles, point_count) =
-                    crate::io::load_point_cloud_las_tiles(path, start_tile_id)?;
-                let tile_count = tiles.len();
-                self.point_cloud_tiles.extend(tiles);
-                let msg = format!(
-                    "Imported point cloud '{}' ({point_count} points in {tile_count} RTE tile(s))",
-                    path.display()
-                );
-                self.status_message = msg.clone();
-                self.bump_scene_revision();
-                Ok(msg)
+                let handle = crate::io::load_point_cloud_las_stream(path)?;
+                self.attach_point_cloud_stream(handle, "point cloud")
             }
             "e57" => {
-                let start_tile_id = self
-                    .point_cloud_tiles
-                    .iter()
-                    .map(|t| t.tile_id)
-                    .max()
-                    .unwrap_or(0)
-                    .saturating_add(1);
-                let (tiles, point_count) =
-                    crate::io::load_point_cloud_e57_tiles(path, start_tile_id)?;
-                let tile_count = tiles.len();
-                self.point_cloud_tiles.extend(tiles);
-                let msg = format!(
-                    "Imported E57 point cloud '{}' ({point_count} points in {tile_count} RTE tile(s))",
-                    path.display()
-                );
-                self.status_message = msg.clone();
-                self.bump_scene_revision();
-                Ok(msg)
+                let handle = crate::io::load_point_cloud_e57_stream(path)?;
+                self.attach_point_cloud_stream(handle, "E57 point cloud")
             }
             "ids" => {
                 let bytes = std::fs::read(path)?;
@@ -6432,7 +6443,291 @@ impl AppState {
     pub(crate) fn bump_camera_revision(&mut self) {
         self.camera_revision = self.camera_revision.saturating_add(1);
         self.scene_revision = self.scene_revision.saturating_add(1);
+        if self.point_cloud_stream.is_some() {
+            let _ = self.refresh_point_cloud_frustum();
+        }
         self.sync_active_view_to_engine();
+    }
+
+    /// Attaches a disk-backed [`PointCloudStreamHandle`], auto-applies any detected LAS GeoTIFF
+    /// EPSG code, and streams the initial frustum-visible tiles immediately.
+    pub fn attach_point_cloud_stream(
+        &mut self,
+        handle: PointCloudStreamHandle,
+        kind_label: &str,
+    ) -> Result<String, AppError> {
+        let source_name = handle.source_name.clone();
+        let total_points = handle.total_points;
+        let indexed_tiles = handle.index.len();
+        let detected_epsg = handle.detected_epsg;
+
+        if let Some(epsg) = detected_epsg
+            && CrsDefinition::from_epsg(epsg).is_ok()
+        {
+            let cur = *self.bus.graph().shared_coords();
+            let _ = self.set_project_crs(epsg, cur.survey_point_m, cur.true_north_rad.to_degrees());
+        }
+
+        self.point_cloud_stream = Some(handle);
+        self.point_cloud_deviation = None;
+        self.point_cloud_tiles.clear();
+        let prev_rev = self.point_cloud_revision;
+        let streamed_tiles = self.refresh_point_cloud_frustum()?;
+        if self.point_cloud_revision == prev_rev {
+            self.point_cloud_revision = self.point_cloud_revision.saturating_add(1);
+        }
+
+        let epsg_note = detected_epsg
+            .map(|code| format!(" · EPSG:{code}"))
+            .unwrap_or_default();
+        let msg = format!(
+            "Imported {kind_label} '{source_name}' ({total_points} pts, {indexed_tiles} indexed tile(s), {streamed_tiles} active){epsg_note}"
+        );
+        self.status_message = msg.clone();
+        self.bump_scene_revision();
+        Ok(msg)
+    }
+
+    /// Streams frustum-visible point-cloud tiles from [`Self::point_cloud_stream`] into
+    /// [`Self::point_cloud_tiles`] and increments [`Self::point_cloud_revision`] whenever the
+    /// active tile set changes.
+    pub fn refresh_point_cloud_frustum(&mut self) -> Result<usize, AppError> {
+        let Some(stream) = self.point_cloud_stream.as_mut() else {
+            return Ok(self.point_cloud_tiles.len());
+        };
+        let (w, h) = self.viewport_size;
+        let aspect = f64::from(w.max(1)) / f64::from(h.max(1));
+        let frustum = self.camera.frustum_planes_f64(aspect)?;
+        let eye = self.camera.eye();
+        let max_slots = crate::gpu_compositor::DEFAULT_POINT_CLOUD_MAX_SLOTS;
+        let payloads = stream.cache.request_tiles_for_frustum(
+            &stream.index,
+            &frustum,
+            eye,
+            max_slots,
+            stream.source.as_ref(),
+        )?;
+        let next_ids: Vec<u64> = payloads.iter().map(|p| p.tile_id).collect();
+        let prev_ids: Vec<u64> = self.point_cloud_tiles.iter().map(|t| t.tile_id).collect();
+        if next_ids != prev_ids || (self.point_cloud_revision == 0 && !payloads.is_empty()) {
+            self.point_cloud_tiles = payloads
+                .iter()
+                .map(|p| Arc::new(PointCloudTilePayload::from_gpu_payload(p)))
+                .collect();
+            self.point_cloud_revision = self.point_cloud_revision.saturating_add(1);
+            self.scene_revision = self.scene_revision.saturating_add(1);
+        }
+        Ok(self.point_cloud_tiles.len())
+    }
+
+    /// Validates `epsg` via [`CrsDefinition::from_epsg`] and commits
+    /// [`Command::SetSharedCoordinates`] through the single-authority Command Bus with undo parity.
+    pub fn set_project_crs(
+        &mut self,
+        epsg: u32,
+        survey_point_m: [f64; 3],
+        true_north_deg: f64,
+    ) -> Result<String, AppError> {
+        let crs = CrsDefinition::from_epsg(epsg)?;
+        if !survey_point_m.iter().all(|v| v.is_finite()) || !true_north_deg.is_finite() {
+            return Err(AppError::InvalidInput(
+                "survey point coordinates and true north angle must be finite".to_owned(),
+            ));
+        }
+        let current = *self.bus.graph().shared_coords();
+        let coords = SharedCoordinates {
+            crs_epsg: Some(crs.epsg),
+            project_base_point_m: current.project_base_point_m,
+            survey_point_m,
+            true_north_rad: true_north_deg.to_radians(),
+        };
+        self.apply_command("crs-manager", Command::SetSharedCoordinates { coords })?;
+        let msg = format!(
+            "Project CRS set to EPSG:{} ({}) · True North {:.2}°",
+            crs.epsg, crs.name, true_north_deg
+        );
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    /// Evaluates active [`Self::point_cloud_tiles`] against [`Self::bvh`] using
+    /// [`SceneBvh::closest_point`], recolors every point with the `±5 mm / ±15 mm / >15 mm`
+    /// green/amber/red tolerance ramp, increments [`Self::point_cloud_revision`], and stores a
+    /// [`PointCloudDeviationVm`] summary.
+    pub fn run_point_cloud_deviation_heatmap(&mut self) -> Result<String, AppError> {
+        if self.point_cloud_tiles.is_empty() {
+            return Err(AppError::InvalidInput(
+                "no active point-cloud tiles loaded for deviation analysis".to_owned(),
+            ));
+        }
+        let tolerance = DeviationTolerance::default();
+        let mut recolored_tiles = Vec::with_capacity(self.point_cloud_tiles.len());
+        let mut abs_dists = Vec::new();
+        let mut ok_count = 0_usize;
+        let mut warn_count = 0_usize;
+        let mut fail_count = 0_usize;
+        let mut sum_sq = 0.0_f64;
+        let mut max_abs = 0.0_f64;
+
+        for tile in &self.point_cloud_tiles {
+            let mut verts = Vec::with_capacity(tile.vertices.len());
+            for v in &tile.vertices {
+                let world_pt = [
+                    tile.tile_origin_m[0] + f64::from(v.pos_rel[0]),
+                    tile.tile_origin_m[1] + f64::from(v.pos_rel[1]),
+                    tile.tile_origin_m[2] + f64::from(v.pos_rel[2]),
+                ];
+                if let Some(hit) =
+                    self.bvh
+                        .closest_point(world_pt, f64::INFINITY, Some(&self.visibility))
+                {
+                    let abs_d = hit.unsigned_distance_m;
+                    let band = tolerance.classify(abs_d);
+                    match band {
+                        aecr_civil::DeviationBand::Ok => ok_count += 1,
+                        aecr_civil::DeviationBand::Warn => warn_count += 1,
+                        aecr_civil::DeviationBand::Fail => fail_count += 1,
+                    }
+                    sum_sq += abs_d * abs_d;
+                    if abs_d > max_abs {
+                        max_abs = abs_d;
+                    }
+                    abs_dists.push(abs_d);
+                    let [r, g, b, a] = band.rgba();
+                    verts.push(PointGpuVertex::new(v.pos_rel, r, g, b, a));
+                } else {
+                    verts.push(*v);
+                }
+            }
+            recolored_tiles.push(Arc::new(PointCloudTilePayload {
+                tile_id: tile.tile_id,
+                tile_origin_m: tile.tile_origin_m,
+                vertices: verts,
+            }));
+        }
+
+        let sample_count = abs_dists.len();
+        if sample_count == 0 {
+            return Err(AppError::InvalidInput(
+                "no visible BIM reference surface geometry for cloud-to-model deviation".to_owned(),
+            ));
+        }
+
+        abs_dists.sort_unstable_by(f64::total_cmp);
+        let p95_idx = ((sample_count - 1).saturating_mul(95)) / 100;
+        let p95_abs_mm = abs_dists.get(p95_idx).copied().unwrap_or(0.0) * 1000.0;
+        let rms_mm = (sum_sq / (sample_count as f64)).sqrt() * 1000.0;
+        let max_abs_mm = max_abs * 1000.0;
+
+        self.point_cloud_tiles = recolored_tiles;
+        self.point_cloud_revision = self.point_cloud_revision.saturating_add(1);
+        self.point_cloud_deviation = Some(PointCloudDeviationVm {
+            sample_count,
+            ok_count,
+            warn_count,
+            fail_count,
+            rms_mm,
+            p95_abs_mm,
+            max_abs_mm,
+        });
+        let msg = format!(
+            "Cloud-to-Model deviation: {sample_count} pts (OK {ok_count} · Warn {warn_count} · Fail {fail_count} · RMS {rms_mm:.1} mm · P95 {p95_abs_mm:.1} mm)"
+        );
+        self.status_message = msg.clone();
+        self.bump_scene_revision();
+        Ok(msg)
+    }
+
+    /// Runs tile-local normal-guided RANSAC primitive extraction ([`extract_primitives_from_tiles`])
+    /// on active point-cloud tiles, converts the extracted primitives via
+    /// [`extraction_to_proposal_batch`], and stages the proposal into [`Self::diff_session`] for
+    /// 3D Spatial Diff review.
+    pub fn run_scan_to_bim_extract(&mut self) -> Result<String, AppError> {
+        if self.point_cloud_tiles.is_empty() {
+            return Err(AppError::InvalidInput(
+                "no active point-cloud tiles loaded for Scan-to-BIM extraction".to_owned(),
+            ));
+        }
+
+        let octree_tiles: Vec<OctreeTile> = self
+            .point_cloud_tiles
+            .iter()
+            .map(|payload| {
+                if let Some(stream) = self.point_cloud_stream.as_ref()
+                    && let Ok(tile) = stream.source.load_tile(payload.tile_id)
+                {
+                    return tile;
+                }
+                octree_tile_from_gpu_payload(payload)
+            })
+            .collect();
+
+        let extraction = extract_primitives_from_tiles(&octree_tiles, &RansacConfig::default())?;
+
+        let mut max_node_id = self
+            .bus
+            .graph()
+            .nodes()
+            .keys()
+            .map(|id| id.get())
+            .max()
+            .unwrap_or(0);
+        for group in self.diff_session.groups() {
+            for cmd in &group.commands {
+                if let Command::UpsertNode { node } = cmd {
+                    max_node_id = max_node_id.max(node.id.get());
+                }
+            }
+        }
+        let host_level_id = self
+            .bus
+            .graph()
+            .nodes()
+            .values()
+            .filter_map(|node| match node.payload {
+                NodePayload::Level { elevation_m, .. } => Some((node.id, elevation_m)),
+                _ => None,
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            .map(|(id, _)| id);
+
+        let proposal = extraction_to_proposal_batch(
+            &extraction,
+            &ScanToBimConfig {
+                start_node_id: max_node_id.saturating_add(1),
+                host_level_id,
+                ..ScanToBimConfig::default()
+            },
+        )?;
+
+        if proposal.commands.is_empty() {
+            let msg = format!(
+                "Scan-to-BIM: 0 BIM primitives extracted from {} tile(s)",
+                extraction.tiles_processed
+            );
+            self.status_message = msg.clone();
+            return Ok(msg);
+        }
+
+        let label = format!(
+            "Scan-to-BIM ({} wall(s), {} slab(s), {} col(s), {} pipe(s))",
+            proposal.summary.walls,
+            proposal.summary.slabs,
+            proposal.summary.columns,
+            proposal.summary.pipes,
+        );
+        let _ = self.diff_session.stage_commands(
+            label.clone(),
+            proposal.commands,
+            &self.bus,
+            Some(&self.rate_book),
+            Some(&self.region),
+        )?;
+        self.rebuild_cpu_scene()?;
+        self.sync_to_engine();
+        let msg = format!("Staged {label} into Spatial Diff");
+        self.status_message = msg.clone();
+        Ok(msg)
     }
 
     /// Returns the workspace root directory for the AI Assistant (open project parent directory
@@ -7746,11 +8041,66 @@ fn build_two_level_bvh_from_scene_mesh(mesh: &SceneMesh<CpuRuntime>) -> Option<T
     }
 }
 
+fn octree_tile_from_gpu_payload(payload: &PointCloudTilePayload) -> OctreeTile {
+    let n = payload.vertices.len();
+    let mut local_xyz_f32 = Vec::with_capacity(n);
+    let mut rgb = Vec::with_capacity(n);
+    let mut aabb_min_m = [f64::INFINITY; 3];
+    let mut aabb_max_m = [f64::NEG_INFINITY; 3];
+
+    for v in &payload.vertices {
+        local_xyz_f32.push(v.pos_rel);
+        rgb.push([
+            (v.rgba8 & 0xFF) as u8,
+            ((v.rgba8 >> 8) & 0xFF) as u8,
+            ((v.rgba8 >> 16) & 0xFF) as u8,
+        ]);
+        for axis in 0..3 {
+            let w = payload.tile_origin_m[axis] + f64::from(v.pos_rel[axis]);
+            if w < aabb_min_m[axis] {
+                aabb_min_m[axis] = w;
+            }
+            if w > aabb_max_m[axis] {
+                aabb_max_m[axis] = w;
+            }
+        }
+    }
+
+    if n == 0 {
+        aabb_min_m = payload.tile_origin_m;
+        aabb_max_m = payload.tile_origin_m;
+    }
+
+    let tile_scale_m = [
+        (aabb_max_m[0] - aabb_min_m[0]) / 65_535.0,
+        (aabb_max_m[1] - aabb_min_m[1]) / 65_535.0,
+        (aabb_max_m[2] - aabb_min_m[2]) / 65_535.0,
+    ];
+
+    OctreeTile {
+        tile_id: payload.tile_id,
+        morton_prefix: payload.tile_id,
+        depth: 0,
+        tile_origin_m: payload.tile_origin_m,
+        aabb_min_m,
+        aabb_max_m,
+        local_xyz_f32,
+        local_xyz_u16: vec![[0, 0, 0]; n],
+        tile_scale_m,
+        intensity: vec![32_768; n],
+        classification: vec![0; n],
+        rgb,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use aecr_pig::{NodeId, NodePayload};
     use aecr_view::{
-        FACE_MAX_Z, FACE_MIN_Z, OverlayState, ProjectionMode, RenderMode, VisibilityMode,
+        FACE_MAX_Z, FACE_MIN_Z, OrbitCamera, OverlayState, ProjectionMode, RenderMode,
+        VisibilityMode,
     };
 
     use super::{
@@ -7758,6 +8108,7 @@ mod tests {
     };
     use crate::authoring::AuthoringTool;
     use crate::error::AppError;
+    use crate::gpu_compositor::{PointCloudTilePayload, PointGpuVertex};
     use crate::shortcuts::ShortcutAction;
 
     #[test]
@@ -9267,6 +9618,151 @@ mod tests {
                 .evaluate_schedule_cell_badges(&row, "length_m")
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn point_cloud_stream_frustum_streaming_bumps_revision() -> Result<(), AppError> {
+        let mut samples = Vec::new();
+        for i in 0..32 {
+            let t = f64::from(i) * 0.1;
+            samples.push(aecr_civil::PointSample {
+                xyz_m: [t, 0.5, 1.0],
+                intensity: 40_000,
+                classification: 6,
+                rgb: [200, 140, 100],
+            });
+        }
+        let handle = crate::io::build_point_cloud_stream_from_samples(
+            "unit-scan.las",
+            &samples,
+            Some(32647),
+        )?;
+        assert_eq!(handle.total_points, 32);
+        assert!(!handle.index.is_empty());
+
+        let mut state = AppState::new_blank_project()?;
+        state.camera = OrbitCamera::new(
+            [1.5, 0.5, 1.0],
+            0.0,
+            0.4,
+            10.0,
+            ProjectionMode::Perspective {
+                fov_y_rad: 45.0_f64.to_radians(),
+            },
+        )?;
+        let msg = state.attach_point_cloud_stream(handle, "point cloud")?;
+        assert!(msg.contains("EPSG:32647"));
+        assert_eq!(state.bus.graph().shared_coords().crs_epsg, Some(32647));
+        assert!(!state.point_cloud_tiles.is_empty());
+        let rev_loaded = state.point_cloud_revision;
+        assert!(rev_loaded >= 1);
+
+        // Aim camera far away so the tile leaves the view frustum and revision bumps.
+        state.camera = OrbitCamera::new(
+            [500.0, 500.0, 1.0],
+            0.0,
+            0.4,
+            10.0,
+            ProjectionMode::Perspective {
+                fov_y_rad: 45.0_f64.to_radians(),
+            },
+        )?;
+        let active_far = state.refresh_point_cloud_frustum()?;
+        assert_eq!(active_far, 0);
+        assert!(state.point_cloud_revision > rev_loaded);
+        Ok(())
+    }
+
+    #[test]
+    fn set_project_crs_applies_shared_coordinates_with_undo_parity() -> Result<(), AppError> {
+        let mut state = AppState::new_blank_project()?;
+        assert_eq!(state.bus.graph().shared_coords().crs_epsg, None);
+
+        let msg = state.set_project_crs(32647, [650_000.0, 1_520_000.0, 10.0], 12.5)?;
+        assert!(msg.contains("EPSG:32647"));
+        let coords = *state.bus.graph().shared_coords();
+        assert_eq!(coords.crs_epsg, Some(32647));
+        assert_eq!(coords.survey_point_m, [650_000.0, 1_520_000.0, 10.0]);
+        assert!((coords.true_north_rad - 12.5_f64.to_radians()).abs() < 1e-12);
+
+        state.undo()?;
+        assert_eq!(state.bus.graph().shared_coords().crs_epsg, None);
+
+        state.redo()?;
+        assert_eq!(state.bus.graph().shared_coords().crs_epsg, Some(32647));
+
+        assert!(state.set_project_crs(999_999, [0.0; 3], 0.0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn point_cloud_deviation_heatmap_and_scan_to_bim_stage_into_spatial_diff()
+    -> Result<(), AppError> {
+        let mut state = AppState::new_blank_project()?;
+        let _ = state.create_box_solid("RefWall", [0.0, 0.0, 0.0], [6.0, 0.2, 3.2])?;
+
+        // Three points off the y = 0.2 face: 2 mm (Ok/green), 10 mm (Warn/amber), 40 mm (Fail/red).
+        state.point_cloud_tiles = vec![Arc::new(PointCloudTilePayload {
+            tile_id: 1,
+            tile_origin_m: [3.0, 0.2, 1.6],
+            vertices: vec![
+                PointGpuVertex::new([0.0, 0.002, 0.0], 200, 200, 200, 255),
+                PointGpuVertex::new([0.0, 0.010, 0.0], 200, 200, 200, 255),
+                PointGpuVertex::new([0.0, 0.040, 0.0], 200, 200, 200, 255),
+            ],
+        })];
+        let rev_before = state.point_cloud_revision;
+        let dev_msg = state.run_point_cloud_deviation_heatmap()?;
+        assert!(dev_msg.contains("OK 1"));
+        assert!(dev_msg.contains("Warn 1"));
+        assert!(dev_msg.contains("Fail 1"));
+        assert!(state.point_cloud_revision > rev_before);
+
+        let summary = state
+            .point_cloud_deviation
+            .as_ref()
+            .ok_or_else(|| AppError::InvalidInput("missing point_cloud_deviation".to_owned()))?;
+        assert_eq!(summary.sample_count, 3);
+        assert_eq!(summary.ok_count, 1);
+        assert_eq!(summary.warn_count, 1);
+        assert_eq!(summary.fail_count, 1);
+        assert_eq!(
+            state.point_cloud_tiles[0].vertices[0].rgba8,
+            crate::gpu_compositor::pack_rgba8(34, 197, 94, 255)
+        );
+        assert_eq!(
+            state.point_cloud_tiles[0].vertices[1].rgba8,
+            crate::gpu_compositor::pack_rgba8(245, 158, 11, 255)
+        );
+        assert_eq!(
+            state.point_cloud_tiles[0].vertices[2].rgba8,
+            crate::gpu_compositor::pack_rgba8(239, 68, 68, 255)
+        );
+
+        // Synthetic vertical wall scan (12 x 10 = 120 points on y = 3.0) for Scan-to-BIM.
+        let mut wall_verts = Vec::new();
+        for ix in 0..12 {
+            for iz in 0..10 {
+                let x = (ix as f32) * 0.4;
+                let z = (iz as f32) * 0.32;
+                wall_verts.push(PointGpuVertex::new([x, 0.0, z], 180, 180, 180, 255));
+            }
+        }
+        state.point_cloud_tiles = vec![Arc::new(PointCloudTilePayload {
+            tile_id: 2,
+            tile_origin_m: [0.0, 3.0, 0.0],
+            vertices: wall_verts,
+        })];
+        let groups_before = state.diff_session.groups().len();
+        let scan_msg = state.run_scan_to_bim_extract()?;
+        assert!(scan_msg.contains("Staged Scan-to-BIM"));
+        assert_eq!(state.diff_session.groups().len(), groups_before + 1);
+        let staged =
+            state.diff_session.groups().last().ok_or_else(|| {
+                AppError::InvalidInput("missing staged Scan-to-BIM group".to_owned())
+            })?;
+        assert!(!staged.commands.is_empty());
         Ok(())
     }
 }

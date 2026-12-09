@@ -920,28 +920,142 @@ pub fn Inspector() -> Element {
                         }
                     }
                     InspectorTab::Meta => {
-                        if let Some(node) = selected_node {
-                            let short_hash: String =
-                                node.content_hash.to_hex().chars().take(12).collect();
-                            let guid_str = node.guid.as_str().to_owned();
-                            rsx! {
-                                div { class: "section-subtitle", "Parametric Intent Graph" }
-                                div { class: "form-grid",
-                                    span { class: "field-label", "Node ID" }
-                                    span { class: "field-value-mono tabular-nums", "#{node.id.get()}" }
-                                    span { class: "field-label", "Kind" }
-                                    span { class: "field-value-mono", "{node.kind:?}" }
-                                    span { class: "field-label", "GUID" }
-                                    span { class: "field-value-mono truncate", "{guid_str}" }
-                                    span { class: "field-label", "Merkle Hash" }
-                                    span { class: "field-value-mono tabular-nums", "{short_hash}" }
-                                    span { class: "field-label", "Inputs" }
-                                    span { class: "field-value-mono tabular-nums", "{node.inputs.len()} dep(s)" }
+                        let (
+                            crs_label,
+                            survey_pt_str,
+                            true_north_str,
+                            survey_pt_val,
+                            true_north_deg,
+                            has_point_cloud,
+                            pc_summary,
+                            pc_dev_summary,
+                        ) = {
+                            let app = state.read();
+                            let coords = *app.bus.graph().shared_coords();
+                            let crs_label = coords
+                                .crs_epsg
+                                .map_or_else(|| "Local".to_owned(), |code| format!("EPSG:{code}"));
+                            let sp = coords.survey_point_m;
+                            let survey_pt_str =
+                                format!("{:.2}, {:.2}, {:.2} m", sp[0], sp[1], sp[2]);
+                            let tn_deg = coords.true_north_rad.to_degrees();
+                            let true_north_str = format!("{tn_deg:.2}°");
+                            let has_pc = app.point_cloud_stream.is_some()
+                                || !app.point_cloud_tiles.is_empty();
+                            let pc_summary = if let Some(stream) = app.point_cloud_stream.as_ref() {
+                                format!(
+                                    "{} ({} pts · {} active)",
+                                    stream.source_name,
+                                    stream.total_points,
+                                    app.point_cloud_tiles.len()
+                                )
+                            } else if !app.point_cloud_tiles.is_empty() {
+                                format!("{} active tile(s)", app.point_cloud_tiles.len())
+                            } else {
+                                "None loaded".to_owned()
+                            };
+                            let pc_dev_summary = app.point_cloud_deviation.as_ref().map(|dev| {
+                                format!(
+                                    "OK {} · Warn {} · Fail {} · RMS {:.1} mm",
+                                    dev.ok_count, dev.warn_count, dev.fail_count, dev.rms_mm
+                                )
+                            });
+                            (
+                                crs_label,
+                                survey_pt_str,
+                                true_north_str,
+                                sp,
+                                tn_deg,
+                                has_pc,
+                                pc_summary,
+                                pc_dev_summary,
+                            )
+                        };
+                        rsx! {
+                            if let Some(node) = selected_node {
+                                {
+                                    let short_hash: String =
+                                        node.content_hash.to_hex().chars().take(12).collect();
+                                    let guid_str = node.guid.as_str().to_owned();
+                                    rsx! {
+                                        div { class: "section-subtitle", "Parametric Intent Graph" }
+                                        div { class: "form-grid",
+                                            span { class: "field-label", "Node ID" }
+                                            span { class: "field-value-mono tabular-nums", "#{node.id.get()}" }
+                                            span { class: "field-label", "Kind" }
+                                            span { class: "field-value-mono", "{node.kind:?}" }
+                                            span { class: "field-label", "GUID" }
+                                            span { class: "field-value-mono truncate", "{guid_str}" }
+                                            span { class: "field-label", "Merkle Hash" }
+                                            span { class: "field-value-mono tabular-nums", "{short_hash}" }
+                                            span { class: "field-label", "Inputs" }
+                                            span { class: "field-value-mono tabular-nums", "{node.inputs.len()} dep(s)" }
+                                        }
+                                    }
+                                }
+                            } else {
+                                div { class: "empty-hint", "Select an element to inspect PIG metadata." }
+                            }
+
+                            div { class: "section-subtitle", "Georeferencing (CRS) & Reality Capture" }
+                            div { class: "form-grid",
+                                span { class: "field-label", "CRS" }
+                                span { class: "field-value-mono tabular-nums", "{crs_label}" }
+                                span { class: "field-label", "Survey Point" }
+                                span { class: "field-value-mono tabular-nums", "{survey_pt_str}" }
+                                span { class: "field-label", "True North" }
+                                span { class: "field-value-mono tabular-nums", "{true_north_str}" }
+                                span { class: "field-label", "Point Cloud" }
+                                span { class: "field-value-mono truncate", "{pc_summary}" }
+                                if let Some(dev_str) = pc_dev_summary {
+                                    span { class: "field-label", "Deviation" }
+                                    span { class: "field-value-mono tabular-nums", "{dev_str}" }
                                 }
                             }
-                        } else {
-                            rsx! {
-                                div { class: "empty-hint", "Select an element to inspect PIG metadata." }
+                            div { class: "inspector-type-pills",
+                                button {
+                                    class: "lib-type-pill",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        if let Err(err) = app.set_project_crs(
+                                            32647,
+                                            survey_pt_val,
+                                            true_north_deg,
+                                        ) {
+                                            app.status_message = format!("CRS error: {err}");
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Set UTM 47N"
+                                }
+                                if has_point_cloud {
+                                    button {
+                                        class: "lib-type-pill",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            if let Err(err) =
+                                                app.run_point_cloud_deviation_heatmap()
+                                            {
+                                                app.status_message =
+                                                    format!("Deviation error: {err}");
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Deviation Map"
+                                    }
+                                    button {
+                                        class: "lib-type-pill",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            if let Err(err) = app.run_scan_to_bim_extract() {
+                                                app.status_message =
+                                                    format!("Scan-to-BIM error: {err}");
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Scan-to-BIM"
+                                    }
+                                }
                             }
                         }
                     }
@@ -2044,6 +2158,7 @@ fn snap_kind_label(kind: SnapKind) -> &'static str {
         SnapKind::Midpoint => "Midpoint",
         SnapKind::Center => "Center",
         SnapKind::Perpendicular => "Perp",
+        SnapKind::PointCloud => "Point Cloud",
         SnapKind::Nearest => "Nearest",
     }
 }

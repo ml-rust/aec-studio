@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use aecr::analytical::{export_pig_to_epanet_inp, export_saf_json};
 use aecr::coordination::{
@@ -20,7 +20,10 @@ use aecr_arch::{
     DoorSwing, FramingCutList, FramingMaterial, FramingProfile, LayerFunction, OpeningKind,
     OpeningSpec, WallAssembly, WallFramingRule, WallLayer, WallSpec, generate_wall_framing,
 };
-use aecr_civil::{E57StreamReader, LazStreamReader};
+use aecr_civil::{
+    DiskTileSource, E57StreamReader, LazStreamReader, OctreeBuildConfig, OctreeLodIndex,
+    OctreeTileCache, OutOfCoreOctreeBuilder, PointSample, extract_epsg_from_las_vlrs,
+};
 use aecr_cost::rebar::{
     BarBendingSchedule, bbs_to_csv, compile_bbs, generate_beam_cage, generate_column_cage,
 };
@@ -54,7 +57,7 @@ use mepr::duct::{
 };
 
 use crate::error::AppError;
-use crate::gpu_compositor::{DEFAULT_POINTS_PER_SLOT, PointCloudTilePayload};
+use crate::gpu_compositor::DEFAULT_POINTS_PER_SLOT;
 use crate::state::{AppState, DraftRecoveryBanner, PlanScopeBoxPreset, project_title_from_path};
 
 static HEADLESS_FILE_DIALOGS: AtomicBool = AtomicBool::new(false);
@@ -461,7 +464,91 @@ pub fn import_ifc_file(state: &mut AppState, path: &Path) -> Result<IfcImportRep
     Ok(report)
 }
 
-const MAX_DROPPED_POINT_CLOUD_TILES: usize = 32;
+/// Default byte budget for the out-of-core [`OctreeTileCache`] (128 MiB).
+pub const DEFAULT_POINT_CLOUD_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+static NEXT_POINT_CLOUD_SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+struct PointCloudScratchGuard {
+    dir: PathBuf,
+}
+
+impl Drop for PointCloudScratchGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Disk-backed out-of-core point-cloud streaming handle built via
+/// [`OutOfCoreOctreeBuilder::finish_to_disk`].
+#[derive(Debug, Clone)]
+pub struct PointCloudStreamHandle {
+    /// Spatial LOD index covering all disk-resident octree tiles.
+    pub index: OctreeLodIndex,
+    /// Shared disk tile source serving `.aeot` tile files on demand.
+    pub source: Arc<DiskTileSource>,
+    /// Byte-budgeted LRU cache streaming frustum-visible [`aecr_civil::TileGpuPayload`] tiles.
+    pub cache: OctreeTileCache,
+    /// Display name of the imported point-cloud file or dataset.
+    pub source_name: String,
+    /// Total number of points indexed in this octree.
+    pub total_points: u64,
+    /// Optional EPSG code detected from LAS GeoTIFF VLRs.
+    pub detected_epsg: Option<u32>,
+    _scratch_guard: Arc<PointCloudScratchGuard>,
+}
+
+fn alloc_point_cloud_scratch_dir() -> Result<PathBuf, AppError> {
+    let seq = NEXT_POINT_CLOUD_SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "aec_studio_point_cloud_{}_{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Builds a disk-backed [`PointCloudStreamHandle`] directly from an in-memory slice of
+/// [`PointSample`] records using [`OutOfCoreOctreeBuilder::finish_to_disk`].
+///
+/// # Errors
+///
+/// Returns [`AppError::Io`] or [`AppError::Civil`] if scratch directory creation or octree
+/// construction fails.
+pub fn build_point_cloud_stream_from_samples(
+    source_name: impl Into<String>,
+    samples: &[PointSample],
+    detected_epsg: Option<u32>,
+) -> Result<PointCloudStreamHandle, AppError> {
+    let scratch_dir = alloc_point_cloud_scratch_dir()?;
+    let guard = Arc::new(PointCloudScratchGuard {
+        dir: scratch_dir.clone(),
+    });
+    let build_dir = scratch_dir.join("build");
+    let tiles_dir = scratch_dir.join("tiles");
+    let config = OctreeBuildConfig {
+        max_points_per_tile: DEFAULT_POINTS_PER_SLOT as usize,
+        scratch_dir: build_dir,
+        ..OctreeBuildConfig::default()
+    };
+    let mut builder = OutOfCoreOctreeBuilder::new(config)?;
+    let chunk_size = DEFAULT_POINTS_PER_SLOT as usize;
+    for chunk in samples.chunks(chunk_size.max(1)) {
+        builder.push_chunk(chunk)?;
+    }
+    let total_points = builder.point_count();
+    let (index, source) = builder.finish_to_disk(&tiles_dir)?;
+    Ok(PointCloudStreamHandle {
+        index,
+        source: Arc::new(source),
+        cache: OctreeTileCache::new(DEFAULT_POINT_CLOUD_CACHE_BYTES),
+        source_name: source_name.into(),
+        total_points,
+        detected_epsg,
+        _scratch_guard: guard,
+    })
+}
 
 /// Loads an external federation geometry file (`.dxf`, `.stl`, `.obj`, `.glb`, `.gltf`) into a
 /// [`LinkedModel`] ready for coordination overlay display.
@@ -483,66 +570,101 @@ pub fn load_dropped_federation_model(path: &Path) -> Result<LinkedModel, AppErro
     Ok(model)
 }
 
-/// Streams a `.las` / `.laz` point cloud file into RTE [`PointCloudTilePayload`] chunks using
-/// [`LazStreamReader`], returning `(tiles, total_points)`.
+/// Streams a `.las` / `.laz` point cloud file into a disk-backed out-of-core
+/// [`PointCloudStreamHandle`] using [`LazStreamReader`] and
+/// [`OutOfCoreOctreeBuilder::finish_to_disk`], extracting any LAS GeoTIFF EPSG code.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Io`] or [`AppError::Civil`] if opening or decoding fails.
-pub fn load_point_cloud_las_tiles(
-    path: &Path,
-    start_tile_id: u64,
-) -> Result<(Vec<Arc<PointCloudTilePayload>>, usize), AppError> {
+/// Returns [`AppError::Io`] or [`AppError::Civil`] if opening, decoding, or indexing fails.
+pub fn load_point_cloud_las_stream(path: &Path) -> Result<PointCloudStreamHandle, AppError> {
     let file = std::fs::File::open(path)?;
     let mut reader = LazStreamReader::open(file)?;
+    let detected_epsg = extract_epsg_from_las_vlrs(reader.vlrs());
+    let scratch_dir = alloc_point_cloud_scratch_dir()?;
+    let guard = Arc::new(PointCloudScratchGuard {
+        dir: scratch_dir.clone(),
+    });
+    let build_dir = scratch_dir.join("build");
+    let tiles_dir = scratch_dir.join("tiles");
     let chunk_size = DEFAULT_POINTS_PER_SLOT as usize;
-    let mut tiles = Vec::new();
-    let mut total_points = 0_usize;
-    let mut next_tile_id = start_tile_id;
-
-    while tiles.len() < MAX_DROPPED_POINT_CLOUD_TILES {
+    let config = OctreeBuildConfig {
+        max_points_per_tile: chunk_size,
+        scratch_dir: build_dir,
+        ..OctreeBuildConfig::default()
+    };
+    let mut builder = OutOfCoreOctreeBuilder::new(config)?;
+    loop {
         let chunk = reader.read_chunk(chunk_size)?;
         if chunk.is_empty() {
             break;
         }
-        total_points = total_points.saturating_add(chunk.len());
-        if let Some(payload) = PointCloudTilePayload::from_samples(next_tile_id, &chunk) {
-            tiles.push(Arc::new(payload));
-            next_tile_id = next_tile_id.saturating_add(1);
-        }
+        builder.push_chunk(&chunk)?;
     }
-    Ok((tiles, total_points))
+    let total_points = builder.point_count();
+    let (index, source) = builder.finish_to_disk(&tiles_dir)?;
+    let source_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("point-cloud.las")
+        .to_owned();
+    Ok(PointCloudStreamHandle {
+        index,
+        source: Arc::new(source),
+        cache: OctreeTileCache::new(DEFAULT_POINT_CLOUD_CACHE_BYTES),
+        source_name,
+        total_points,
+        detected_epsg,
+        _scratch_guard: guard,
+    })
 }
 
-/// Streams an ASTM E57 (`.e57`) point cloud file into RTE [`PointCloudTilePayload`] chunks using
-/// [`E57StreamReader`], returning `(tiles, total_points)`.
+/// Streams an ASTM E57 (`.e57`) point cloud file into a disk-backed out-of-core
+/// [`PointCloudStreamHandle`] using [`E57StreamReader`] and
+/// [`OutOfCoreOctreeBuilder::finish_to_disk`].
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Io`] or [`AppError::Civil`] if opening or decoding fails.
-pub fn load_point_cloud_e57_tiles(
-    path: &Path,
-    start_tile_id: u64,
-) -> Result<(Vec<Arc<PointCloudTilePayload>>, usize), AppError> {
+/// Returns [`AppError::Io`] or [`AppError::Civil`] if opening, decoding, or indexing fails.
+pub fn load_point_cloud_e57_stream(path: &Path) -> Result<PointCloudStreamHandle, AppError> {
     let file = std::fs::File::open(path)?;
     let mut reader = E57StreamReader::open(file)?;
+    let scratch_dir = alloc_point_cloud_scratch_dir()?;
+    let guard = Arc::new(PointCloudScratchGuard {
+        dir: scratch_dir.clone(),
+    });
+    let build_dir = scratch_dir.join("build");
+    let tiles_dir = scratch_dir.join("tiles");
     let chunk_size = DEFAULT_POINTS_PER_SLOT as usize;
-    let mut tiles = Vec::new();
-    let mut total_points = 0_usize;
-    let mut next_tile_id = start_tile_id;
-
-    while tiles.len() < MAX_DROPPED_POINT_CLOUD_TILES {
+    let config = OctreeBuildConfig {
+        max_points_per_tile: chunk_size,
+        scratch_dir: build_dir,
+        ..OctreeBuildConfig::default()
+    };
+    let mut builder = OutOfCoreOctreeBuilder::new(config)?;
+    loop {
         let chunk = reader.read_chunk(chunk_size)?;
         if chunk.is_empty() {
             break;
         }
-        total_points = total_points.saturating_add(chunk.len());
-        if let Some(payload) = PointCloudTilePayload::from_samples(next_tile_id, &chunk) {
-            tiles.push(Arc::new(payload));
-            next_tile_id = next_tile_id.saturating_add(1);
-        }
+        builder.push_chunk(&chunk)?;
     }
-    Ok((tiles, total_points))
+    let total_points = builder.point_count();
+    let (index, source) = builder.finish_to_disk(&tiles_dir)?;
+    let source_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("point-cloud.e57")
+        .to_owned();
+    Ok(PointCloudStreamHandle {
+        index,
+        source: Arc::new(source),
+        cache: OctreeTileCache::new(DEFAULT_POINT_CLOUD_CACHE_BYTES),
+        source_name,
+        total_points,
+        detected_epsg: None,
+        _scratch_guard: guard,
+    })
 }
 
 /// Reads and validates an `.aecrt` [`ProjectTemplate`] file from disk.

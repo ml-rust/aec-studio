@@ -2,12 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_2;
+use std::sync::Arc;
 
 use aecr_arch::{LayerFunction, WallAssembly};
 use aecr_pig::{
     ActorId, AlignAxis, Command, ContentHash, ElementGuid, FamilyParamValue, MeasureResult, NodeId,
     NodeKind, NodePayload, PigGraph, PigNode, PlaceInstanceSpec, SnapCandidate, SnapEngine,
-    SnapMask, SnapQuery, align_nodes, copy_nodes, linear_array, measure_between, mirror_nodes,
+    SnapKind, SnapQuery, align_nodes, copy_nodes, linear_array, measure_between, mirror_nodes,
     move_nodes, offset_wall, rotate_nodes, split_wall_at, trim_extend_wall_to_line,
 };
 use aecr_view::Ray3;
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::error::AppError;
+use crate::gpu_compositor::PointCloudTilePayload;
 use crate::state::AppState;
 
 /// Default snap capture radius in meters for interactive viewport clicks.
@@ -561,6 +563,86 @@ pub fn ray_intersect_z_plane(ray: &Ray3, plane_z_m: f64) -> Option<[f64; 3]> {
     hit.iter().all(|v| v.is_finite()).then_some(hit)
 }
 
+/// Exact `f64` ray-cylinder nearest-point snap over active RTE [`PointCloudTilePayload`] tiles.
+///
+/// Reconstructs each candidate point relative to `ray.origin` in double precision
+/// (`(tile.tile_origin_m - ray.origin) + f64::from(pos_rel)`) so geodetic coordinates (such as
+/// UTM `500_000 m / 4_500_000 m`) maintain sub-millimeter accuracy.
+///
+/// Returns `Some((world_xyz_m, perpendicular_distance_m))` for the closest point inside the
+/// forward ray cylinder of radius `cylinder_radius_m`, or `None` when no point qualifies.
+#[must_use]
+pub fn snap_ray_to_point_cloud(
+    ray: &Ray3,
+    tiles: &[Arc<PointCloudTilePayload>],
+    cylinder_radius_m: f64,
+) -> Option<([f64; 3], f64)> {
+    if tiles.is_empty()
+        || !cylinder_radius_m.is_finite()
+        || cylinder_radius_m <= 0.0
+        || !ray.origin.iter().all(|v| v.is_finite())
+        || !ray.direction.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+
+    let dir_len = (ray.direction[0] * ray.direction[0]
+        + ray.direction[1] * ray.direction[1]
+        + ray.direction[2] * ray.direction[2])
+        .sqrt();
+    if !dir_len.is_finite() || dir_len <= 1e-12 {
+        return None;
+    }
+    let dir = [
+        ray.direction[0] / dir_len,
+        ray.direction[1] / dir_len,
+        ray.direction[2] / dir_len,
+    ];
+    let radius_sq = cylinder_radius_m * cylinder_radius_m;
+
+    let mut best_perp_sq = f64::INFINITY;
+    let mut best_t = f64::INFINITY;
+    let mut best_world: Option<[f64; 3]> = None;
+
+    for tile in tiles {
+        let origin_rel = [
+            tile.tile_origin_m[0] - ray.origin[0],
+            tile.tile_origin_m[1] - ray.origin[1],
+            tile.tile_origin_m[2] - ray.origin[2],
+        ];
+        for v in &tile.vertices {
+            let lx = f64::from(v.pos_rel[0]);
+            let ly = f64::from(v.pos_rel[1]);
+            let lz = f64::from(v.pos_rel[2]);
+            let vx = origin_rel[0] + lx;
+            let vy = origin_rel[1] + ly;
+            let vz = origin_rel[2] + lz;
+            let t = vx * dir[0] + vy * dir[1] + vz * dir[2];
+            if !t.is_finite() || t < 0.0 {
+                continue;
+            }
+            let px = vx - t * dir[0];
+            let py = vy - t * dir[1];
+            let pz = vz - t * dir[2];
+            let perp_sq = px * px + py * py + pz * pz;
+            if perp_sq <= radius_sq
+                && (perp_sq + 1e-12 < best_perp_sq
+                    || ((perp_sq - best_perp_sq).abs() <= 1e-12 && t < best_t))
+            {
+                best_perp_sq = perp_sq;
+                best_t = t;
+                best_world = Some([
+                    tile.tile_origin_m[0] + lx,
+                    tile.tile_origin_m[1] + ly,
+                    tile.tile_origin_m[2] + lz,
+                ]);
+            }
+        }
+    }
+
+    best_world.map(|pt| (pt, best_perp_sq.sqrt()))
+}
+
 impl AppState {
     /// Returns the active horizontal work-plane elevation `z` in meters.
     ///
@@ -582,8 +664,9 @@ impl AppState {
     /// Dispatches a viewport pointer click at pixel `(x_px, y_px)` under the active [`AuthoringTool`].
     ///
     /// In [`AuthoringTool::Select`] mode, performs BVH ray-picking selection via [`Self::pick_at`].
-    /// In all other authoring modes, casts `camera.screen_to_world_ray`, intersects the active
-    /// horizontal work plane (`z = self.active_level_z_m()`), and forwards the hit point to
+    /// In all other authoring modes, casts `camera.screen_to_world_ray`, checks 3D point-cloud
+    /// ray-cylinder snapping when enabled, otherwise intersects the active horizontal work plane
+    /// (`z = self.active_level_z_m()`), and forwards the hit point to
     /// [`Self::handle_viewport_world_click`].
     pub fn handle_viewport_pixel_click(
         &mut self,
@@ -602,6 +685,28 @@ impl AppState {
             f64::from(w.max(1)),
             f64::from(h.max(1)),
         )?;
+
+        if self.snaps_enabled
+            && self.snap_mask.point_cloud
+            && !self.point_cloud_tiles.is_empty()
+            && self.authoring.snap_tolerance_m.is_finite()
+            && self.authoring.snap_tolerance_m > 0.0
+            && let Some((pc_point, pc_dist)) = snap_ray_to_point_cloud(
+                &ray,
+                &self.point_cloud_tiles,
+                self.authoring.snap_tolerance_m,
+            )
+        {
+            let snap = SnapCandidate {
+                kind: SnapKind::PointCloud,
+                point: pc_point,
+                distance_m: pc_dist,
+                source_node: None,
+                secondary_node: None,
+            };
+            return self.dispatch_world_click_with_snap(pc_point, Some(snap));
+        }
+
         let plane_z = if self.authoring.active_tool == AuthoringTool::PlaceFamily {
             self.placement_level_z_m()
         } else {
@@ -615,8 +720,9 @@ impl AppState {
         self.handle_viewport_world_click(hit)
     }
 
-    /// Updates [`AuthoringSession::preview_cursor`] by intersecting the pointer ray with the
-    /// active family placement level plane (`z = self.placement_level_z_m()`).
+    /// Updates [`AuthoringSession::preview_cursor`] by checking 3D point-cloud snapping or
+    /// intersecting the pointer ray with the active family placement level plane
+    /// (`z = self.placement_level_z_m()`).
     pub fn update_family_preview_cursor(&mut self, x_px: f64, y_px: f64) -> Option<[f64; 3]> {
         if self.authoring.active_tool != AuthoringTool::PlaceFamily {
             return None;
@@ -626,13 +732,32 @@ impl AppState {
             .camera
             .screen_to_world_ray(x_px, y_px, f64::from(w.max(1)), f64::from(h.max(1)))
             .ok()?;
-        let hit = ray_intersect_z_plane(&ray, self.placement_level_z_m())?;
-        self.authoring.preview_cursor = Some(hit);
         let tol = if self.snaps_enabled {
             self.authoring.snap_tolerance_m
         } else {
             0.15
         };
+        if self.snaps_enabled
+            && self.snap_mask.point_cloud
+            && !self.point_cloud_tiles.is_empty()
+            && let Some((pc_point, pc_dist)) =
+                snap_ray_to_point_cloud(&ray, &self.point_cloud_tiles, tol)
+        {
+            self.authoring.last_snap = Some(SnapCandidate {
+                kind: SnapKind::PointCloud,
+                point: pc_point,
+                distance_m: pc_dist,
+                source_node: None,
+                secondary_node: None,
+            });
+            self.authoring.preview_cursor = Some(pc_point);
+            let _ = self
+                .authoring
+                .compute_alignment_guides(self.bus.graph(), pc_point, tol);
+            return Some(pc_point);
+        }
+        let hit = ray_intersect_z_plane(&ray, self.placement_level_z_m())?;
+        self.authoring.preview_cursor = Some(hit);
         let _ = self
             .authoring
             .compute_alignment_guides(self.bus.graph(), hit, tol);
@@ -654,13 +779,32 @@ impl AppState {
             .camera
             .screen_to_world_ray(x_px, y_px, f64::from(w.max(1)), f64::from(h.max(1)))
             .ok()?;
-        let hit = ray_intersect_z_plane(&ray, self.active_level_z_m())?;
-        self.authoring.preview_cursor = Some(hit);
         let tol = if self.snaps_enabled {
             self.authoring.snap_tolerance_m
         } else {
             0.15
         };
+        if self.snaps_enabled
+            && self.snap_mask.point_cloud
+            && !self.point_cloud_tiles.is_empty()
+            && let Some((pc_point, pc_dist)) =
+                snap_ray_to_point_cloud(&ray, &self.point_cloud_tiles, tol)
+        {
+            self.authoring.last_snap = Some(SnapCandidate {
+                kind: SnapKind::PointCloud,
+                point: pc_point,
+                distance_m: pc_dist,
+                source_node: None,
+                secondary_node: None,
+            });
+            self.authoring.preview_cursor = Some(pc_point);
+            let _ = self
+                .authoring
+                .compute_alignment_guides(self.bus.graph(), pc_point, tol);
+            return Some(pc_point);
+        }
+        let hit = ray_intersect_z_plane(&ray, self.active_level_z_m())?;
+        self.authoring.preview_cursor = Some(hit);
         let _ = self
             .authoring
             .compute_alignment_guides(self.bus.graph(), hit, tol);
@@ -732,14 +876,22 @@ impl AppState {
             let query = SnapQuery {
                 cursor: raw_point,
                 tolerance_m,
-                mask: SnapMask::all(),
+                mask: self.snap_mask,
             };
             SnapEngine::find_nearest(self.bus.graph(), &query)
         } else {
             None
         };
-        self.authoring.last_snap = snap;
         let snapped = snap.map_or(raw_point, |hit| hit.point);
+        self.dispatch_world_click_with_snap(snapped, snap)
+    }
+
+    fn dispatch_world_click_with_snap(
+        &mut self,
+        snapped: [f64; 3],
+        snap: Option<SnapCandidate>,
+    ) -> Result<String, AppError> {
+        self.authoring.last_snap = snap;
 
         match self.authoring.active_tool {
             AuthoringTool::Select => {
@@ -2434,6 +2586,92 @@ mod tests {
         session.pending_start = None;
         let guides_ep = session.compute_alignment_guides(state.bus.graph(), [6.04, 3.0, 0.0], 0.2);
         assert!(guides_ep.iter().any(|g| g.label == "Align X"));
+        Ok(())
+    }
+
+    #[test]
+    fn point_cloud_ray_cylinder_snap_hits_utm_point_within_1mm() -> Result<(), AppError> {
+        use std::sync::Arc;
+
+        use aecr_pig::SnapKind;
+        use aecr_view::{OrbitCamera, ProjectionMode, Ray3};
+
+        use super::{AuthoringTool, snap_ray_to_point_cloud};
+        use crate::gpu_compositor::{PointCloudTilePayload, PointGpuVertex};
+
+        let target_utm = [500_123.456, 4_500_789.123, 12.345];
+        let tile = Arc::new(PointCloudTilePayload {
+            tile_id: 7,
+            tile_origin_m: [500_123.0, 4_500_789.0, 12.0],
+            vertices: vec![
+                PointGpuVertex::new([0.456_f32, 0.123_f32, 0.345_f32], 220, 180, 140, 255),
+                PointGpuVertex::new([2.5_f32, -1.5_f32, 0.0_f32], 120, 160, 200, 255),
+            ],
+        });
+
+        let ray = Ray3 {
+            origin: [
+                target_utm[0] + 0.002,
+                target_utm[1] - 0.001,
+                target_utm[2] + 10.0,
+            ],
+            direction: [0.0, 0.0, -1.0],
+        };
+        let (snapped_pt, perp_dist) = snap_ray_to_point_cloud(&ray, &[Arc::clone(&tile)], 0.05)
+            .ok_or_else(|| {
+                AppError::InvalidInput("expected ray-cylinder point-cloud snap".to_owned())
+            })?;
+        let err_m = (snapped_pt[0] - target_utm[0])
+            .hypot(snapped_pt[1] - target_utm[1])
+            .hypot(snapped_pt[2] - target_utm[2]);
+        assert!(err_m < 1e-3, "UTM snap error {err_m} m exceeds 1 mm");
+        assert!(perp_dist < 0.003);
+
+        let mut state = AppState::new_blank_project()?;
+        state.viewport_size = (800, 600);
+        state.camera = OrbitCamera::new(
+            target_utm,
+            0.0,
+            0.5,
+            12.0,
+            ProjectionMode::Perspective {
+                fov_y_rad: 45.0_f64.to_radians(),
+            },
+        )?;
+        state.point_cloud_tiles = vec![tile];
+        state.set_authoring_tool(AuthoringTool::Measure);
+
+        let preview = state
+            .update_authoring_preview_cursor(400.0, 300.0)
+            .ok_or_else(|| {
+                AppError::InvalidInput("expected preview point-cloud snap".to_owned())
+            })?;
+        let preview_err = (preview[0] - target_utm[0])
+            .hypot(preview[1] - target_utm[1])
+            .hypot(preview[2] - target_utm[2]);
+        assert!(
+            preview_err < 1e-3,
+            "preview snap error {preview_err} m exceeds 1 mm"
+        );
+        let last_snap = state
+            .authoring
+            .last_snap
+            .ok_or_else(|| AppError::InvalidInput("missing last_snap on preview".to_owned()))?;
+        assert_eq!(last_snap.kind, SnapKind::PointCloud);
+
+        let _ = state.handle_viewport_pixel_click(400.0, 300.0)?;
+        let click_snap = state
+            .authoring
+            .last_snap
+            .ok_or_else(|| AppError::InvalidInput("missing last_snap on click".to_owned()))?;
+        assert_eq!(click_snap.kind, SnapKind::PointCloud);
+        let click_err = (click_snap.point[0] - target_utm[0])
+            .hypot(click_snap.point[1] - target_utm[1])
+            .hypot(click_snap.point[2] - target_utm[2]);
+        assert!(
+            click_err < 1e-3,
+            "click snap error {click_err} m exceeds 1 mm"
+        );
         Ok(())
     }
 }
