@@ -7,6 +7,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-09
+
+### Added
+
+- `sheets`: add `ScopeBox` crop preset switcher (`Full | Core | East | West`) + `Clip Anno` toggle in `PlanSheet2DView`, and Sanitary Sewerage L-Section (`C-201`) + Manhole Schedule (`C-202`) sheet modes in `CivilSheetView` powered by `aecr::civil_draw`.
+- `schedules`: add Door & Window vector thumbnail schedule (`Elevation`, `Plan`, `Section` native SVG previews) and rule-driven Framing Cut-List (KPI cards, bar-cut table, CSV export) modes in `ScheduleView`.
+- `electrical`: add balanced 7-way `DB-L02` `PanelSchedule` card in the Electrical Inspector and toggleable `Panel Schedule` table in the SLD bottom drawer.
+- `release`: add opt-in Windows Authenticode signing, macOS `codesign` + `notarytool` notarization, and Linux `.deb` + opt-in GPG-signed APT repository metadata hooks in `.github/workflows/release.yml`.
+
+### Changed
+
+- `deps`: upgrade workspace engine dependencies to `aecr 0.21`.
+
 ## [0.20.0] - 2026-12-09
 
 ### Added
