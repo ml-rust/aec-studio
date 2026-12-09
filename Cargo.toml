@@ -17,16 +17,16 @@ name = "aec-studio-screenshots"
 path = "src/bin/aec-studio-screenshots.rs"
 
 [dependencies]
-aecr = { version = "0.22", features = ["wgpu", "store"] }
-aecr-ai = "0.22"
-aecr-arch = "0.22"
-aecr-axp = "0.22"
-aecr-civil = "0.22"
-aecr-cost = "0.22"
-aecr-draw = "0.22"
-aecr-pig = { version = "0.22", default-features = false, features = ["store"] }
-aecr-sync = "0.22"
-aecr-view = { version = "0.22", features = ["wgpu"] }
+aecr = { version = "0.23", features = ["wgpu", "store"] }
+aecr-ai = "0.23"
+aecr-arch = "0.23"
+aecr-axp = "0.23"
+aecr-civil = "0.23"
+aecr-cost = "0.23"
+aecr-draw = "0.23"
+aecr-pig = { version = "0.23", default-features = false, features = ["store"] }
+aecr-sync = "0.23"
+aecr-view = { version = "0.23", features = ["wgpu"] }
 anyrender = "0.15"
 anyrender_vello_cpu = "0.19"
 anyrender_vello_gpu = "0.12"
@@ -40,6 +40,7 @@ bytes = "1"
 cadr = { version = "0.5.1", default-features = false }
 dioxus-native = { version = "0.8.0-alpha.4", features = ["prelude"] }
 electr = { version = "0.2", default-features = false }
+ifcr = { version = "0.6", default-features = false }
 kurbo = "0.13"
 mepr = { version = "0.2", default-features = false }
 numr = { version = "1.1", default-features = false, features = ["wgpu", "wgpu-raw-interop"] }
@@ -56,7 +57,7 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "syn
 wgpu_context = "0.11"
 
 [dev-dependencies]
-aecr-sync = { version = "0.22", features = ["server"] }
+aecr-sync = { version = "0.23", features = ["server"] }
 
 [lints.rust]
 unsafe_code = "forbid"
