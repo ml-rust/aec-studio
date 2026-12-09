@@ -249,6 +249,9 @@ pub fn DetachedAssistantRoot(props: DetachedAssistantProps) -> Element {
                 style { "{TOKENS_CSS}" }
                 style { "{LAYOUT_CSS}" }
                 style { "{THEME_CSS}" }
+                if let Some(ref css) = crate::fonts::font_override_css() {
+                    style { "{css}" }
+                }
                 div { class: "assistant-detached-shell", "data-theme": "dark",
                     div { class: "empty-hint", "Failed to initialize Assistant window: {err}" }
                 }
@@ -277,6 +280,9 @@ pub fn DetachedAssistantRoot(props: DetachedAssistantProps) -> Element {
         style { "{TOKENS_CSS}" }
         style { "{LAYOUT_CSS}" }
         style { "{THEME_CSS}" }
+        if let Some(ref css) = crate::fonts::font_override_css() {
+            style { "{css}" }
+        }
         div {
             class: "assistant-detached-shell",
             "data-theme": "{theme_attr}",

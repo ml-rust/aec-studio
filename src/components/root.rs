@@ -352,6 +352,9 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 style { "{TOKENS_CSS}" }
                 style { "{LAYOUT_CSS}" }
                 style { "{THEME_CSS}" }
+                if let Some(ref css) = crate::fonts::font_override_css() {
+                    style { "{css}" }
+                }
                 div { class: "studio-shell", "data-theme": initial_theme.as_attr(),
                     div { class: "empty-hint", "Failed to initialize AEC Studio: {err}" }
                 }
@@ -465,6 +468,9 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         style { "{TOKENS_CSS}" }
         style { "{LAYOUT_CSS}" }
         style { "{THEME_CSS}" }
+        if let Some(ref css) = crate::fonts::font_override_css() {
+            style { "{css}" }
+        }
         if has_window {
             GlobalShortcutsHost {}
         }

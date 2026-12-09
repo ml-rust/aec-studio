@@ -38,7 +38,7 @@
 
 .brand-title {
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text-primary);
 }
@@ -1121,7 +1121,7 @@
 /* Dedicated View Headers & KPI Cards */
 .view-title {
   font-size: 17px;
-  font-weight: 500;
+  font-weight: 600;
   letter-spacing: -0.015em;
   color: var(--text-primary);
 }
@@ -1152,7 +1152,7 @@
 
 .kpi-value {
   font-size: 20px;
-  font-weight: 500;
+  font-weight: 600;
   letter-spacing: -0.02em;
   color: var(--text-primary);
 }
@@ -5045,7 +5045,7 @@
 .assistant-header-title {
   font-family: var(--font-sans);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--text-primary);
   white-space: nowrap;
   flex-shrink: 0;
@@ -5056,7 +5056,7 @@
   border-radius: var(--radius-pill);
   font-family: var(--font-sans);
   font-size: 10px;
-  font-weight: 500;
+  font-weight: 600;
   white-space: nowrap;
 }
 
@@ -5088,7 +5088,7 @@
   background-color: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent);
-  font-weight: 500;
+  font-weight: 600;
 }
 
 .assistant-icon-btn {
@@ -5103,7 +5103,7 @@
   background-color: transparent;
   color: var(--text-secondary);
   font-family: var(--font-sans);
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1;
   cursor: pointer;
   flex-shrink: 0;
@@ -5152,7 +5152,7 @@
 .assistant-drop-banner-title {
   font-family: var(--font-sans);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--accent);
 }
 
@@ -5426,7 +5426,7 @@
   font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--text-primary);
 }
 
@@ -5462,7 +5462,7 @@
   border-top: 1px solid var(--border-subtle);
 }
 
-/* Markdown Message Prose (weights strictly 400 / 500, tabular-nums tables) */
+/* Markdown Message Prose (Geist 400 / 600 / 700, tabular-nums tables) */
 .md-root {
   display: flex;
   flex-direction: column;
@@ -5473,16 +5473,16 @@
 
 .md-h1 {
   font-family: var(--font-sans);
-  font-size: 14px;
-  font-weight: 500;
+  font-size: 14.5px;
+  font-weight: 700;
   color: var(--text-primary);
   margin-top: 2px;
 }
 
 .md-h2 {
   font-family: var(--font-sans);
-  font-size: 13px;
-  font-weight: 500;
+  font-size: 13.5px;
+  font-weight: 600;
   color: var(--text-primary);
   margin-top: 2px;
 }
@@ -5490,20 +5490,20 @@
 .md-h3 {
   font-family: var(--font-sans);
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--text-primary);
 }
 
 .md-p {
   font-family: var(--font-sans);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 400;
   line-height: 1.5;
   color: var(--text-primary);
 }
 
 .md-bold {
-  font-weight: 500;
+  font-weight: 600;
   color: var(--text-primary);
 }
 
@@ -5557,7 +5557,7 @@
 .md-table th {
   text-align: left;
   padding: 5px 8px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--text-secondary);
   background-color: var(--bg-elevated);
   border-bottom: 1px solid var(--border-subtle);
@@ -5729,7 +5729,7 @@
   color: var(--accent);
   font-family: var(--font-sans);
   font-size: 10px;
-  font-weight: 500;
+  font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5746,9 +5746,9 @@
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
   color: var(--text-secondary);
-  font-family: var(--font-sans);
-  font-size: 11.5px;
-  font-weight: 500;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
   cursor: pointer;
   flex-shrink: 0;
 }
@@ -5811,7 +5811,7 @@
   color: #ffffff;
   font-family: var(--font-sans);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
 }
@@ -5829,7 +5829,7 @@
   color: #ffffff;
   font-family: var(--font-sans);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
 }
@@ -5860,8 +5860,8 @@
 
 .playbook-title {
   font-family: var(--font-sans);
-  font-size: 12px;
-  font-weight: 500;
+  font-size: 11.5px;
+  font-weight: 600;
   color: var(--text-primary);
 }
 
@@ -6009,7 +6009,7 @@
   border-radius: var(--radius-sm);
   font-family: var(--font-sans);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 600;
 }
 
 .assistant-conn-badge.is-ok {

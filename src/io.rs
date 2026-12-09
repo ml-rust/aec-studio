@@ -667,7 +667,7 @@ fn apply_bundled_svg_fonts(svg: &str) -> String {
             let family = if is_sheet_mono_text(layer, content) {
                 "JetBrains Mono, monospace"
             } else {
-                "Inter, sans-serif"
+                "Geist, sans-serif"
             };
             out.push_str(&line.replace(
                 "font-family=\"Helvetica, Arial, sans-serif\"",
@@ -701,7 +701,7 @@ pub fn compile_plan_sheet_bytes(
 /// Supported civil Plan-and-Profile production sheet export formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CivilSheetExportFormat {
-    /// Deterministic Scalable Vector Graphics (SVG) with bundled `Inter` typography.
+    /// Deterministic Scalable Vector Graphics (SVG) with bundled `Geist` typography.
     Svg,
     /// Pure-Rust vector PDF document.
     Pdf,
@@ -1637,7 +1637,7 @@ mod tests {
 
         let svg_text = std::fs::read_to_string(&svg_path)?;
         assert!(svg_text.contains("<svg"));
-        assert!(svg_text.contains("font-family=\"Inter, sans-serif\""));
+        assert!(svg_text.contains("font-family=\"Geist, sans-serif\""));
         assert!(svg_text.contains("font-family=\"JetBrains Mono, monospace\""));
         assert!(!svg_text.contains("Helvetica"));
         assert!(svg_text.contains("6,000"));

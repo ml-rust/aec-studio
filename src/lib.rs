@@ -55,8 +55,8 @@ pub use components::{
 pub use dxf_underlay::{DxfUnderlay, DxfUnderlaySegment, DxfUnits};
 pub use error::AppError;
 pub use fonts::{
-    INTER_MEDIUM_TTF, INTER_REGULAR_TTF, JETBRAINS_MONO_TTF, build_bundled_font_context,
-    register_bundled_fonts,
+    GEIST_BOLD_TTF, GEIST_MEDIUM_TTF, GEIST_REGULAR_TTF, GEIST_SEMIBOLD_TTF, JETBRAINS_MONO_TTF,
+    build_bundled_font_context, font_override_css, register_bundled_fonts,
 };
 pub use gpu_compositor::{FrameUniforms, GpuCompositor, InstanceBatch, MeshSlice};
 pub use gpu_sentinel::{

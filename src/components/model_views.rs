@@ -379,22 +379,22 @@ pub fn PlanSheet2DView() -> Element {
                                     // Crisp Section A-A target labels, North Arrow label & structural member tags
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 16.190%; top: 49.158%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 8.5px; font-weight: 500; color: #0f172a; transform: translate(-50%, -50%);",
+                                        style: "left: 16.190%; top: 49.158%; font-family: \"Geist\", sans-serif; font-variant-numeric: tabular-nums; font-size: 8.5px; font-weight: 500; color: #0f172a; transform: translate(-50%, -50%);",
                                         "A"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 75.714%; top: 49.158%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 8.5px; font-weight: 500; color: #0f172a; transform: translate(-50%, -50%);",
+                                        style: "left: 75.714%; top: 49.158%; font-family: \"Geist\", sans-serif; font-variant-numeric: tabular-nums; font-size: 8.5px; font-weight: 500; color: #0f172a; transform: translate(-50%, -50%);",
                                         "A"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 75.714%; top: 51.55%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 6.8px; font-weight: 500; color: #0f172a; transform: translate(-50%, -50%);",
+                                        style: "left: 75.714%; top: 51.55%; font-family: \"Geist\", sans-serif; font-variant-numeric: tabular-nums; font-size: 6.8px; font-weight: 500; color: #0f172a; transform: translate(-50%, -50%);",
                                         "A–A"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 89.05%; top: 18.2%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 9.5px; font-weight: 500; color: #0f172a; transform: translate(-50%, -50%);",
+                                        style: "left: 89.05%; top: 18.2%; font-family: \"Geist\", sans-serif; font-variant-numeric: tabular-nums; font-size: 9.5px; font-weight: 500; color: #0f172a; transform: translate(-50%, -50%);",
                                         "N"
                                     }
                                     span { class: "sheet-member-tag", style: "left: 27.6%; top: 61.1%;", "C-201" }
@@ -409,42 +409,42 @@ pub fn PlanSheet2DView() -> Element {
                                     // Revision cloud callout & linked Title Block Revision Table labels
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 73.81%; top: 60.05%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 7.2px; font-weight: 500; color: #dc2626; transform: translate(-50%, -50%);",
+                                        style: "left: 73.81%; top: 60.05%; font-family: \"Geist\", sans-serif; font-variant-numeric: tabular-nums; font-size: 7.2px; font-weight: 500; color: #dc2626; transform: translate(-50%, -50%);",
                                         "1"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 75.4%; top: 59.95%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 7.2px; font-weight: 500; color: #dc2626; transform: translate(0, -50%);",
+                                        style: "left: 75.4%; top: 59.95%; font-family: \"Geist\", sans-serif; font-variant-numeric: tabular-nums; font-size: 7.2px; font-weight: 500; color: #dc2626; transform: translate(0, -50%);",
                                         "REV 01 · C-204 BEAM-COLUMN JOINT"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 70.1%; top: 72.15%; font-family: \"Inter\", sans-serif; font-size: 6.8px; font-weight: 500; color: #334155; transform: translate(0, -50%);",
+                                        style: "left: 70.1%; top: 72.15%; font-family: \"Geist\", sans-serif; font-size: 6.8px; font-weight: 500; color: #334155; transform: translate(0, -50%);",
                                         "REV"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 74.8%; top: 72.15%; font-family: \"Inter\", sans-serif; font-size: 6.8px; font-weight: 500; color: #334155; transform: translate(0, -50%);",
+                                        style: "left: 74.8%; top: 72.15%; font-family: \"Geist\", sans-serif; font-size: 6.8px; font-weight: 500; color: #334155; transform: translate(0, -50%);",
                                         "DATE"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 81.1%; top: 72.15%; font-family: \"Inter\", sans-serif; font-size: 6.8px; font-weight: 500; color: #334155; transform: translate(0, -50%);",
+                                        style: "left: 81.1%; top: 72.15%; font-family: \"Geist\", sans-serif; font-size: 6.8px; font-weight: 500; color: #334155; transform: translate(0, -50%);",
                                         "REVISION DESCRIPTION"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 71.75%; top: 74.85%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 7.0px; font-weight: 500; color: #dc2626; transform: translate(0, -50%);",
+                                        style: "left: 71.75%; top: 74.85%; font-family: \"Geist\", sans-serif; font-variant-numeric: tabular-nums; font-size: 7.0px; font-weight: 500; color: #dc2626; transform: translate(0, -50%);",
                                         "01"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 74.8%; top: 74.85%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 6.8px; font-weight: 500; color: #0f172a; transform: translate(0, -50%);",
+                                        style: "left: 74.8%; top: 74.85%; font-family: \"Geist\", sans-serif; font-variant-numeric: tabular-nums; font-size: 6.8px; font-weight: 500; color: #0f172a; transform: translate(0, -50%);",
                                         "2026-12-06"
                                     }
                                     span {
                                         class: "sheet-text-label",
-                                        style: "left: 81.1%; top: 74.85%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 6.8px; font-weight: 500; color: #dc2626; transform: translate(0, -50%);",
+                                        style: "left: 81.1%; top: 74.85%; font-family: \"Geist\", sans-serif; font-variant-numeric: tabular-nums; font-size: 6.8px; font-weight: 500; color: #dc2626; transform: translate(0, -50%);",
                                         "C-204 BEAM-COLUMN JOINT"
                                     }
                                     }
@@ -3029,7 +3029,7 @@ fn render_sheet_text_overlay(
     let top_pct = ((sheet_height_mm - adjusted_y_mm) / sheet_height_mm) * 100.0;
     let px_per_mm = 636.0 / sheet_height_mm;
     let font_px = (height_mm * px_per_mm * 1.05).clamp(7.5, 16.0);
-    let font_family = "\"Inter\", sans-serif";
+    let font_family = "\"Geist\", sans-serif";
     let transform = if is_west_dim {
         "translate(-50%, -50%) rotate(-90deg)".to_owned()
     } else {
@@ -3081,7 +3081,7 @@ fn render_civil_sheet_text_overlay(
         TextAlign::Right => "-100%",
     };
     let inline_style = format!(
-        "left: {left_pct:.3}%; top: {top_pct:.3}%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: {font_px:.1}px; color: {hex}; transform: translate({translate_x}, -72%);"
+        "left: {left_pct:.3}%; top: {top_pct:.3}%; font-family: \"Geist\", sans-serif; font-variant-numeric: tabular-nums; font-size: {font_px:.1}px; color: {hex}; transform: translate({translate_x}, -72%);"
     );
     rsx! {
         span {
