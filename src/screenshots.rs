@@ -1,7 +1,7 @@
 //! Pure-Rust headless screenshot capture for `AEC Studio` via `DioxusDocument`,
 //! `blitz-paint`, `anyrender_vello_cpu`, and `png`.
 //!
-//! Captures the two-part 23-shot zero-overlap suite across Dark and Light themes (`46 PNGs`).
+//! Captures the two-part 24-shot zero-overlap suite across Dark and Light themes (`48 PNGs`).
 
 use std::path::{Path, PathBuf};
 
@@ -64,6 +64,8 @@ pub struct ScreenshotSpec {
     pub inspector_tab: InspectorTab,
     /// Optional collapsible bottom drawer tab (`None` = closed).
     pub bottom_drawer: Option<BottomDrawerTab>,
+    /// Whether the Electrical SLD bottom drawer starts toggled to the DB-L02 Panel Schedule view.
+    pub initial_electrical_panel_schedule: bool,
     /// Whether side-by-side multi-view split (`Level 02 Plan` + `3D Structure`) is enabled.
     pub multiview_split: bool,
     /// Whether the 3D section box cut is active.
@@ -107,6 +109,7 @@ impl ScreenshotSpec {
             browser_tab: BrowserTab::Model,
             inspector_tab: InspectorTab::Properties,
             bottom_drawer: None,
+            initial_electrical_panel_schedule: false,
             multiview_split: false,
             section_cut: false,
             selected_name: None,
@@ -159,11 +162,11 @@ pub fn seed_assistant_demo_conversation(ui: &mut AssistantUiState) {
     });
 }
 
-/// Returns the two-part 23-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
-/// themes at `1440 x 900` (`46 PNGs` total).
+/// Returns the two-part 24-shot zero-overlap `AEC Studio` suite across both `Dark` and `Light`
+/// themes at `1440 x 900` (`48 PNGs` total).
 #[must_use]
 pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
-    let mut shots = Vec::with_capacity(46);
+    let mut shots = Vec::with_capacity(48);
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
         // Part 1 (Hero — 6 shots)
         let mut beam = ScreenshotSpec::new(
@@ -386,6 +389,21 @@ pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
         electrical_sld.selected_name = None;
         shots.push(electrical_sld);
 
+        let mut panel_schedule = ScreenshotSpec::new(
+            "studio-panel-schedule",
+            StudioView::Model3D,
+            theme,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+        );
+        panel_schedule.show_electrical = true;
+        panel_schedule.browser_tab = BrowserTab::Model;
+        panel_schedule.inspector_tab = InspectorTab::Properties;
+        panel_schedule.bottom_drawer = Some(BottomDrawerTab::ElectricalSld);
+        panel_schedule.initial_electrical_panel_schedule = true;
+        panel_schedule.selected_name = None;
+        shots.push(panel_schedule);
+
         let mut thermal_env = ScreenshotSpec::new(
             "studio-thermal-envelope",
             StudioView::Model3D,
@@ -472,6 +490,7 @@ pub fn render_shot_rgba8(spec: &ScreenshotSpec) -> Result<Vec<u8>, AppError> {
             initial_browser_tab: spec.browser_tab,
             initial_inspector_tab: spec.inspector_tab,
             initial_bottom_drawer: spec.bottom_drawer,
+            initial_electrical_panel_schedule: spec.initial_electrical_panel_schedule,
             initial_multiview_split: spec.multiview_split,
             initial_section_cut: spec.section_cut,
             initial_selected_name: spec.selected_name,
@@ -589,18 +608,19 @@ mod tests {
     #[test]
     fn default_studio_shots_covers_eighteen_views_in_both_themes() {
         let shots = default_studio_shots();
-        assert_eq!(shots.len(), 46);
+        assert_eq!(shots.len(), 48);
         let dark_count = shots.iter().filter(|s| s.theme == ThemeMode::Dark).count();
         let light_count = shots.iter().filter(|s| s.theme == ThemeMode::Light).count();
-        assert_eq!(dark_count, 23);
-        assert_eq!(light_count, 23);
+        assert_eq!(dark_count, 24);
+        assert_eq!(light_count, 24);
 
         let dark_slugs: HashSet<&str> = shots
             .iter()
             .filter(|s| s.theme == ThemeMode::Dark)
             .map(|s| s.slug)
             .collect();
-        assert_eq!(dark_slugs.len(), 23);
+        assert_eq!(dark_slugs.len(), 24);
+        assert!(dark_slugs.contains("studio-panel-schedule"));
         assert!(dark_slugs.contains("studio-civil-sheet"));
         assert!(dark_slugs.contains("studio-authoring-beam"));
         assert!(dark_slugs.contains("studio-fea-results"));
@@ -657,10 +677,23 @@ mod tests {
                 s.slug == "studio-electrical-sld"
                     && s.show_electrical
                     && s.bottom_drawer == Some(BottomDrawerTab::ElectricalSld)
+                    && !s.initial_electrical_panel_schedule
                     && s.selected_name.is_none()
             })
             .count();
         assert_eq!(electrical_shots, 2);
+
+        let panel_schedule_shots = shots
+            .iter()
+            .filter(|s| {
+                s.slug == "studio-panel-schedule"
+                    && s.show_electrical
+                    && s.bottom_drawer == Some(BottomDrawerTab::ElectricalSld)
+                    && s.initial_electrical_panel_schedule
+                    && s.selected_name.is_none()
+            })
+            .count();
+        assert_eq!(panel_schedule_shots, 2);
 
         let thermal_shots = shots
             .iter()

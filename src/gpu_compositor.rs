@@ -1,8 +1,9 @@
 //! Zero-readback GPU viewport compositor on `anyrender_vello_gpu`'s shared `wgpu` device.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use aecr_pig::NodeId;
 use aecr_view::{OverlayState, RenderMode, VisibilityMode};
@@ -37,6 +38,109 @@ const DARK_WIRE_COLOR: [f32; 4] = [0.48, 0.68, 0.94, 1.0];
 const LIGHT_WIRE_COLOR: [f32; 4] = [0.15, 0.28, 0.48, 1.0];
 
 const DEFAULT_WIRE_WIDTH_PX: f32 = 1.25;
+
+/// Default fixed-VRAM slot capacity of [`PointCloudGpuRing`].
+pub const DEFAULT_POINT_CLOUD_MAX_SLOTS: usize = 64;
+/// Default point vertex capacity per fixed-VRAM slot in [`PointCloudGpuRing`].
+pub const DEFAULT_POINTS_PER_SLOT: u32 = 16_384;
+/// Number of rotating staging buffers in [`PointCloudGpuRing`]'s upload ring.
+pub const POINT_CLOUD_STAGING_FRAMES: usize = 3;
+const DEFAULT_STAGING_SLOTS_PER_FRAME: usize = 8;
+const DEFAULT_POINT_SIZE_PX: f32 = 3.5;
+
+/// Relative-to-Eye (RTE) circular-disc screen-aligned quad point-cloud WGSL shader.
+const POINT_CLOUD_WGSL_SHADER: &str = r"
+struct PointCloudFrameUniforms {
+    view_proj_cam_rel: mat4x4<f32>,
+    viewport_point_px: vec4<f32>,
+};
+
+struct PointSlotUniform {
+    tile_cam_offset_m: vec4<f32>,
+    first_point: u32,
+    point_count: u32,
+    pad0: u32,
+    pad1: u32,
+};
+
+struct PointGpuVertex {
+    pos_rel: vec3<f32>,
+    rgba8: u32,
+};
+
+@group(0) @binding(0) var<uniform> pc_frame: PointCloudFrameUniforms;
+@group(0) @binding(1) var<storage, read> pc_slots: array<PointSlotUniform>;
+@group(0) @binding(2) var<storage, read> pc_points: array<PointGpuVertex>;
+
+struct PointVertexOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) quad_uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+fn unpack_rgba8_unorm(packed: u32) -> vec4<f32> {
+    let r = f32(packed & 0xFFu) / 255.0;
+    let g = f32((packed >> 8u) & 0xFFu) / 255.0;
+    let b = f32((packed >> 16u) & 0xFFu) / 255.0;
+    let a = f32((packed >> 24u) & 0xFFu) / 255.0;
+    return vec4<f32>(r, g, b, a);
+}
+
+@vertex
+fn vs_point_cloud_rte(
+    @builtin(vertex_index) vidx: u32,
+    @builtin(instance_index) slot_idx: u32,
+) -> PointVertexOut {
+    let slot = pc_slots[slot_idx];
+    let pt_local = vidx / 6u;
+    let corner = vidx % 6u;
+
+    var out: PointVertexOut;
+    if (pt_local >= slot.point_count) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.quad_uv = vec2<f32>(2.0, 2.0);
+        out.color = vec4<f32>(0.0);
+        return out;
+    }
+
+    let pt = pc_points[slot.first_point + pt_local];
+    let cam_rel_pos = slot.tile_cam_offset_m.xyz + pt.pos_rel;
+    let clip_center = pc_frame.view_proj_cam_rel * vec4<f32>(cam_rel_pos, 1.0);
+
+    var uv = vec2<f32>(-1.0, -1.0);
+    switch corner {
+        case 0u: { uv = vec2<f32>(-1.0, -1.0); }
+        case 1u: { uv = vec2<f32>(1.0, -1.0); }
+        case 2u: { uv = vec2<f32>(1.0, 1.0); }
+        case 3u: { uv = vec2<f32>(-1.0, -1.0); }
+        case 4u: { uv = vec2<f32>(1.0, 1.0); }
+        default: { uv = vec2<f32>(-1.0, 1.0); }
+    }
+
+    let vp_w = max(pc_frame.viewport_point_px.x, 1.0);
+    let vp_h = max(pc_frame.viewport_point_px.y, 1.0);
+    let size_px = max(pc_frame.viewport_point_px.z, 1.0);
+    let offset_ndc = vec2<f32>(uv.x * size_px / vp_w, uv.y * size_px / vp_h);
+
+    out.clip_pos = vec4<f32>(
+        clip_center.x + offset_ndc.x * clip_center.w,
+        clip_center.y + offset_ndc.y * clip_center.w,
+        clip_center.z,
+        clip_center.w,
+    );
+    out.quad_uv = uv;
+    out.color = unpack_rgba8_unorm(pt.rgba8);
+    return out;
+}
+
+@fragment
+fn fs_point_cloud(in: PointVertexOut) -> @location(0) vec4<f32> {
+    if (dot(in.quad_uv, in.quad_uv) > 1.0) {
+        discard;
+    }
+    return in.color;
+}
+";
 
 /// Vertex-pulling WGSL shader with 6 section planes, 4 render modes, architectural lighting
 /// (hemisphere IBL, GGX-lite specular, contact AO, ACES filmic tone map), per-instance RGBA
@@ -287,6 +391,579 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
 }
 ";
 
+/// Packed GPU point-cloud vertex in tile-local single-precision meters and `RGBA8` color.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct PointGpuVertex {
+    /// Coordinates `[x, y, z]` in meters relative to the owning tile's `f64` `tile_origin_m`.
+    pub pos_rel: [f32; 3],
+    /// Packed little-endian `RGBA8` color (`r | (g << 8) | (b << 16) | (a << 24)`).
+    pub rgba8: u32,
+}
+
+impl PointGpuVertex {
+    /// Packs tile-local `pos_rel` and 8-bit `r, g, b, a` channels into a [`PointGpuVertex`].
+    #[must_use]
+    pub const fn new(pos_rel: [f32; 3], r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self {
+            pos_rel,
+            rgba8: pack_rgba8(r, g, b, a),
+        }
+    }
+}
+
+/// Packs 8-bit `r, g, b, a` channels into little-endian `RGBA8` `u32`.
+#[inline]
+#[must_use]
+pub const fn pack_rgba8(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | ((a as u32) << 24)
+}
+
+/// Lightweight GPU-ready point-cloud tile payload with double-precision RTE origin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointCloudTilePayload {
+    /// Stable unique tile identifier.
+    pub tile_id: u64,
+    /// Double-precision world origin `[x, y, z]` in meters (`m`) subtracted from point coordinates.
+    pub tile_origin_m: [f64; 3],
+    /// Tile-local packed [`PointGpuVertex`] array ready for GPU staging upload.
+    pub vertices: Vec<PointGpuVertex>,
+}
+
+impl PointCloudTilePayload {
+    /// Converts a civil [`aecr_civil::OctreeTile`] into a GPU-ready [`PointCloudTilePayload`].
+    #[must_use]
+    pub fn from_octree_tile(tile: &aecr_civil::OctreeTile) -> Self {
+        let vertices = tile
+            .local_xyz_f32
+            .iter()
+            .enumerate()
+            .map(|(idx, &pos_rel)| {
+                let class_code = tile.classification.get(idx).copied().unwrap_or(0);
+                let intensity = tile.intensity.get(idx).copied().unwrap_or(32_768);
+                let (r, g, b) = point_color_from_class_intensity(class_code, intensity);
+                PointGpuVertex::new(pos_rel, r, g, b, 255)
+            })
+            .collect();
+        Self {
+            tile_id: tile.tile_id,
+            tile_origin_m: tile.tile_origin_m,
+            vertices,
+        }
+    }
+
+    /// Builds a [`PointCloudTilePayload`] from world `f64` [`aecr_civil::PointSample`] records,
+    /// centering coordinates at their `f64` centroid before narrowing to `f32`.
+    #[must_use]
+    pub fn from_samples(tile_id: u64, samples: &[aecr_civil::PointSample]) -> Option<Self> {
+        if samples.is_empty() {
+            return None;
+        }
+        let inv_n = 1.0 / (samples.len() as f64);
+        let mut sum = [0.0_f64; 3];
+        for s in samples {
+            sum[0] += s.xyz_m[0];
+            sum[1] += s.xyz_m[1];
+            sum[2] += s.xyz_m[2];
+        }
+        let tile_origin_m = [sum[0] * inv_n, sum[1] * inv_n, sum[2] * inv_n];
+        let vertices = samples
+            .iter()
+            .map(|s| {
+                let pos_rel = [
+                    (s.xyz_m[0] - tile_origin_m[0]) as f32,
+                    (s.xyz_m[1] - tile_origin_m[1]) as f32,
+                    (s.xyz_m[2] - tile_origin_m[2]) as f32,
+                ];
+                let (r, g, b) = if s.rgb != [0, 0, 0] {
+                    (s.rgb[0], s.rgb[1], s.rgb[2])
+                } else {
+                    point_color_from_class_intensity(s.classification, s.intensity)
+                };
+                PointGpuVertex::new(pos_rel, r, g, b, 255)
+            })
+            .collect();
+        Some(Self {
+            tile_id,
+            tile_origin_m,
+            vertices,
+        })
+    }
+}
+
+fn point_color_from_class_intensity(class_code: u8, intensity: u16) -> (u8, u8, u8) {
+    let shade = 0.55 + 0.45 * (f32::from(intensity) / 65_535.0);
+    let base: [f32; 3] = match class_code {
+        2 => [168.0, 146.0, 114.0],    // ASPRS Ground
+        3..=5 => [78.0, 176.0, 108.0], // Vegetation
+        6 => [198.0, 144.0, 118.0],    // Building
+        9 => [72.0, 152.0, 224.0],     // Water
+        17 => [186.0, 194.0, 206.0],   // Bridge Deck
+        _ => [188.0, 204.0, 224.0],    // Default LiDAR return
+    };
+    (
+        (base[0] * shade).clamp(0.0, 255.0) as u8,
+        (base[1] * shade).clamp(0.0, 255.0) as u8,
+        (base[2] * shade).clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Per-tile uniform block storing the camera-relative RTE offset and fixed-pool vertex range.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct PointSlotUniform {
+    /// Camera-relative tile origin `(tile_origin_m - cam_eye_m) as f32` in `xyz`, `w = 0.0`.
+    pub tile_cam_offset_m: [f32; 4],
+    /// Starting vertex offset inside the fixed-VRAM point storage pool.
+    pub first_point: u32,
+    /// Number of valid vertices stored in this slot.
+    pub point_count: u32,
+    /// Reserved alignment padding.
+    pub pad0: u32,
+    /// Reserved alignment padding.
+    pub pad1: u32,
+}
+
+/// Per-frame uniform block for [`PointCloudGpuRing`] RTE screen-aligned disc rendering.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct PointCloudFrameUniforms {
+    /// Column-major camera-centered view-projection matrix (`proj * view_at_eye_zero`).
+    pub view_proj_cam_rel: [[f32; 4]; 4],
+    /// Physical viewport `[width_px, height_px, point_size_px, 0.0]`.
+    pub viewport_point_px: [f32; 4],
+}
+
+/// Computes the camera-relative `f32` RTE tile origin offset from double-precision world coordinates.
+#[inline]
+#[must_use]
+pub fn compute_rte_tile_cam_offset(tile_origin_m: [f64; 3], cam_eye_m: [f64; 3]) -> [f32; 4] {
+    [
+        (tile_origin_m[0] - cam_eye_m[0]) as f32,
+        (tile_origin_m[1] - cam_eye_m[1]) as f32,
+        (tile_origin_m[2] - cam_eye_m[2]) as f32,
+        0.0,
+    ]
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PointSlotEntry {
+    tile_id: Option<u64>,
+    tile_origin_m: [f64; 3],
+    point_count: u32,
+    last_used_frame: u64,
+}
+
+/// Result of allocating or touching a point-cloud tile slot in [`PointCloudSlotTracker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointSlotAllocation {
+    /// Assigned fixed-VRAM pool slot index (`0..max_slots`).
+    pub slot_idx: usize,
+    /// Starting vertex offset inside the fixed-VRAM point storage buffer.
+    pub first_point: u32,
+    /// Number of vertices active in this slot (clamped to `points_per_slot`).
+    pub point_count: u32,
+    /// `true` when vertex data must be copied into VRAM (cache miss or evicted slot).
+    pub needs_upload: bool,
+    /// Previously resident tile identifier evicted by LRU, if any.
+    pub evicted_tile_id: Option<u64>,
+}
+
+/// Pure-CPU fixed-VRAM slot pool and LRU eviction tracker backing [`PointCloudGpuRing`].
+#[derive(Debug, Clone)]
+pub struct PointCloudSlotTracker {
+    points_per_slot: u32,
+    slots: Vec<PointSlotEntry>,
+    tile_to_slot: HashMap<u64, usize>,
+}
+
+impl PointCloudSlotTracker {
+    /// Creates a slot tracker managing `max_slots` fixed slots of `points_per_slot` vertices each.
+    #[must_use]
+    pub fn new(max_slots: usize, points_per_slot: u32) -> Self {
+        let cap = max_slots.max(1);
+        Self {
+            points_per_slot: points_per_slot.max(1),
+            slots: vec![PointSlotEntry::default(); cap],
+            tile_to_slot: HashMap::with_capacity(cap),
+        }
+    }
+
+    /// Returns the total fixed slot capacity.
+    #[must_use]
+    pub fn max_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns the maximum vertex count stored per slot.
+    #[must_use]
+    pub const fn points_per_slot(&self) -> u32 {
+        self.points_per_slot
+    }
+
+    /// Returns the number of currently resident tiles.
+    #[must_use]
+    pub fn resident_count(&self) -> usize {
+        self.tile_to_slot.len()
+    }
+
+    /// Returns the resident slot index for `tile_id`, if currently cached in VRAM.
+    #[must_use]
+    pub fn slot_for_tile(&self, tile_id: u64) -> Option<usize> {
+        self.tile_to_slot.get(&tile_id).copied()
+    }
+
+    /// Allocates or touches a slot for `tile_id` at `frame_index`, evicting the least-recently-used
+    /// slot when the fixed pool is full.
+    pub fn allocate_or_touch(
+        &mut self,
+        tile_id: u64,
+        tile_origin_m: [f64; 3],
+        raw_point_count: usize,
+        frame_index: u64,
+    ) -> PointSlotAllocation {
+        let clamped_points = u32::try_from(raw_point_count)
+            .unwrap_or(u32::MAX)
+            .min(self.points_per_slot);
+
+        if let Some(&slot_idx) = self.tile_to_slot.get(&tile_id)
+            && let Some(entry) = self.slots.get_mut(slot_idx)
+        {
+            entry.last_used_frame = frame_index;
+            entry.tile_origin_m = tile_origin_m;
+            let needs_upload = entry.point_count != clamped_points;
+            entry.point_count = clamped_points;
+            return PointSlotAllocation {
+                slot_idx,
+                first_point: (slot_idx as u32).saturating_mul(self.points_per_slot),
+                point_count: clamped_points,
+                needs_upload,
+                evicted_tile_id: None,
+            };
+        }
+
+        let target_slot = self
+            .slots
+            .iter()
+            .position(|s| s.tile_id.is_none())
+            .unwrap_or_else(|| {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, s)| s.last_used_frame)
+                    .map_or(0, |(idx, _)| idx)
+            });
+
+        let evicted_tile_id = self.slots.get(target_slot).and_then(|s| s.tile_id);
+        if let Some(old_id) = evicted_tile_id {
+            self.tile_to_slot.remove(&old_id);
+        }
+
+        if let Some(entry) = self.slots.get_mut(target_slot) {
+            *entry = PointSlotEntry {
+                tile_id: Some(tile_id),
+                tile_origin_m,
+                point_count: clamped_points,
+                last_used_frame: frame_index,
+            };
+        }
+        self.tile_to_slot.insert(tile_id, target_slot);
+
+        PointSlotAllocation {
+            slot_idx: target_slot,
+            first_point: (target_slot as u32).saturating_mul(self.points_per_slot),
+            point_count: clamped_points,
+            needs_upload: true,
+            evicted_tile_id,
+        }
+    }
+
+    /// Builds a camera-relative [`PointSlotUniform`] for `slot_idx` using `f64` subtraction.
+    #[must_use]
+    pub fn build_slot_uniform(&self, slot_idx: usize, cam_eye_m: [f64; 3]) -> PointSlotUniform {
+        let Some(entry) = self.slots.get(slot_idx) else {
+            return PointSlotUniform::zeroed();
+        };
+        PointSlotUniform {
+            tile_cam_offset_m: compute_rte_tile_cam_offset(entry.tile_origin_m, cam_eye_m),
+            first_point: (slot_idx as u32).saturating_mul(self.points_per_slot),
+            point_count: entry.point_count,
+            pad0: 0,
+            pad1: 0,
+        }
+    }
+}
+
+/// Fixed-VRAM point-cloud slot pool, 3-frame staging ring, and RTE circular-disc WGSL pipeline.
+pub struct PointCloudGpuRing {
+    tracker: PointCloudSlotTracker,
+    frame_index: u64,
+    point_pool: wgpu::Buffer,
+    staging_ring: [wgpu::Buffer; POINT_CLOUD_STAGING_FRAMES],
+    staging_capacity_bytes: u64,
+    frame_uniform_buffer: wgpu::Buffer,
+    slot_uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    pipeline: wgpu::RenderPipeline,
+    point_size_px: f32,
+}
+
+impl PointCloudGpuRing {
+    /// Creates a [`PointCloudGpuRing`] on `device` with fixed-VRAM pool and 3-frame staging ring.
+    #[must_use]
+    pub fn new(device: &wgpu::Device, max_slots: usize, points_per_slot: u32) -> Self {
+        let tracker = PointCloudSlotTracker::new(max_slots, points_per_slot);
+        let slot_count = tracker.max_slots();
+        let vertex_bytes = std::mem::size_of::<PointGpuVertex>() as u64;
+        let pool_bytes = (slot_count as u64)
+            .saturating_mul(u64::from(tracker.points_per_slot()))
+            .saturating_mul(vertex_bytes)
+            .max(vertex_bytes);
+        let staging_slots = DEFAULT_STAGING_SLOTS_PER_FRAME.min(slot_count).max(1) as u64;
+        let staging_capacity_bytes = staging_slots
+            .saturating_mul(u64::from(tracker.points_per_slot()))
+            .saturating_mul(vertex_bytes)
+            .max(vertex_bytes);
+
+        let point_pool = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aec-studio point-cloud VRAM pool"),
+            size: pool_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let staging_ring = std::array::from_fn(|idx| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(match idx {
+                    0 => "aec-studio point-cloud staging ring 0",
+                    1 => "aec-studio point-cloud staging ring 1",
+                    _ => "aec-studio point-cloud staging ring 2",
+                }),
+                size: staging_capacity_bytes,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+
+        let frame_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aec-studio point-cloud frame uniforms"),
+            size: std::mem::size_of::<PointCloudFrameUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let slot_uniform_bytes = (slot_count as u64)
+            .saturating_mul(std::mem::size_of::<PointSlotUniform>() as u64)
+            .max(std::mem::size_of::<PointSlotUniform>() as u64);
+        let slot_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aec-studio point-cloud slot uniforms"),
+            size: slot_uniform_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aec-studio point-cloud bind group layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<PointCloudFrameUniforms>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+                storage_read_entry(1, wgpu::ShaderStages::VERTEX),
+                storage_read_entry(2, wgpu::ShaderStages::VERTEX),
+            ],
+        });
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("aec-studio point-cloud bind group"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: frame_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: slot_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: point_pool.as_entire_binding(),
+                },
+            ],
+        });
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aec-studio point-cloud RTE disc shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(POINT_CLOUD_WGSL_SHADER)),
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aec-studio point-cloud pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("aec-studio point-cloud RTE disc pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_point_cloud_rte"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_point_cloud"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: COLOR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        Self {
+            tracker,
+            frame_index: 0,
+            point_pool,
+            staging_ring,
+            staging_capacity_bytes,
+            frame_uniform_buffer,
+            slot_uniform_buffer,
+            bind_group,
+            pipeline,
+            point_size_px: DEFAULT_POINT_SIZE_PX,
+        }
+    }
+
+    /// Stages dirty point-cloud tiles through the 3-frame staging ring, updates camera-relative
+    /// `f64 -> f32` RTE uniforms, and returns active `(slot_idx, point_count)` draw descriptors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_and_stage(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        tiles: &[Arc<PointCloudTilePayload>],
+        cam_eye_m: [f64; 3],
+        view_proj_cam_rel: [[f32; 4]; 4],
+        width: u32,
+        height: u32,
+    ) -> Vec<(u32, u32)> {
+        if tiles.is_empty() {
+            return Vec::new();
+        }
+
+        self.frame_index = self.frame_index.saturating_add(1);
+        let ring_idx = (self.frame_index as usize) % POINT_CLOUD_STAGING_FRAMES;
+        let staging_buf = &self.staging_ring[ring_idx];
+        let mut staging_offset = 0_u64;
+        let vertex_bytes = std::mem::size_of::<PointGpuVertex>() as u64;
+        let mut active_draws = Vec::with_capacity(tiles.len());
+
+        for tile in tiles {
+            if tile.vertices.is_empty() {
+                continue;
+            }
+            let alloc = self.tracker.allocate_or_touch(
+                tile.tile_id,
+                tile.tile_origin_m,
+                tile.vertices.len(),
+                self.frame_index,
+            );
+            if alloc.point_count == 0 {
+                continue;
+            }
+            if alloc.needs_upload {
+                let count_usize = alloc.point_count as usize;
+                let upload_slice = &tile.vertices[..count_usize.min(tile.vertices.len())];
+                let bytes = bytemuck::cast_slice(upload_slice);
+                let byte_len = bytes.len() as u64;
+                if byte_len > 0
+                    && staging_offset.saturating_add(byte_len) <= self.staging_capacity_bytes
+                {
+                    queue.write_buffer(staging_buf, staging_offset, bytes);
+                    let dst_offset = u64::from(alloc.first_point).saturating_mul(vertex_bytes);
+                    encoder.copy_buffer_to_buffer(
+                        staging_buf,
+                        staging_offset,
+                        &self.point_pool,
+                        dst_offset,
+                        byte_len,
+                    );
+                    staging_offset = staging_offset.saturating_add(byte_len);
+                }
+            }
+            let slot_uniform = self.tracker.build_slot_uniform(alloc.slot_idx, cam_eye_m);
+            let slot_byte_off = (alloc.slot_idx as u64)
+                .saturating_mul(std::mem::size_of::<PointSlotUniform>() as u64);
+            queue.write_buffer(
+                &self.slot_uniform_buffer,
+                slot_byte_off,
+                bytemuck::bytes_of(&slot_uniform),
+            );
+            active_draws.push((alloc.slot_idx as u32, alloc.point_count));
+        }
+
+        let frame_uniforms = PointCloudFrameUniforms {
+            view_proj_cam_rel,
+            viewport_point_px: [width as f32, height as f32, self.point_size_px, 0.0],
+        };
+        queue.write_buffer(
+            &self.frame_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&frame_uniforms),
+        );
+
+        active_draws
+    }
+
+    /// Records circular-disc screen-aligned quad draws for every active point-cloud slot.
+    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, active_slots: &[(u32, u32)]) {
+        if active_slots.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        for &(slot_idx, point_count) in active_slots {
+            if point_count == 0 {
+                continue;
+            }
+            let vertex_count = point_count.saturating_mul(6);
+            pass.draw(0..vertex_count, slot_idx..(slot_idx + 1));
+        }
+    }
+}
+
 /// Contiguous index range in the shared `u32` GPU index buffer for one prototype mesh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeshSlice {
@@ -477,6 +1154,7 @@ pub struct GpuCompositor {
     instanced_pipeline: wgpu::RenderPipeline,
     instanced_alpha_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
+    point_cloud_ring: PointCloudGpuRing,
     targets: Option<GpuTargets>,
     scene_buffers: Option<GpuSceneBuffers>,
     uploaded_key: Option<UploadedSceneKey>,
@@ -486,6 +1164,7 @@ pub struct GpuCompositor {
     last_frame_size: (u32, u32),
     last_frame_theme: ThemeMode,
     last_frame_visibility: VisibilityMode,
+    last_point_cloud_count: usize,
 }
 
 impl GpuCompositor {
@@ -573,6 +1252,12 @@ impl GpuCompositor {
             mapped_at_creation: false,
         });
 
+        let point_cloud_ring = PointCloudGpuRing::new(
+            device,
+            DEFAULT_POINT_CLOUD_MAX_SLOTS,
+            DEFAULT_POINTS_PER_SLOT,
+        );
+
         Self {
             handle,
             bind_group_layout,
@@ -581,6 +1266,7 @@ impl GpuCompositor {
             instanced_pipeline,
             instanced_alpha_pipeline,
             uniform_buffer,
+            point_cloud_ring,
             targets: None,
             scene_buffers: None,
             uploaded_key: None,
@@ -590,6 +1276,7 @@ impl GpuCompositor {
             last_frame_size: (0, 0),
             last_frame_theme: ThemeMode::Dark,
             last_frame_visibility: VisibilityMode::All,
+            last_point_cloud_count: 0,
         }
     }
 
@@ -655,7 +1342,8 @@ impl GpuCompositor {
         let needs_draw = self.last_frame_revision != snap.scene_revision
             || self.last_frame_size != (width, height)
             || self.last_frame_theme != snap.theme
-            || self.last_frame_visibility != snap.visibility;
+            || self.last_frame_visibility != snap.visibility
+            || self.last_point_cloud_count != snap.point_cloud_tiles.len();
 
         if needs_draw {
             let aspect = f64::from(width) / f64::from(height);
@@ -668,7 +1356,6 @@ impl GpuCompositor {
                 .queue
                 .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-            let targets = self.targets.as_ref()?;
             let clear_color = match snap.theme {
                 ThemeMode::Dark => DARK_CLEAR_COLOR,
                 ThemeMode::Light => LIGHT_CLEAR_COLOR,
@@ -680,6 +1367,27 @@ impl GpuCompositor {
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("aec-studio viewport render encoder"),
                     });
+
+            let active_point_slots = if !snap.point_cloud_tiles.is_empty() {
+                let cam_eye = snap.camera.eye();
+                if let Ok(vp_cam_rel) = snap.camera.view_proj_f32(aspect, cam_eye) {
+                    self.point_cloud_ring.prepare_and_stage(
+                        &self.handle.queue,
+                        &mut encoder,
+                        &snap.point_cloud_tiles,
+                        cam_eye,
+                        vp_cam_rel,
+                        width,
+                        height,
+                    )
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
+            let targets = self.targets.as_ref()?;
 
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -741,6 +1449,10 @@ impl GpuCompositor {
                         }
                     }
                 }
+
+                if !active_point_slots.is_empty() {
+                    self.point_cloud_ring.draw(&mut pass, &active_point_slots);
+                }
             }
 
             self.handle.queue.submit(std::iter::once(encoder.finish()));
@@ -748,6 +1460,7 @@ impl GpuCompositor {
             self.last_frame_size = (width, height);
             self.last_frame_theme = snap.theme;
             self.last_frame_visibility = snap.visibility.clone();
+            self.last_point_cloud_count = snap.point_cloud_tiles.len();
         }
 
         self.targets.as_ref().map(|t| t.resource_id)
@@ -1253,5 +1966,91 @@ mod tests {
         assert_eq!(key_before, key_after);
 
         Ok(())
+    }
+
+    #[test]
+    fn point_cloud_gpu_ring_slot_allocation_and_lru_eviction() {
+        use super::{PointCloudSlotTracker, PointGpuVertex, PointSlotUniform};
+
+        assert_eq!(std::mem::size_of::<PointGpuVertex>(), 16);
+        assert_eq!(std::mem::size_of::<PointSlotUniform>(), 32);
+
+        let mut tracker = PointCloudSlotTracker::new(3, 1_024);
+        assert_eq!(tracker.max_slots(), 3);
+        assert_eq!(tracker.resident_count(), 0);
+
+        // Fill all 3 slots on frames 1..=3.
+        let a1 = tracker.allocate_or_touch(101, [0.0, 0.0, 0.0], 500, 1);
+        assert_eq!(a1.slot_idx, 0);
+        assert_eq!(a1.first_point, 0);
+        assert_eq!(a1.point_count, 500);
+        assert!(a1.needs_upload);
+        assert_eq!(a1.evicted_tile_id, None);
+
+        let a2 = tracker.allocate_or_touch(102, [10.0, 0.0, 0.0], 600, 2);
+        assert_eq!(a2.slot_idx, 1);
+        assert_eq!(a2.first_point, 1_024);
+        assert!(a2.needs_upload);
+
+        let a3 = tracker.allocate_or_touch(103, [20.0, 0.0, 0.0], 700, 3);
+        assert_eq!(a3.slot_idx, 2);
+        assert_eq!(a3.first_point, 2_048);
+        assert!(a3.needs_upload);
+        assert_eq!(tracker.resident_count(), 3);
+
+        // Touch tile 101 on frame 4 -> cache hit, no re-upload, tile 102 is now LRU.
+        let hit = tracker.allocate_or_touch(101, [0.0, 0.0, 0.0], 500, 4);
+        assert_eq!(hit.slot_idx, 0);
+        assert!(!hit.needs_upload);
+        assert_eq!(hit.evicted_tile_id, None);
+
+        // Allocate tile 104 on frame 5 -> evicts LRU tile 102 (last used frame 2).
+        let evict = tracker.allocate_or_touch(104, [30.0, 0.0, 0.0], 2_048, 5);
+        assert_eq!(evict.slot_idx, 1);
+        assert_eq!(evict.point_count, 1_024); // clamped to points_per_slot
+        assert!(evict.needs_upload);
+        assert_eq!(evict.evicted_tile_id, Some(102));
+        assert_eq!(tracker.slot_for_tile(102), None);
+        assert_eq!(tracker.slot_for_tile(104), Some(1));
+        assert_eq!(tracker.resident_count(), 3);
+    }
+
+    #[test]
+    fn point_cloud_rte_precision_under_0_2mm_at_utm_5_000_000m() {
+        use super::compute_rte_tile_cam_offset;
+
+        let tile_origin_m = [400_000.0_f64, 5_000_000.0, 120.0];
+        let cam_eye_m = [400_012.345_678_f64, 5_000_008.654_321, 125.125];
+        let world_pt_m = [400_001.234_56_f64, 5_000_002.345_67, 121.456_78];
+
+        // Tile-local vertex stored in f32 relative to tile_origin_m.
+        let pos_rel_f32 = [
+            (world_pt_m[0] - tile_origin_m[0]) as f32,
+            (world_pt_m[1] - tile_origin_m[1]) as f32,
+            (world_pt_m[2] - tile_origin_m[2]) as f32,
+        ];
+        // Per-frame RTE offset computed in f64 before narrowing to f32.
+        let tile_cam_offset = compute_rte_tile_cam_offset(tile_origin_m, cam_eye_m);
+
+        // Shader evaluates cam_rel_pos = tile_cam_offset.xyz + pos_rel.
+        let shader_cam_rel = [
+            f64::from(tile_cam_offset[0] + pos_rel_f32[0]),
+            f64::from(tile_cam_offset[1] + pos_rel_f32[1]),
+            f64::from(tile_cam_offset[2] + pos_rel_f32[2]),
+        ];
+        let exact_cam_rel = [
+            world_pt_m[0] - cam_eye_m[0],
+            world_pt_m[1] - cam_eye_m[1],
+            world_pt_m[2] - cam_eye_m[2],
+        ];
+        let err_m = (shader_cam_rel[0] - exact_cam_rel[0])
+            .hypot(shader_cam_rel[1] - exact_cam_rel[1])
+            .hypot(shader_cam_rel[2] - exact_cam_rel[2]);
+
+        assert!(
+            err_m < 2.0e-4,
+            "RTE error at UTM 5,000,000 m must be < 0.2 mm, got {:.6} m",
+            err_m
+        );
     }
 }

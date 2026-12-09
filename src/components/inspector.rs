@@ -1341,10 +1341,8 @@ fn render_electrical_telemetry_panel() -> Element {
     );
     let vdrop_lbl = format!("ΔV {:.2}% ≤ 3.0%", elec.worst_v_drop_pct);
     let msb_ik_lbl = format!("{:.1} kA ≤ {:.0} kA", elec.msb_ik3_ka, elec.msb_breaking_ka);
-    let dbl03_ik_lbl = format!(
-        "{:.1} kA (i_p {:.1} kA)",
-        elec.db_l03_ik3_ka, elec.db_l03_ip_ka
-    );
+    let dbl03_ik_prefix = format!("{:.1} kA (", elec.db_l03_ik3_ka);
+    let dbl03_ip_suffix = format!(" {:.1} kA)", elec.db_l03_ip_ka);
     let led_short = format!("{} × 600×600 mm", elec.led_panel_count);
 
     rsx! {
@@ -1365,10 +1363,10 @@ fn render_electrical_telemetry_panel() -> Element {
             span { class: "field-value-mono tabular-nums", "{worst_v_lbl}" }
             span { class: "field-label", "Voltage Drop" }
             span { class: "field-value-mono tabular-nums", "{vdrop_lbl}" }
-            span { class: "field-label", "MSB-01 I''_k3" }
+            span { class: "field-label", "MSB-01 I″", sub { "k3" } }
             span { class: "field-value-mono tabular-nums", "{msb_ik_lbl}" }
-            span { class: "field-label", "DB-L03 I''_k3" }
-            span { class: "field-value-mono tabular-nums", "{dbl03_ik_lbl}" }
+            span { class: "field-label", "DB-L03 I″", sub { "k3" } }
+            span { class: "field-value-mono tabular-nums", "{dbl03_ik_prefix}i", sub { "p" }, "{dbl03_ip_suffix}" }
             span { class: "field-label", "LED Panels" }
             span { class: "field-value-mono tabular-nums", "{led_short}" }
         }

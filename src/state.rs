@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aecr::coordination::{
@@ -63,6 +63,7 @@ use crate::civil_detail::{
 };
 use crate::dxf_underlay::DxfUnderlay;
 use crate::error::AppError;
+use crate::gpu_compositor::PointCloudTilePayload;
 use crate::shortcuts::{NudgeStepKind, ShortcutAction};
 use crate::units::{DisplayUnitSystem, format_length_si};
 
@@ -729,8 +730,14 @@ pub struct CameraSignalState {
     pub section_box: SectionBox,
     /// Whether section box clipping is currently applied.
     pub section_enabled: bool,
-    /// Last known viewport dimensions `(width, height)` in pixels.
+    /// Last known viewport dimensions `(width, height)` in logical CSS pixels.
     pub viewport_size: (u32, u32),
+    /// Active HiDPI display scale factor (`1.0`, `1.25`, `1.5`, `2.0`, ...) tracked from window events.
+    pub viewport_scale_factor: f64,
+    /// `true` while an OS file drag-and-drop operation is hovering over the studio window.
+    pub drop_zone_active: bool,
+    /// Loaded RTE GPU point-cloud tiles ready for [`crate::gpu_compositor::PointCloudGpuRing`].
+    pub point_cloud_tiles: Vec<Arc<PointCloudTilePayload>>,
     /// Monotonic camera/section revision incremented on every camera or section-box update.
     pub camera_rev: u64,
 }
@@ -745,6 +752,9 @@ impl CameraSignalState {
             section_box: app.section_box,
             section_enabled: app.section_enabled,
             viewport_size: app.viewport_size,
+            viewport_scale_factor: app.viewport_scale_factor,
+            drop_zone_active: app.drop_zone_active,
+            point_cloud_tiles: app.point_cloud_tiles.clone(),
             camera_rev: app.camera_revision,
         }
     }
@@ -1137,8 +1147,14 @@ pub struct AppState {
     pub pending_draft_recovery: Option<DraftRecoveryBanner>,
     /// Human-readable status message shown in the status bar.
     pub status_message: String,
-    /// Last known viewport dimensions `(width, height)` in pixels.
+    /// Last known viewport dimensions `(width, height)` in logical CSS pixels.
     pub viewport_size: (u32, u32),
+    /// Active HiDPI display scale factor (`1.0`, `1.25`, `1.5`, `2.0`, ...) tracked from window events.
+    pub viewport_scale_factor: f64,
+    /// `true` while an OS file drag-and-drop operation is hovering over the studio window.
+    pub drop_zone_active: bool,
+    /// Loaded RTE GPU point-cloud tiles ready for [`crate::gpu_compositor::PointCloudGpuRing`].
+    pub point_cloud_tiles: Vec<Arc<PointCloudTilePayload>>,
     /// Monotonic counter incremented only when PIG geometry, nodes, or transforms change.
     pub geometry_revision: u64,
     /// Monotonic counter incremented when selection, verification, clash, or diff overlays change.
@@ -1798,6 +1814,9 @@ impl AppState {
             pending_draft_recovery: None,
             status_message: status_message.into(),
             viewport_size: (DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H),
+            viewport_scale_factor: 1.0,
+            drop_zone_active: false,
+            point_cloud_tiles: Vec::new(),
             geometry_revision: 1,
             overlay_revision: 1,
             scene_revision: 1,
@@ -4908,9 +4927,13 @@ impl AppState {
         Ok(())
     }
 
-    /// Zooms the camera by wheel delta `delta_y` (positive zooms out, negative zooms in).
-    pub fn zoom_by(&mut self, delta_y: f64) -> Result<(), AppError> {
-        let factor = if delta_y >= 0.0 { 1.12 } else { 1.0 / 1.12 };
+    /// Zooms the camera by continuous wheel notches `notches` (positive zooms out, negative zooms in)
+    /// using smooth exponential scaling `1.12_f64.powf(notches.clamp(-3.0, 3.0))`.
+    pub fn zoom_by(&mut self, notches: f64) -> Result<(), AppError> {
+        if !notches.is_finite() || notches.abs() < 1e-9 {
+            return Ok(());
+        }
+        let factor = 1.12_f64.powf(notches.clamp(-3.0, 3.0));
         self.camera.zoom(factor)?;
         self.bump_camera_revision();
         Ok(())
@@ -5745,12 +5768,138 @@ impl AppState {
         Ok(true)
     }
 
-    /// Updates the tracked viewport pixel dimensions.
+    /// Updates the tracked viewport logical pixel dimensions.
     pub fn set_viewport_size(&mut self, width: u32, height: u32) {
         let next = (width.max(1), height.max(1));
         if self.viewport_size != next {
             self.viewport_size = next;
             self.bump_camera_revision();
+        }
+    }
+
+    /// Updates the tracked HiDPI display scale factor from `WindowEvent::ScaleFactorChanged`.
+    pub fn set_viewport_scale_factor(&mut self, scale: f64) {
+        let next = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        if (self.viewport_scale_factor - next).abs() > 1e-6 {
+            self.viewport_scale_factor = next;
+            self.bump_camera_revision();
+        }
+    }
+
+    /// Toggles the OS drag-and-drop visual overlay state.
+    pub fn set_drop_zone_active(&mut self, active: bool) {
+        self.drop_zone_active = active;
+    }
+
+    /// Imports a file dropped onto the OS window by dispatching on its lowercase file extension.
+    ///
+    /// Supported extensions: `.ifc`, `.ifcxml`, `.dxf`, `.stl`, `.obj`, `.glb`, `.gltf`, `.las`,
+    /// `.laz`, `.e57`, and `.aecrt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::InvalidInput`] for missing or unsupported extensions, or the underlying
+    /// I/O, IFC, coordination, civil point-cloud, or PIG template error.
+    pub fn import_dropped_file(&mut self, path: &Path) -> Result<String, AppError> {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .ok_or_else(|| {
+                AppError::InvalidInput(format!(
+                    "dropped file '{}' has no extension",
+                    path.display()
+                ))
+            })?;
+
+        match ext.as_str() {
+            "ifc" | "ifcxml" => {
+                let _report = crate::io::import_ifc_file(self, path)?;
+                Ok(self.status_message.clone())
+            }
+            "dxf" | "stl" | "obj" | "glb" | "gltf" => {
+                let model = crate::io::load_dropped_federation_model(path)?;
+                let elem_count = model.elements.len();
+                let link_name = model.name.clone();
+                self.linked_models.push(model);
+                let msg = format!(
+                    "Imported {ext} federation model '{link_name}' ({elem_count} element(s))"
+                );
+                self.status_message = msg.clone();
+                self.bump_scene_revision();
+                Ok(msg)
+            }
+            "las" | "laz" => {
+                let start_tile_id = self
+                    .point_cloud_tiles
+                    .iter()
+                    .map(|t| t.tile_id)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let (tiles, point_count) =
+                    crate::io::load_point_cloud_las_tiles(path, start_tile_id)?;
+                let tile_count = tiles.len();
+                self.point_cloud_tiles.extend(tiles);
+                let msg = format!(
+                    "Imported point cloud '{}' ({point_count} points in {tile_count} RTE tile(s))",
+                    path.display()
+                );
+                self.status_message = msg.clone();
+                self.bump_scene_revision();
+                Ok(msg)
+            }
+            "e57" => {
+                let start_tile_id = self
+                    .point_cloud_tiles
+                    .iter()
+                    .map(|t| t.tile_id)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let (tiles, point_count) =
+                    crate::io::load_point_cloud_e57_tiles(path, start_tile_id)?;
+                let tile_count = tiles.len();
+                self.point_cloud_tiles.extend(tiles);
+                let msg = format!(
+                    "Imported E57 point cloud '{}' ({point_count} points in {tile_count} RTE tile(s))",
+                    path.display()
+                );
+                self.status_message = msg.clone();
+                self.bump_scene_revision();
+                Ok(msg)
+            }
+            "aecrt" => {
+                let template = crate::io::load_project_template(path)?;
+                let (bus, catalog) = template.instantiate()?;
+                let level_count = template.levels.len();
+                self.bus = bus;
+                self.family_catalog = catalog;
+                self.project_title = template.name.clone();
+                self.selected.clear();
+                self.selected_ids.clear();
+                self.rebuild_cpu_scene()?;
+                if !self.world_bounds.is_empty() {
+                    self.section_box = SectionBox::from_aabb(self.world_bounds)?;
+                    self.fit_view()?;
+                }
+                self.sync_to_engine();
+                self.rendered_revision = self.engine.revision();
+                let msg = format!(
+                    "Loaded template '{}' ({level_count} level(s))",
+                    template.name
+                );
+                self.status_message = msg.clone();
+                self.bump_scene_revision();
+                Ok(msg)
+            }
+            other => Err(AppError::InvalidInput(format!(
+                "unsupported dropped file extension '.{other}' (supported: .ifc, .dxf, .stl, .obj, .glb, .las, .laz, .e57, .aecrt)"
+            ))),
         }
     }
 

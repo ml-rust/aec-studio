@@ -218,7 +218,18 @@ pub fn StatusBar() -> Element {
                         app.set_display_unit_system(next);
                     },
                     span { "Units: {unit_sys.short_label()}" }
-                    span { class: "status-units-caret", "▾" }
+                    svg {
+                        class: "status-units-caret",
+                        width: "8",
+                        height: "8",
+                        view_box: "0 0 8 8",
+                        fill: "none",
+                        stroke: "currentColor",
+                        stroke_width: "1.4",
+                        stroke_linecap: "round",
+                        stroke_linejoin: "round",
+                        polyline { points: "1.5 2.75 4 5.25 6.5 2.75" }
+                    }
                 }
                 span { class: "status-sep", "|" }
                 span { class: "tabular-nums", "{scale}" }

@@ -16,10 +16,10 @@ use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// Collapsible `210px` bottom drawer mounted beneath the center viewport when active.
 #[component]
-pub fn BottomDrawer() -> Element {
+pub fn BottomDrawer(#[props(default = false)] initial_panel_schedule: bool) -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
-    let show_panel_schedule = use_signal(|| false);
+    let show_panel_schedule = use_signal(|| initial_panel_schedule);
 
     let (
         active_tab,
@@ -466,7 +466,7 @@ fn render_electrical_sld_drawer(
     let bb_meta = format!("{:.3} pu · {:.1} kA", bb.v_mag_pu, bb.ik3_ka);
     let hv_meta = format!("{:.3} pu · {:.1} kA", hv.v_mag_pu, hv.ik3_ka);
     let vdrop_badge = format!("ΔV {:.2}% ≤ 3.0% PASS", elec.worst_v_drop_pct);
-    let fault_badge = format!("I''_k3 {:.1} kA ≤ 50 kA PASS", elec.msb_ik3_ka);
+    let fault_badge_val = format!(" {:.1} kA ≤ 50 kA PASS", elec.msb_ik3_ka);
 
     let board_rows = [
         (
@@ -528,7 +528,7 @@ fn render_electrical_sld_drawer(
                     } else {
                         span { class: "pill-badge badge-accent", "NR FLOW CONV" }
                         span { class: "pill-badge badge-success tabular-nums sld-badge", "{vdrop_badge}" }
-                        span { class: "pill-badge badge-success tabular-nums sld-badge", "{fault_badge}" }
+                        span { class: "pill-badge badge-success tabular-nums sld-badge", "I″", sub { "k3" }, "{fault_badge_val}" }
                     }
                     button {
                         class: "{panel_toggle_cls}",

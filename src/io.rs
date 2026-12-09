@@ -4,10 +4,14 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use aecr::analytical::{export_pig_to_epanet_inp, export_saf_json};
-use aecr::coordination::export_clashes_to_bcf3_zip;
+use aecr::coordination::{
+    DisciplineTag, FederationFormat, FederationLoadConfig, LinkedModel, export_clashes_to_bcf3_zip,
+    load_federation_bytes,
+};
 use aecr::ifc::{
     IfcExportConfig, IfcImportConfig, IfcImportReport, export_pig_to_ifc, export_rebar_cage_ifc43,
     import_ifc_into_bus,
@@ -16,6 +20,7 @@ use aecr_arch::{
     DoorSwing, FramingCutList, FramingMaterial, FramingProfile, LayerFunction, OpeningKind,
     OpeningSpec, WallAssembly, WallFramingRule, WallLayer, WallSpec, generate_wall_framing,
 };
+use aecr_civil::{E57StreamReader, LazStreamReader};
 use aecr_cost::WorkSection;
 use aecr_cost::rebar::{
     BarBendingSchedule, bbs_to_csv, compile_bbs, generate_beam_cage, generate_column_cage,
@@ -32,7 +37,9 @@ use aecr_draw::{
     publish_sheet_set_with_model, to_dxf, to_pdf, to_svg,
 };
 use aecr_pig::store::{InFlightDraft, PigStore, StartupRecoveryReport};
-use aecr_pig::{ActorId, DatumAnchor, ElementGuid, NodeId, NodePayload, VerificationState};
+use aecr_pig::{
+    ActorId, DatumAnchor, ElementGuid, NodeId, NodePayload, ProjectTemplate, VerificationState,
+};
 use cadr::brep::{BrepModel, SolidId};
 use cadr::hlr::{HlrConfig, SectionPlane, SectionVolume, ViewProjection};
 use electr::core::{Branch, BranchId, BranchKind, Bus, BusId, BusKind, Load, LoadId, PowerNetwork};
@@ -41,6 +48,7 @@ use mepr::duct::{
 };
 
 use crate::error::AppError;
+use crate::gpu_compositor::{DEFAULT_POINTS_PER_SLOT, PointCloudTilePayload};
 use crate::state::{AppState, DraftRecoveryBanner, PlanScopeBoxPreset, project_title_from_path};
 
 static HEADLESS_FILE_DIALOGS: AtomicBool = AtomicBool::new(false);
@@ -341,6 +349,99 @@ pub fn import_ifc_file(state: &mut AppState, path: &Path) -> Result<IfcImportRep
     Ok(report)
 }
 
+const MAX_DROPPED_POINT_CLOUD_TILES: usize = 32;
+
+/// Loads an external federation geometry file (`.dxf`, `.stl`, `.obj`, `.glb`, `.gltf`) into a
+/// [`LinkedModel`] ready for coordination overlay display.
+///
+/// # Errors
+///
+/// Returns [`AppError::Io`] or [`AppError::Coordination`] if reading or parsing fails.
+pub fn load_dropped_federation_model(path: &Path) -> Result<LinkedModel, AppError> {
+    let format = FederationFormat::from_path(path)?;
+    let bytes = std::fs::read(path)?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("IMPORTED");
+    let link_id = format!("LINK-{}", stem.to_ascii_uppercase());
+    let config = FederationLoadConfig::new(link_id, stem, DisciplineTag::Architecture, 1);
+    let model = load_federation_bytes(format, &bytes, &config)?;
+    Ok(model)
+}
+
+/// Streams a `.las` / `.laz` point cloud file into RTE [`PointCloudTilePayload`] chunks using
+/// [`LazStreamReader`], returning `(tiles, total_points)`.
+///
+/// # Errors
+///
+/// Returns [`AppError::Io`] or [`AppError::Civil`] if opening or decoding fails.
+pub fn load_point_cloud_las_tiles(
+    path: &Path,
+    start_tile_id: u64,
+) -> Result<(Vec<Arc<PointCloudTilePayload>>, usize), AppError> {
+    let file = std::fs::File::open(path)?;
+    let mut reader = LazStreamReader::open(file)?;
+    let chunk_size = DEFAULT_POINTS_PER_SLOT as usize;
+    let mut tiles = Vec::new();
+    let mut total_points = 0_usize;
+    let mut next_tile_id = start_tile_id;
+
+    while tiles.len() < MAX_DROPPED_POINT_CLOUD_TILES {
+        let chunk = reader.read_chunk(chunk_size)?;
+        if chunk.is_empty() {
+            break;
+        }
+        total_points = total_points.saturating_add(chunk.len());
+        if let Some(payload) = PointCloudTilePayload::from_samples(next_tile_id, &chunk) {
+            tiles.push(Arc::new(payload));
+            next_tile_id = next_tile_id.saturating_add(1);
+        }
+    }
+    Ok((tiles, total_points))
+}
+
+/// Streams an ASTM E57 (`.e57`) point cloud file into RTE [`PointCloudTilePayload`] chunks using
+/// [`E57StreamReader`], returning `(tiles, total_points)`.
+///
+/// # Errors
+///
+/// Returns [`AppError::Io`] or [`AppError::Civil`] if opening or decoding fails.
+pub fn load_point_cloud_e57_tiles(
+    path: &Path,
+    start_tile_id: u64,
+) -> Result<(Vec<Arc<PointCloudTilePayload>>, usize), AppError> {
+    let file = std::fs::File::open(path)?;
+    let mut reader = E57StreamReader::open(file)?;
+    let chunk_size = DEFAULT_POINTS_PER_SLOT as usize;
+    let mut tiles = Vec::new();
+    let mut total_points = 0_usize;
+    let mut next_tile_id = start_tile_id;
+
+    while tiles.len() < MAX_DROPPED_POINT_CLOUD_TILES {
+        let chunk = reader.read_chunk(chunk_size)?;
+        if chunk.is_empty() {
+            break;
+        }
+        total_points = total_points.saturating_add(chunk.len());
+        if let Some(payload) = PointCloudTilePayload::from_samples(next_tile_id, &chunk) {
+            tiles.push(Arc::new(payload));
+            next_tile_id = next_tile_id.saturating_add(1);
+        }
+    }
+    Ok((tiles, total_points))
+}
+
+/// Reads and validates an `.aecrt` [`ProjectTemplate`] file from disk.
+///
+/// # Errors
+///
+/// Returns [`AppError::Pig`] if reading or validating the template fails.
+pub fn load_project_template(path: &Path) -> Result<ProjectTemplate, AppError> {
+    Ok(ProjectTemplate::load_aecrt(path)?)
+}
+
 /// Builds a configured 2D architectural plan [`DrawingSheet`] (ISO A3 Landscape, `1:100`, title
 /// block, main horizontal cut viewport, and structural span dimension chains) from `state`.
 pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
@@ -591,7 +692,12 @@ fn rebuild_plan_sheet(
     // Live BIM revision cloud around C-204 beam-column joint (Grid 4 / Grid A corner on S-101).
     if state.plan_scope_box == PlanScopeBoxPreset::None {
         evaluated.primitives.push(SheetPrimitive::RevisionCloud {
-            polygon: vec![[274.0, 99.0], [298.0, 99.0], [298.0, 121.0], [274.0, 121.0]],
+            polygon: vec![
+                [275.0, 100.0],
+                [294.5, 100.0],
+                [294.5, 119.0],
+                [275.0, 119.0],
+            ],
             arc_radius_mm: 3.0,
             layer: DrawingLayer::AnnoText,
             metadata: RevisionCloudMetadata {

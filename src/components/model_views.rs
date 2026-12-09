@@ -304,7 +304,7 @@ pub fn PlanSheet2DView() -> Element {
                                         // Revision cloud delta callout (REV 01 · C-204) & linked Title Block Revision Table
                                         g {
                                             line {
-                                                x1: "298.5",
+                                                x1: "296.0",
                                                 y1: "178.0",
                                                 x2: "305.0",
                                                 y2: "178.0",

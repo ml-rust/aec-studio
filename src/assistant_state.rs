@@ -427,7 +427,7 @@ impl Default for PopupRect {
     fn default() -> Self {
         Self {
             x: 840.0,
-            y: 48.0,
+            y: 10.0,
             width: 410.0,
             height: 680.0,
             docked_right: true,

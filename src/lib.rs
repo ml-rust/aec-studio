@@ -58,7 +58,11 @@ pub use fonts::{
     GEIST_BOLD_TTF, GEIST_MEDIUM_TTF, GEIST_REGULAR_TTF, GEIST_SEMIBOLD_TTF, JETBRAINS_MONO_TTF,
     build_bundled_font_context, font_override_css, register_bundled_fonts,
 };
-pub use gpu_compositor::{FrameUniforms, GpuCompositor, InstanceBatch, MeshSlice};
+pub use gpu_compositor::{
+    FrameUniforms, GpuCompositor, InstanceBatch, MeshSlice, PointCloudFrameUniforms,
+    PointCloudGpuRing, PointCloudSlotTracker, PointCloudTilePayload, PointGpuVertex,
+    PointSlotAllocation, PointSlotUniform, compute_rte_tile_cam_offset, pack_rgba8,
+};
 pub use gpu_sentinel::{
     GpuFallbackBanner, SentinelAction, dismiss_fallback_banner, fallback_banner,
     mark_first_frame_rendered, prepare_startup_sentinel,
@@ -88,7 +92,8 @@ pub use sync_http::{
 pub use units::{DisplayUnitSystem, format_input_si, format_length_si, parse_length_to_si};
 pub use viewport_bridge::{
     AecrViewportWidget, SharedViewportBridge, ViewportBridgeState, ViewportSnapshot,
-    diagnostic_missing_material_rgba, render_cpu_rgba8,
+    bridge_scale_factor, diagnostic_missing_material_rgba, logical_to_physical_coords,
+    physical_to_logical_size, render_cpu_rgba8, sanitize_scale_factor,
 };
 pub use virtual_table::{
     ColumnarFilterCache, ColumnarTextIndex, VirtualRowBuffer, VirtualSlice, VirtualTableWindow,

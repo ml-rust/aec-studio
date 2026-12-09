@@ -27,7 +27,7 @@ use wgpu_context::DeviceHandle;
 use crate::authoring::AuthoringTool;
 use crate::civil_detail::{CivilSurfaceKind, meridian_civil_site};
 use crate::electrical_detail::{ElectricalElementKind, meridian_electrical_system};
-use crate::gpu_compositor::{GpuCompositor, InstanceBatch, MeshSlice};
+use crate::gpu_compositor::{GpuCompositor, InstanceBatch, MeshSlice, PointCloudTilePayload};
 use crate::mep_detail::{MepElementKind, meridian_mep_system};
 use crate::rebar_detail::{
     MemberRebarSchedule, build_member_rebar_schedule, cage_point_to_world,
@@ -222,6 +222,8 @@ pub struct ViewportSnapshot {
     pub family_ghost: Option<FamilyPlacementGhost>,
     /// Geodetic world-origin shift in meters subtracted before narrowing coordinates to `f32`.
     pub origin_shift_m: [f64; 3],
+    /// Active RTE GPU point-cloud tile payloads streamed into [`GpuCompositor`].
+    pub point_cloud_tiles: Vec<Arc<PointCloudTilePayload>>,
     /// Monotonic counter bumped only when PIG geometry, nodes, or transforms change.
     pub geometry_revision: u64,
     /// Monotonic counter bumped when selection, verification, clash, or diff overlays change.
@@ -280,6 +282,7 @@ impl ViewportSnapshot {
             last_snap_point: state.authoring.last_snap.map(|s| s.point),
             family_ghost: build_family_ghost_from_state(state),
             origin_shift_m: state.effective_origin_shift_m(),
+            point_cloud_tiles: state.point_cloud_tiles.clone(),
             geometry_revision: state.geometry_revision,
             overlay_revision: state.overlay_revision,
             scene_revision: state.scene_revision,
@@ -426,13 +429,56 @@ fn build_family_ghost_from_state(state: &AppState) -> Option<FamilyPlacementGhos
     })
 }
 
+/// Sanitizes a display DPI scale factor, falling back to `1.0` for non-finite or non-positive values.
+#[inline]
+#[must_use]
+pub fn sanitize_scale_factor(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Converts physical framebuffer pixel dimensions `(phys_w, phys_h)` to logical CSS pixels at `scale`.
+///
+/// Non-zero physical dimensions clamp to at least `1` logical pixel so ray-picking and projection
+/// denominators never divide by zero.
+#[must_use]
+pub fn physical_to_logical_size(phys_w: u32, phys_h: u32, scale: f64) -> (u32, u32) {
+    let s = sanitize_scale_factor(scale);
+    let lw = if phys_w == 0 {
+        0
+    } else {
+        ((f64::from(phys_w) / s).round().max(1.0) as u32).max(1)
+    };
+    let lh = if phys_h == 0 {
+        0
+    } else {
+        ((f64::from(phys_h) / s).round().max(1.0) as u32).max(1)
+    };
+    (lw, lh)
+}
+
+/// Converts logical CSS pointer coordinates `(x, y)` to physical framebuffer coordinates at `scale`.
+#[inline]
+#[must_use]
+pub fn logical_to_physical_coords(x: f64, y: f64, scale: f64) -> (f64, f64) {
+    let s = sanitize_scale_factor(scale);
+    (x * s, y * s)
+}
+
 /// Thread-safe shared state between Dioxus reactive components and [`AecrViewportWidget`].
 #[derive(Debug)]
 pub struct ViewportBridgeState {
     /// Latest synchronized [`ViewportSnapshot`].
     pub latest: ViewportSnapshot,
-    /// Last painted physical pixel dimensions `(width, height)` reported by Blitz layout.
+    /// Last painted **logical** CSS pixel dimensions `(width, height)` aligned with pointer events.
     pub last_size: (u32, u32),
+    /// Last painted physical framebuffer dimensions `(width, height)` reported by Blitz layout.
+    pub last_physical_size: (u32, u32),
+    /// Last observed HiDPI display scale factor (`1.0`, `1.25`, `1.5`, `2.0`, ...).
+    pub scale_factor: f64,
     /// Whether [`AecrViewportWidget::paint`] has observed an actual layout size yet.
     pub has_painted: bool,
     /// Whether a redraw is pending for the next paint cycle.
@@ -445,12 +491,26 @@ pub type SharedViewportBridge = Arc<Mutex<ViewportBridgeState>>;
 /// Creates a [`SharedViewportBridge`] initialized from `state`.
 #[must_use]
 pub fn new_shared_bridge(state: &AppState) -> SharedViewportBridge {
+    let scale = sanitize_scale_factor(state.viewport_scale_factor);
+    let phys_w = ((f64::from(state.viewport_size.0) * scale).round().max(1.0) as u32).max(1);
+    let phys_h = ((f64::from(state.viewport_size.1) * scale).round().max(1.0) as u32).max(1);
     Arc::new(Mutex::new(ViewportBridgeState {
         latest: ViewportSnapshot::from_state(state),
         last_size: state.viewport_size,
+        last_physical_size: (phys_w, phys_h),
+        scale_factor: scale,
         has_painted: false,
         dirty: true,
     }))
+}
+
+/// Reads the last observed HiDPI display scale factor from `bridge`.
+#[must_use]
+pub fn bridge_scale_factor(bridge: &SharedViewportBridge) -> f64 {
+    bridge
+        .lock()
+        .ok()
+        .map_or(1.0, |guard| sanitize_scale_factor(guard.scale_factor))
 }
 
 /// Updates `bridge` with the latest [`ViewportSnapshot`] from `state`.
@@ -480,7 +540,8 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &AppState) {
             || guard.latest.pending_start != state.authoring.pending_start
             || guard.latest.preview_cursor != state.authoring.preview_cursor
             || guard.latest.family_ghost != next_ghost
-            || guard.latest.origin_shift_m != state.effective_origin_shift_m())
+            || guard.latest.origin_shift_m != state.effective_origin_shift_m()
+            || guard.latest.point_cloud_tiles.len() != state.point_cloud_tiles.len())
     {
         guard.latest = ViewportSnapshot::from_state(state);
         guard.dirty = true;
@@ -3205,7 +3266,7 @@ impl Widget for AecrViewportWidget {
         _styles: &ComputedStyles,
         width: u32,
         height: u32,
-        _scale: f64,
+        scale: f64,
     ) -> Scene {
         for old_id in self.pending_unregister.drain(..) {
             render_ctx.unregister_resource(old_id);
@@ -3216,9 +3277,14 @@ impl Widget for AecrViewportWidget {
             return out;
         }
 
+        let effective_scale = sanitize_scale_factor(scale);
+        let logical_size = physical_to_logical_size(width, height, effective_scale);
+
         let snap = match self.bridge.lock() {
             Ok(mut guard) => {
-                guard.last_size = (width, height);
+                guard.last_physical_size = (width, height);
+                guard.scale_factor = effective_scale;
+                guard.last_size = logical_size;
                 guard.has_painted = true;
                 guard.dirty = false;
                 guard.latest.clone()
@@ -9824,5 +9890,61 @@ mod tests {
         );
         assert_eq!(ghost_color, [expected[0], expected[1], expected[2]]);
         Ok(())
+    }
+
+    #[test]
+    fn hidpi_scale_factor_conversions_align_logical_and_physical_coords() {
+        use super::{logical_to_physical_coords, physical_to_logical_size};
+
+        for (scale, phys, expected_logical, logical_pt, expected_phys_pt) in [
+            (
+                1.0_f64,
+                (1440_u32, 900_u32),
+                (1440_u32, 900_u32),
+                (320.0_f64, 240.0_f64),
+                (320.0_f64, 240.0_f64),
+            ),
+            (
+                1.25_f64,
+                (1800, 1125),
+                (1440, 900),
+                (320.0, 240.0),
+                (400.0, 300.0),
+            ),
+            (
+                1.5_f64,
+                (2160, 1350),
+                (1440, 900),
+                (320.0, 240.0),
+                (480.0, 360.0),
+            ),
+            (
+                2.0_f64,
+                (2880, 1800),
+                (1440, 900),
+                (320.0, 240.0),
+                (640.0, 480.0),
+            ),
+        ] {
+            let logical = physical_to_logical_size(phys.0, phys.1, scale);
+            assert_eq!(logical, expected_logical, "scale {scale}");
+
+            let (px, py) = logical_to_physical_coords(logical_pt.0, logical_pt.1, scale);
+            assert!((px - expected_phys_pt.0).abs() < 1e-6, "scale {scale} x");
+            assert!((py - expected_phys_pt.1).abs() < 1e-6, "scale {scale} y");
+
+            // Normalized NDC coordinate is invariant between logical/logical and physical/physical.
+            let ndc_logical_x = logical_pt.0 / f64::from(logical.0);
+            let ndc_physical_x = px / f64::from(phys.0);
+            assert!(
+                (ndc_logical_x - ndc_physical_x).abs() < 1e-6,
+                "NDC mismatch at scale {scale}: {ndc_logical_x} vs {ndc_physical_x}"
+            );
+        }
+
+        // Non-positive or non-finite scale safely falls back to 1.0.
+        assert_eq!(physical_to_logical_size(904, 728, 0.0), (904, 728));
+        assert_eq!(physical_to_logical_size(904, 728, -2.0), (904, 728));
+        assert_eq!(physical_to_logical_size(904, 728, f64::NAN), (904, 728));
     }
 }

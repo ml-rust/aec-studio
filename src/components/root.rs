@@ -8,6 +8,7 @@
 //! - Bottom Status Bar (`28px`)
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,7 +16,9 @@ use aecr_axp::{ActivityBus, WindowGeometry};
 use aecr_pig::{FamilyParamValue, SnapCandidate, SnapKind};
 use aecr_view::{FACE_MAX_X, FACE_MAX_Z, ProjectionMode, RenderMode};
 use dioxus_native::prelude::*;
+use dioxus_native::winit::data_transfer::TypeHint;
 use dioxus_native::winit::event::{ElementState, WindowEvent};
+use dioxus_native::winit::event_loop::{AsyncRequestSerial, DndAction};
 use dioxus_native::winit::keyboard::ModifiersState;
 use dioxus_native::winit::window::Window;
 
@@ -93,6 +96,9 @@ pub struct StudioRootProps {
     /// Initial collapsible bottom drawer tab (`None` = closed).
     #[props(default)]
     pub initial_bottom_drawer: Option<BottomDrawerTab>,
+    /// Whether the Electrical SLD bottom drawer starts toggled to the DB-L02 Panel Schedule view.
+    #[props(default)]
+    pub initial_electrical_panel_schedule: bool,
     /// Whether side-by-side multi-view split (`Level 02 Plan` + `3D Structure`) starts active.
     #[props(default)]
     pub initial_multiview_split: bool,
@@ -167,6 +173,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     let initial_browser_tab = props.initial_browser_tab;
     let initial_inspector_tab = props.initial_inspector_tab;
     let initial_bottom_drawer = props.initial_bottom_drawer;
+    let initial_electrical_panel_schedule = props.initial_electrical_panel_schedule;
     let initial_multiview_split = props.initial_multiview_split;
     let initial_section_cut = props.initial_section_cut;
     let initial_selected_name = props.initial_selected_name;
@@ -613,7 +620,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                         }
                     }
                     if has_drawer {
-                        BottomDrawer {}
+                        BottomDrawer { initial_panel_schedule: initial_electrical_panel_schedule }
                     }
                 }
                 if show_inspector {
@@ -1041,6 +1048,57 @@ fn ErrorToastBannerBar(message: String) -> Element {
     }
 }
 
+/// Decodes a `file://` URI string (including percent-encoded bytes) into a local [`PathBuf`].
+#[must_use]
+pub fn parse_file_uri(uri: &str) -> Option<PathBuf> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_path = if let Some(rest) = trimmed.strip_prefix("file://localhost") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("file://") {
+        rest
+    } else if trimmed.starts_with('/') {
+        trimmed
+    } else {
+        return None;
+    };
+
+    let bytes = raw_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut idx = 0_usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' && idx + 2 < bytes.len() {
+            let hi = (bytes[idx + 1] as char).to_digit(16);
+            let lo = (bytes[idx + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                decoded.push(((h << 4) | l) as u8);
+                idx += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[idx]);
+        idx += 1;
+    }
+
+    let path_str = String::from_utf8(decoded).ok()?;
+    let normalized = if path_str.len() >= 3
+        && path_str.as_bytes()[0] == b'/'
+        && path_str.as_bytes()[1].is_ascii_alphabetic()
+        && path_str.as_bytes()[2] == b':'
+    {
+        &path_str[1..]
+    } else {
+        path_str.as_str()
+    };
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(normalized))
+    }
+}
+
 #[component]
 fn GlobalShortcutsHost() -> Element {
     let mut state = use_context::<Signal<AppState>>();
@@ -1049,16 +1107,74 @@ fn GlobalShortcutsHost() -> Element {
     let window_ctx = try_consume_context::<Arc<dyn Window>>();
     let mut modifiers = use_signal(ModifiersState::empty);
     let mut pending_chord: Signal<Option<(char, Instant)>> = use_signal(|| None);
+    let mut pending_drop_serial: Signal<Option<AsyncRequestSerial>> = use_signal(|| None);
 
-    dioxus_native::use_window_event(move |event, _target| match event {
+    dioxus_native::use_window_event(move |event, target| match event {
         WindowEvent::Focused(focused) => {
             if !focused {
                 pending_chord.set(None);
+                state.write().set_drop_zone_active(false);
+            }
+        }
+        WindowEvent::DragEntered { id, .. } => {
+            let has_uris = target
+                .data_transfer(*id)
+                .ok()
+                .is_none_or(|dt| dt.has_type(&TypeHint::UriList));
+            if has_uris {
+                let _ = target.set_valid_dnd_actions(*id, &[DndAction::Copy]);
+                state.write().set_drop_zone_active(true);
+            }
+        }
+        WindowEvent::DragLeft { .. } => {
+            state.write().set_drop_zone_active(false);
+        }
+        WindowEvent::DragDropped { id, .. } => {
+            state.write().set_drop_zone_active(false);
+            match target.fetch_data_transfer(*id, &TypeHint::UriList) {
+                Ok(serial) => pending_drop_serial.set(Some(serial)),
+                Err(err) => {
+                    state.write().status_message =
+                        format!("Import error: failed to fetch dropped file URI ({err})");
+                }
+            }
+        }
+        WindowEvent::DataTransferReceived { serial, value, .. } => {
+            if *pending_drop_serial.peek() != Some(*serial) {
+                return;
+            }
+            pending_drop_serial.set(None);
+            match value.try_as_uris() {
+                Ok(uris) => {
+                    let mut app = state.write();
+                    let mut imported_any = false;
+                    for uri in uris {
+                        if let Some(path) = parse_file_uri(&uri) {
+                            imported_any = true;
+                            if let Err(err) = app.import_dropped_file(&path) {
+                                app.status_message = format!("Import error: {err}");
+                                break;
+                            }
+                        }
+                    }
+                    if !imported_any {
+                        app.status_message =
+                            "Import error: dropped item contained no local file URI".to_owned();
+                    }
+                    sync_bridge(&bridge.read(), &app);
+                }
+                Err(err) => {
+                    state.write().status_message =
+                        format!("Import error: failed to decode dropped URI list ({err})");
+                }
             }
         }
         WindowEvent::Moved(_)
         | WindowEvent::SurfaceResized(_)
         | WindowEvent::ScaleFactorChanged { .. } => {
+            if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
+                state.write().set_viewport_scale_factor(*scale_factor);
+            }
             if let Some(ref win) = window_ctx {
                 let pos = win.outer_position().map_or((0, 0), |p| (p.x, p.y));
                 let sz = win.surface_size();
@@ -1263,6 +1379,7 @@ mod tests {
                     initial_browser_tab: BrowserTab::Model,
                     initial_inspector_tab: InspectorTab::Properties,
                     initial_bottom_drawer: None,
+                    initial_electrical_panel_schedule: false,
                     initial_multiview_split: false,
                     initial_section_cut: false,
                     initial_selected_name: sel,
@@ -1302,6 +1419,7 @@ mod tests {
                         initial_browser_tab: BrowserTab::Model,
                         initial_inspector_tab: InspectorTab::Properties,
                         initial_bottom_drawer: None,
+                        initial_electrical_panel_schedule: false,
                         initial_multiview_split: false,
                         initial_section_cut: false,
                         initial_selected_name: None,
@@ -1329,6 +1447,7 @@ mod tests {
                     initial_browser_tab: BrowserTab::Model,
                     initial_inspector_tab: InspectorTab::Properties,
                     initial_bottom_drawer: None,
+                    initial_electrical_panel_schedule: false,
                     initial_multiview_split: false,
                     initial_section_cut: false,
                     initial_selected_name: None,
@@ -1356,6 +1475,7 @@ mod tests {
                     initial_browser_tab: BrowserTab::Model,
                     initial_inspector_tab: InspectorTab::Properties,
                     initial_bottom_drawer: None,
+                    initial_electrical_panel_schedule: false,
                     initial_multiview_split: false,
                     initial_section_cut: false,
                     initial_selected_name: None,

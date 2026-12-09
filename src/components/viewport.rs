@@ -10,6 +10,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use aecr_pig::SnapKind;
 use aecr_view::{FACE_MAX_X, FACE_MAX_Y, FACE_MAX_Z, OrbitCamera, ProjectionMode};
 use dioxus_native::CustomWidgetAttr;
+use dioxus_native::prelude::dioxus_html::geometry::WheelDelta;
 use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
 use dioxus_native::prelude::*;
 
@@ -25,6 +26,62 @@ use crate::viewport_bridge::{
     AecrViewportWidget, SharedViewportBridge, bridge_size, hit_test_section_handle,
     project_section_handles, sync_bridge,
 };
+
+/// Normalized trackpad or mouse-wheel gesture intent derived from a raw [`WheelDelta`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NormalizedWheelAction {
+    /// Continuous zoom in/out measured in standardized mouse-wheel notches (positive = zoom out).
+    Zoom {
+        /// Normalized notch delta (`Pixels / 120.0`, `Lines / 3.0`, `Pages * 3.0`, pinch `* 2.0`).
+        notches: f64,
+    },
+    /// Screen-aligned camera pan in logical CSS pixels.
+    Pan {
+        /// Horizontal pan delta in logical pixels.
+        dx_px: f64,
+        /// Vertical pan delta in logical pixels.
+        dy_px: f64,
+    },
+}
+
+/// Normalizes trackpad pixel deltas, discrete mouse-wheel line deltas, page deltas, pinch-zoom
+/// (`Ctrl`/`Meta` + wheel), and horizontal / `Shift`+wheel pan gestures.
+#[must_use]
+pub fn normalize_wheel_input(
+    delta: WheelDelta,
+    ctrl_or_meta: bool,
+    shift: bool,
+) -> NormalizedWheelAction {
+    let (dx_notches, dy_notches, dx_px, dy_px) = match delta {
+        WheelDelta::Pixels(v) => (v.x / 120.0, v.y / 120.0, v.x, v.y),
+        WheelDelta::Lines(v) => (v.x / 3.0, v.y / 3.0, v.x * 40.0, v.y * 40.0),
+        WheelDelta::Pages(v) => (v.x * 3.0, v.y * 3.0, v.x * 360.0, v.y * 360.0),
+    };
+
+    if ctrl_or_meta {
+        return NormalizedWheelAction::Zoom {
+            notches: dy_notches * 2.0,
+        };
+    }
+
+    if shift {
+        if dx_px.abs() > 1e-6 {
+            return NormalizedWheelAction::Pan { dx_px, dy_px };
+        }
+        return NormalizedWheelAction::Pan {
+            dx_px: dy_px,
+            dy_px: 0.0,
+        };
+    }
+
+    if dx_notches.abs() > dy_notches.abs() * 1.25 && dx_px.abs() > 1e-6 {
+        return NormalizedWheelAction::Pan { dx_px, dy_px };
+    }
+
+    NormalizedWheelAction::Zoom {
+        notches: dy_notches,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum DragKind {
@@ -95,6 +152,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         typed_dim,
         theme,
         viewport_size,
+        drop_zone_active,
     ) = {
         let app = state.read();
         (
@@ -120,6 +178,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
             app.typed_dim.clone(),
             app.theme,
             cam_state.viewport_size,
+            app.drop_zone_active,
         )
     };
 
@@ -479,10 +538,19 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                     }
                 },
                 onwheel: move |evt| {
-                    let delta_y = evt.delta().strip_units().y;
+                    let mods = evt.modifiers();
+                    let action = normalize_wheel_input(
+                        evt.delta(),
+                        mods.ctrl() || mods.meta(),
+                        mods.shift(),
+                    );
                     let next_cam = with_silent_app_mut(&mut state, |app| {
-                        if let Err(err) = app.zoom_by(delta_y) {
-                            app.status_message = format!("Zoom error: {err}");
+                        let res = match action {
+                            NormalizedWheelAction::Zoom { notches } => app.zoom_by(notches),
+                            NormalizedWheelAction::Pan { dx_px, dy_px } => app.pan_by(dx_px, dy_px),
+                        };
+                        if let Err(err) = res {
+                            app.status_message = format!("Viewport error: {err}");
                         }
                         sync_bridge(&bridge.read(), app);
                         app.camera_signal_state()
@@ -492,6 +560,16 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                 object {
                     class: "viewport-surface",
                     data: widget_attr,
+                }
+
+                if !compact && drop_zone_active {
+                    div { class: "viewport-drop-overlay",
+                        div { class: "viewport-drop-card",
+                            span { class: "pill-badge badge-accent", "IMPORT" }
+                            span { class: "viewport-drop-title", "Drop file to import into AEC Studio" }
+                            span { class: "viewport-drop-hint", "IFC · DXF · STL · OBJ · GLB · LAS/LAZ · E57 · .aecrt" }
+                        }
+                    }
                 }
 
                 // 3D Projected Grid Bubbles (1-4, A-C) & Level Elevation Tags (L01..Roof)
@@ -1964,6 +2042,54 @@ mod tests {
             .ok_or_else(|| AppError::InvalidInput("missing Z axis".to_owned()))?;
         let expected_z_len = (right[2].hypot(up[2])) * TRIAD_ARM_LEN;
         assert!((z_axis.length_2d - expected_z_len).abs() < 1.0e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn wheel_normalization_handles_pixels_lines_pages_pinch_and_pan() -> Result<(), AppError> {
+        use dioxus_native::prelude::dioxus_html::geometry::WheelDelta;
+
+        use super::{NormalizedWheelAction, normalize_wheel_input};
+        use crate::state::AppState;
+
+        assert_eq!(
+            normalize_wheel_input(WheelDelta::pixels(0.0, 120.0, 0.0), false, false),
+            NormalizedWheelAction::Zoom { notches: 1.0 }
+        );
+        assert_eq!(
+            normalize_wheel_input(WheelDelta::lines(0.0, 3.0, 0.0), false, false),
+            NormalizedWheelAction::Zoom { notches: 1.0 }
+        );
+        assert_eq!(
+            normalize_wheel_input(WheelDelta::pages(0.0, 1.0, 0.0), false, false),
+            NormalizedWheelAction::Zoom { notches: 3.0 }
+        );
+        assert_eq!(
+            normalize_wheel_input(WheelDelta::pixels(0.0, 60.0, 0.0), true, false),
+            NormalizedWheelAction::Zoom { notches: 1.0 }
+        );
+        assert_eq!(
+            normalize_wheel_input(WheelDelta::pixels(0.0, 48.0, 0.0), false, true),
+            NormalizedWheelAction::Pan {
+                dx_px: 48.0,
+                dy_px: 0.0,
+            }
+        );
+        assert_eq!(
+            normalize_wheel_input(WheelDelta::pixels(40.0, 5.0, 0.0), false, false),
+            NormalizedWheelAction::Pan {
+                dx_px: 40.0,
+                dy_px: 5.0,
+            }
+        );
+
+        let mut app = AppState::with_demo_scene()?;
+        let initial_dist = app.camera.distance;
+        app.zoom_by(0.5)?;
+        let expected_half = initial_dist / 1.12_f64.powf(0.5);
+        assert!((app.camera.distance - expected_half).abs() < 1.0e-6);
+        app.zoom_by(-0.5)?;
+        assert!((app.camera.distance - initial_dist).abs() < 1.0e-6);
         Ok(())
     }
 }
