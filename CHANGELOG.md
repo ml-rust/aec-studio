@@ -7,6 +7,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-09
+
+### Added
+
+- `point-cloud`: replace fixed 32-tile drop cap with disk-backed out-of-core streaming (`PointCloudStreamHandle`, `OutOfCoreOctreeBuilder::finish_to_disk`, `OctreeTileCache` frustum streaming, `point_cloud_revision` redraw tracking, and LAS RGB color retention).
+- `snapping`: add exact `f64` ray-cylinder `SnapKind::PointCloud` snapping (`<1 mm` at UTM coordinates) across active streamed point-cloud tiles (`src/authoring.rs`).
+- `georef`: add CRS/Georeferencing Manager (`set_project_crs`, `crs <epsg>`, auto-detected LAS GeoTIFF EPSG, undo-safe `Command::SetSharedCoordinates`) and Reality Capture panel in `Inspector` (`Meta` tab).
+- `scan-to-bim`: add Cloud-to-Model signed deviation heatmap recoloring (`±5 mm`/`±15 mm`/`>15 mm`, `cloud-deviation`) and RANSAC Scan-to-BIM extraction (`scan-to-bim`) staging native elements into Spatial Diff.
+
+### Changed
+
+- `deps`: upgrade workspace engine dependencies to `aecr 0.24`.
+
 ## [0.23.0] - 2026-12-09
 
 ### Added
