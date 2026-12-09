@@ -1,7 +1,7 @@
 //! Pure-Rust headless file I/O for `.aecr` project stores, IFC4/4.3 STEP, 2D vector sheets, and
 //! 5D BOQ CSV export.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,20 +21,20 @@ use aecr_arch::{
     OpeningSpec, WallAssembly, WallFramingRule, WallLayer, WallSpec, generate_wall_framing,
 };
 use aecr_civil::{E57StreamReader, LazStreamReader};
-use aecr_cost::WorkSection;
 use aecr_cost::rebar::{
     BarBendingSchedule, bbs_to_csv, compile_bbs, generate_beam_cage, generate_column_cage,
 };
+use aecr_cost::{CobieMetadata, WorkSection, export_pig_to_cobie_xlsx};
 use aecr_draw::dossier::{
     BeamDiagramSeries, CheckAuditRow, DossierHeader, EngineeringDossier, export_dossier_pdf_a2b,
 };
 use aecr_draw::{
     BatchPublishReport, CompiledOpeningSchedule, CropAnnotationMode, DimensionChain, DimensionTick,
     DrawingLayer, DrawingScale, DrawingSheet, DxfVersion, EvaluatedSheet, HatchPattern,
-    OpeningScheduleCategory, OpeningScheduleSpec, PaperOrientation, PaperSize,
+    OpeningScheduleCategory, OpeningScheduleSpec, PaperOrientation, PaperSize, PdfOutlineNode,
     RevisionCloudMetadata, RevisionEntry, SheetFormat, SheetIssueRecord, SheetPrimitive,
     SheetViewport, TitleBlockSpec, compile_opening_schedule, extract_walls_from_pig,
-    publish_sheet_set_with_model, to_dxf, to_pdf, to_svg,
+    publish_sheet_set_with_model, to_dxf, to_pdf, to_pdf_multipage, to_svg,
 };
 use aecr_pig::store::{InFlightDraft, PigStore, StartupRecoveryReport};
 use aecr_pig::{
@@ -43,6 +43,12 @@ use aecr_pig::{
 use cadr::brep::{BrepModel, SolidId};
 use cadr::hlr::{HlrConfig, SectionPlane, SectionVolume, ViewProjection};
 use electr::core::{Branch, BranchId, BranchKind, Bus, BusId, BusKind, Load, LoadId, PowerNetwork};
+use ifcr::ids::{
+    IdsError, IdsEvalConfig, IdsLimits, IdsReport, parse_ids_bytes, validate_ids_indexed_bytes,
+};
+use ifcr::step::{
+    ParsedEntity, ScanLimits, StepValue, build_inverse_graph, index_bytes, parse_entity,
+};
 use mepr::duct::{
     DuctSectionId, DuctSizingMethod, DuctTreeConfig, DuctTreeSection, size_duct_tree,
 };
@@ -126,6 +132,112 @@ pub fn pick_import_ifc_path() -> Option<PathBuf> {
         .set_title("Import IFC4 / IFC4.3")
         .add_filter("IFC STEP", &["ifc", "ifcxml"])
         .pick_file()
+}
+
+/// Prompts the user with a native OS open-file dialog for buildingSMART IDS 1.0 XML files.
+///
+/// Returns `None` when cancelled or when running in test/headless mode.
+#[must_use]
+pub fn pick_open_ids_path() -> Option<PathBuf> {
+    if file_dialogs_suppressed() {
+        return None;
+    }
+    rfd::FileDialog::new()
+        .set_title("Open IDS 1.0 Specification")
+        .add_filter("IDS 1.0 XML", &["ids", "xml"])
+        .pick_file()
+}
+
+/// Result of validating the active PIG model's IFC4.3 export against a buildingSMART IDS 1.0
+/// document, paired with resolved STEP `#id -> (ElementGuid, NodeId, element_name)` mappings.
+#[derive(Debug, Clone)]
+pub struct IdsPigValidation {
+    /// Complete IDS 1.0 validation report produced by `ifcr::ids`.
+    pub report: IdsReport,
+    /// Mapping from failing STEP Part 21 entity `#id` to the corresponding PIG element target.
+    pub entity_targets: BTreeMap<u64, (ElementGuid, NodeId, String)>,
+}
+
+/// Exports the active [`AppState`] PIG snapshot to IFC4.3 STEP Part 21 and validates it against
+/// raw buildingSMART IDS 1.0 XML bytes via [`ifcr::ids::validate_ids_indexed_bytes`].
+///
+/// Failing STEP `#id` records are resolved back through their IFC `GlobalId` attribute into the
+/// corresponding `(ElementGuid, NodeId, name)` in `state.bus.graph()` for 3D selection/isolation.
+///
+/// # Errors
+///
+/// Returns [`AppError::Ifc`] if exporting the PIG snapshot fails, or [`AppError::Ids`] if IDS XML
+/// parsing, STEP indexing, or IDS evaluation fails.
+pub fn validate_pig_against_ids_bytes(
+    state: &AppState,
+    ids_bytes: &[u8],
+) -> Result<IdsPigValidation, AppError> {
+    let snapshot = state.bus.snapshot();
+    let step = export_pig_to_ifc(&snapshot, &IfcExportConfig::default())?;
+    let ifc_bytes = step.as_bytes();
+
+    let doc = parse_ids_bytes(ids_bytes, &IdsLimits::default())?;
+    let scan_limits = ScanLimits::default();
+    let index = index_bytes(ifc_bytes, &scan_limits).map_err(IdsError::from)?;
+    let inverse = build_inverse_graph(ifc_bytes, &index, &scan_limits).map_err(IdsError::from)?;
+    let report = validate_ids_indexed_bytes(
+        ifc_bytes,
+        &index,
+        &inverse,
+        None,
+        &doc,
+        &scan_limits,
+        &IdsEvalConfig::default(),
+    )?;
+
+    let graph = state.bus.graph();
+    let guid_to_node: HashMap<&str, (ElementGuid, NodeId, String)> = graph
+        .nodes()
+        .values()
+        .map(|node| {
+            (
+                node.guid.as_str(),
+                (node.guid.clone(), node.id, node.name.clone()),
+            )
+        })
+        .collect();
+
+    let mut entity_targets = BTreeMap::new();
+    for spec in &report.specifications {
+        for failure in &spec.failures {
+            let Some(entity_id) = failure.entity_id else {
+                continue;
+            };
+            if entity_targets.contains_key(&entity_id) {
+                continue;
+            }
+            let Some(span) = index.get(entity_id) else {
+                continue;
+            };
+            let Ok(start) = usize::try_from(span.offset) else {
+                continue;
+            };
+            let Some(end) = start.checked_add(span.len as usize) else {
+                continue;
+            };
+            let Some(record_bytes) = ifc_bytes.get(start..end) else {
+                continue;
+            };
+            let Ok(ParsedEntity::Simple(rec)) = parse_entity(record_bytes, &scan_limits) else {
+                continue;
+            };
+            if let Some(StepValue::String(guid_str)) = rec.args.first()
+                && let Some(target) = guid_to_node.get(guid_str.as_str())
+            {
+                entity_targets.insert(entity_id, target.clone());
+            }
+        }
+    }
+
+    Ok(IdsPigValidation {
+        report,
+        entity_targets,
+    })
 }
 
 /// Prompts the user with a native OS save-file dialog for exporting an engineering artifact.
@@ -1246,6 +1358,79 @@ pub fn export_boq_xlsx(state: &AppState, path: &Path) -> Result<usize, AppError>
     Ok(bytes.len())
 }
 
+/// Exports the active PIG graph as a 10-sheet COBie 2.4 handover OOXML `.xlsx` workbook to `path`
+/// via [`aecr_cost::export_pig_to_cobie_xlsx`], returning the number of bytes written.
+///
+/// # Errors
+///
+/// Returns [`AppError::Cost`] if COBie extraction/encoding fails, or [`AppError::Io`] on write
+/// failure.
+pub fn export_cobie_24_xlsx(state: &AppState, path: &Path) -> Result<usize, AppError> {
+    let title = if state.project_title.trim().is_empty() {
+        "Meridian Office".to_owned()
+    } else {
+        state.project_title.clone()
+    };
+    let meta = CobieMetadata {
+        project_name: title.clone(),
+        facility_name: title,
+        external_system: "AECR Studio".to_owned(),
+        ..CobieMetadata::default()
+    };
+    let bytes = export_pig_to_cobie_xlsx(state.bus.graph(), &meta)?;
+    std::fs::write(path, &bytes)?;
+    Ok(bytes.len())
+}
+
+/// Exports a multi-page Unicode PDF 1.4 drawing binder (`[plan_sheet, civil_sheet]`) with
+/// hierarchical `/Outlines` bookmarks and embedded `Geist` TrueType subsetting (`CIDFontType2`)
+/// to `path` via [`aecr_draw::to_pdf_multipage`], returning the number of bytes written.
+///
+/// # Errors
+///
+/// Returns [`AppError::Draw`] if sheet evaluation or PDF encoding fails, or [`AppError::Io`] on
+/// write failure.
+pub fn export_pdf_binder(state: &AppState, path: &Path) -> Result<usize, AppError> {
+    let mut plan_def = compile_plan_sheet(state)?;
+    let plan_sheet = rebuild_plan_sheet(&mut plan_def, state)?;
+    let civil_sheet = state.evaluate_active_civil_sheet()?;
+
+    let outlines = vec![
+        PdfOutlineNode {
+            title: "Structural & Architectural".to_owned(),
+            page_index: 0,
+            children: vec![PdfOutlineNode {
+                title: format!(
+                    "{} — {}",
+                    plan_sheet.title_block.drawing_no, plan_sheet.title_block.drawing_title
+                ),
+                page_index: 0,
+                children: Vec::new(),
+            }],
+        },
+        PdfOutlineNode {
+            title: "Civil & Site Infrastructure".to_owned(),
+            page_index: 1,
+            children: vec![PdfOutlineNode {
+                title: format!(
+                    "{} — {}",
+                    civil_sheet.title_block.drawing_no, civil_sheet.title_block.drawing_title
+                ),
+                page_index: 1,
+                children: Vec::new(),
+            }],
+        },
+    ];
+
+    let bytes = to_pdf_multipage(
+        &[plan_sheet, civil_sheet],
+        &outlines,
+        Some(crate::fonts::GEIST_REGULAR_TTF),
+    )?;
+    std::fs::write(path, &bytes)?;
+    Ok(bytes.len())
+}
+
 /// Builds a structured [`EngineeringDossier`] from the active workbench verification registry,
 /// structural beam diagram (`BM-01`), ISO 19650 container metadata, and 5D BOQ total.
 #[must_use]
@@ -1654,10 +1839,11 @@ mod tests {
     use super::{
         SheetExportFormat, autosave_project_draft, compile_pavilion_bbs,
         compile_project_framing_cut_list, compile_project_opening_schedule, export_bbs_csv,
-        export_bcf3_file, export_boq_csv, export_boq_xlsx, export_dossier_pdf, export_epanet_file,
-        export_ifc_file, export_member_rebar_ifc43, export_saf_file, export_selected_rebar_ifc43,
-        export_sheet_file, export_sld_svg_file, import_ifc_file, open_project_store,
-        pavilion_duct_summary, recover_project_store, save_project_store,
+        export_bcf3_file, export_boq_csv, export_boq_xlsx, export_cobie_24_xlsx,
+        export_dossier_pdf, export_epanet_file, export_ifc_file, export_member_rebar_ifc43,
+        export_pdf_binder, export_saf_file, export_selected_rebar_ifc43, export_sheet_file,
+        export_sld_svg_file, import_ifc_file, open_project_store, pavilion_duct_summary,
+        recover_project_store, save_project_store, validate_pig_against_ids_bytes,
     };
     use crate::error::AppError;
     use crate::state::AppState;
@@ -2025,6 +2211,106 @@ mod tests {
         let csv = cut_list.to_csv();
         assert!(csv.starts_with("profile,material,rate_code,"));
         assert!(csv.contains("45x95 C24"));
+        Ok(())
+    }
+
+    #[test]
+    fn validate_pig_against_ids_bytes_maps_failing_entities_to_pig_nodes() -> Result<(), AppError> {
+        let state = AppState::with_demo_scene()?;
+        let ids_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ids xmlns="http://standards.buildingsmart.org/IDS" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <specifications>
+    <specification name="StoreysNamed" ifcVersion="IFC4X3_ADD2">
+      <applicability minOccurs="1" maxOccurs="unbounded">
+        <entity><name><simpleValue>IFCBUILDINGSTOREY</simpleValue></name></entity>
+      </applicability>
+      <requirements>
+        <attribute cardinality="required">
+          <name><simpleValue>Name</simpleValue></name>
+        </attribute>
+      </requirements>
+    </specification>
+    <specification name="ElementsRequireFireRating" ifcVersion="IFC4X3_ADD2">
+      <applicability minOccurs="1" maxOccurs="unbounded">
+        <entity><name><simpleValue>IFCBUILDINGELEMENTPROXY</simpleValue></name></entity>
+      </applicability>
+      <requirements>
+        <property dataType="IFCLABEL" cardinality="required">
+          <propertySet><simpleValue>Pset_BuildingElementProxyCommon</simpleValue></propertySet>
+          <baseName><simpleValue>FireRating</simpleValue></baseName>
+          <value><simpleValue>REI120</simpleValue></value>
+        </property>
+      </requirements>
+    </specification>
+  </specifications>
+</ids>"#;
+
+        let validated = validate_pig_against_ids_bytes(&state, ids_xml)?;
+        assert_eq!(validated.report.specifications.len(), 2);
+        assert_eq!(
+            validated.report.specifications[0].status,
+            ifcr::ids::IdsStatus::Pass
+        );
+        assert_eq!(
+            validated.report.specifications[1].status,
+            ifcr::ids::IdsStatus::Fail
+        );
+        assert!(validated.report.specifications[1].applicable_count > 0);
+        assert!(!validated.entity_targets.is_empty());
+        for (guid, node_id, _name) in validated.entity_targets.values() {
+            let node =
+                state.bus.graph().get(*node_id).ok_or_else(|| {
+                    AppError::InvalidInput("mapped node missing in PIG".to_owned())
+                })?;
+            assert_eq!(&node.guid, guid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn export_cobie_24_xlsx_writes_valid_zip_with_all_10_sheets() -> Result<(), AppError> {
+        let state = AppState::with_demo_scene()?;
+        let path = temp_file("meridian_cobie_24", "xlsx");
+        let _ = std::fs::remove_file(&path);
+
+        let written = export_cobie_24_xlsx(&state, &path)?;
+        assert!(written > 1_000);
+        let bytes = std::fs::read(&path)?;
+        let _ = std::fs::remove_file(&path);
+
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        let entries = ifcr::zip::read_zip_bytes(&bytes, &ifcr::zip::ZipLimits::default())
+            .map_err(|err| AppError::InvalidInput(format!("COBie zip read error: {err}")))?;
+        let workbook_xml = entries
+            .get("xl/workbook.xml")
+            .map(|data| String::from_utf8_lossy(data).into_owned())
+            .ok_or_else(|| AppError::InvalidInput("missing xl/workbook.xml".to_owned()))?;
+        for sheet_name in aecr_cost::COBIE_SHEET_NAMES {
+            assert!(
+                workbook_xml.contains(sheet_name),
+                "COBie workbook missing sheet '{sheet_name}'"
+            );
+        }
+        assert_eq!(aecr_cost::COBIE_SHEET_NAMES.len(), 10);
+        Ok(())
+    }
+
+    #[test]
+    fn export_pdf_binder_writes_multipage_unicode_pdf_with_outlines() -> Result<(), AppError> {
+        let state = AppState::with_demo_scene()?;
+        let path = temp_file("meridian_binder", "pdf");
+        let _ = std::fs::remove_file(&path);
+
+        let written = export_pdf_binder(&state, &path)?;
+        assert!(written > 2_000);
+        let bytes = std::fs::read(&path)?;
+        let _ = std::fs::remove_file(&path);
+
+        assert!(bytes.starts_with(b"%PDF-1.4"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("/Outlines"));
+        assert!(text.contains("/CIDFontType2"));
+        assert!(text.contains("/Count 2"));
         Ok(())
     }
 }

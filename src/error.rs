@@ -43,6 +43,9 @@ pub enum AppError {
     /// IFC STEP Part 21 import or export error.
     #[error("IFC error: {0}")]
     Ifc(#[from] AecrIfcError),
+    /// buildingSMART IDS 1.0 XML parsing or IFC validation error.
+    #[error("IDS error: {0}")]
+    Ids(#[from] ifcr::ids::IdsError),
     /// Analytical exchange (`SAF`, `EPANET`, `SWMM`) error.
     #[error("analytical exchange error: {0}")]
     Analytical(#[from] aecr::analytical::AnalyticalError),

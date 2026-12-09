@@ -14,8 +14,9 @@ use aecr::script::{
     ScriptNodeKind,
 };
 use aecr::timeliner::{
-    AutoAttachRule, CpmScheduleResult, DependencyKind, SCurvePoint, ScheduleTask, TaskDependency,
-    TaskKind, TimeLinerFrame, TimeLinerSchedule,
+    AutoAttachRule, CpmScheduleResult, DependencyKind, EvmSnapshot, MonteCarloConfig,
+    MonteCarloResult, SCurvePoint, ScheduleTask, TaskDependency, TaskKind, TaskProgressRecord,
+    TimeLinerFrame, TimeLinerSchedule,
 };
 use aecr_ai::{DiffReviewStatus, SpatialDiffSession};
 use aecr_arch::{LayerFunction, WallAssembly, WallLayer, WallSpec};
@@ -29,8 +30,9 @@ use aecr_cost::{
     WallTakeoff, WorkSection, from_pig_box_node,
 };
 use aecr_draw::{
-    DrawingSheet, EvaluatedSheet, KeynoteDatabase, OpeningScheduleCategory, ScopeBox, ViewRegistry,
-    extract_walls_from_pig,
+    ConditionalCellStyle, ConditionalFormatOp, ConditionalFormatRule, DrawingSheet, EvaluatedSheet,
+    KeynoteDatabase, OpeningScheduleCategory, ScheduleValue, ScopeBox, ViewRegistry,
+    evaluate_conditional_rule, extract_walls_from_pig,
 };
 use aecr_pig::physics::{Tier2Config, Tier2Report, register_and_run_tier2_cpu};
 use aecr_pig::{
@@ -49,6 +51,7 @@ use aecr_view::{
     TwoLevelBvh, VisibilityMode,
 };
 use cadr::hlr::Aabb3;
+use ifcr::ids::{FacetKind, IdsStatus};
 use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 use serde::Deserialize as _;
 
@@ -431,6 +434,209 @@ impl ScheduleViewMode {
         }
     }
 }
+
+/// Active audit mode inside [`StudioView::CodeAudit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CodeAuditMode {
+    /// Deterministic 3-tier physics & structural code verification (default).
+    #[default]
+    PhysicsAndCode,
+    /// buildingSMART IDS 1.0 XML compliance audit runner.
+    IdsAudit,
+}
+
+impl CodeAuditMode {
+    /// All supported audit modes in segmented-switcher order.
+    pub const ALL: [Self; 2] = [Self::PhysicsAndCode, Self::IdsAudit];
+
+    /// Compact segmented-switcher display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PhysicsAndCode => "Physics & Code",
+            Self::IdsAudit => "IDS 1.0",
+        }
+    }
+}
+
+/// Resolved PIG/IFC failure record from a buildingSMART IDS 1.0 specification check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdsFailureTarget {
+    /// Name of the owning IDS `<specification>`.
+    pub spec_name: String,
+    /// STEP Part 21 `#id` of the failing IFC entity, if applicable.
+    pub entity_id: Option<u64>,
+    /// Uppercase IFC entity type name (for example `"IFCBEAM"`), if available.
+    pub entity_type: Option<String>,
+    /// Resolved 22-character IFC GlobalId in the active PIG graph, if matched.
+    pub element_guid: Option<ElementGuid>,
+    /// Resolved [`NodeId`] in the active PIG graph for 3D selection/isolation, if matched.
+    pub node_id: Option<NodeId>,
+    /// Human-readable PIG element name, if matched.
+    pub element_name: Option<String>,
+    /// Facet category label (`"Entity"`, `"Attribute"`, `"Property"`, `"PartOf"`, `"Cardinality"`).
+    pub facet_kind: String,
+    /// Human-readable diagnostic reason from `ifcr::ids`.
+    pub reason: String,
+}
+
+/// View-model summary for a single evaluated IDS 1.0 `<specification>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdsSpecResultVm {
+    /// Specification display name.
+    pub name: String,
+    /// Optional specification identifier.
+    pub identifier: Option<String>,
+    /// `true` when the specification passed all requirements.
+    pub passed: bool,
+    /// Number of applicable IFC entities matched by `<applicability>`.
+    pub applicable_count: usize,
+    /// Number of applicable entities passing all requirements.
+    pub passed_count: usize,
+    /// Number of applicable entities failing requirements.
+    pub failed_count: usize,
+    /// Unique failing PIG [`NodeId`]s for this specification.
+    pub failing_node_ids: Vec<NodeId>,
+}
+
+/// Cached result of the most recent buildingSMART IDS 1.0 audit run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdsAuditState {
+    /// Display name or filename of the loaded `.ids` specification.
+    pub source_name: String,
+    /// `true` when every specification in the IDS document passed.
+    pub all_passed: bool,
+    /// Total number of `<specification>` entries evaluated.
+    pub total_specs: usize,
+    /// Number of specifications that passed.
+    pub passing_specs: usize,
+    /// Number of specifications that failed.
+    pub failing_specs: usize,
+    /// Unique failing PIG [`NodeId`]s across all specifications (sorted).
+    pub all_failing_node_ids: Vec<NodeId>,
+    /// Per-specification summaries in document order.
+    pub specs: Vec<IdsSpecResultVm>,
+    /// Flattened per-facet failure rows for interactive inspection and 3D isolation.
+    pub failures: Vec<IdsFailureTarget>,
+}
+
+/// Active analytical chart tab in the right-hand card of [`StudioView::TimeLiner`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TimeLinerChartTab {
+    /// 5D cumulative planned cost S-curve (default).
+    #[default]
+    SCurve,
+    /// Monte Carlo Spearman rank-correlation tornado sensitivity chart.
+    MonteCarloTornado,
+}
+
+impl TimeLinerChartTab {
+    /// All supported chart tabs in segmented-switcher order.
+    pub const ALL: [Self; 2] = [Self::SCurve, Self::MonteCarloTornado];
+
+    /// Compact segmented-switcher display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SCurve => "S-Curve",
+            Self::MonteCarloTornado => "Tornado",
+        }
+    }
+}
+
+/// Row specification for an element displayed in [`StudioView::Schedule`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleRowSpec {
+    /// PIG node identifier.
+    pub id: NodeId,
+    /// Element discipline category (`"Beam"`, `"Column"`, `"Slab"`, `"Wall"`, `"Element"`).
+    pub category: &'static str,
+    /// Hosting building storey label.
+    pub level: &'static str,
+    /// Editable element mark / name.
+    pub name: String,
+    /// Section width in millimeters, if applicable.
+    pub width_mm: Option<i64>,
+    /// Section depth in millimeters, if applicable.
+    pub depth_mm: Option<i64>,
+    /// Element span or length in meters.
+    pub length_m: f64,
+    /// First 8 hex characters of the node's deterministic content hash.
+    pub short_hash: String,
+}
+
+/// Conditional formatting rule view-model wrapping [`ConditionalFormatRule`] for the interactive
+/// Element Schedule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleFormatRuleVm {
+    /// Underlying `aecr-draw` conditional formatting rule evaluated via
+    /// [`evaluate_conditional_rule`].
+    pub rule: ConditionalFormatRule,
+    /// Short uppercase badge text rendered inside matching schedule cells.
+    pub tag: String,
+    /// CSS tone class (`"cf-tone-accent"`, `"cf-tone-warn"`, `"cf-tone-info"`).
+    pub tone_class: &'static str,
+}
+
+/// Returns the default structural schedule conditional formatting rules (`LONG SPAN`, `SLENDER`,
+/// `HEAVY`).
+#[must_use]
+pub fn default_schedule_format_rules() -> Vec<ScheduleFormatRuleVm> {
+    vec![
+        ScheduleFormatRuleVm {
+            rule: ConditionalFormatRule {
+                field_key: "length_m".to_owned(),
+                op: ConditionalFormatOp::Between {
+                    min: 6.0,
+                    max: 1.0e9,
+                },
+                style: ConditionalCellStyle {
+                    text_rgb: Some([56, 189, 248]),
+                    fill_rgb: Some([14, 165, 233]),
+                    bold: true,
+                    label: Some("LONG SPAN".to_owned()),
+                },
+            },
+            tag: "LONG SPAN".to_owned(),
+            tone_class: "cf-tone-accent",
+        },
+        ScheduleFormatRuleVm {
+            rule: ConditionalFormatRule {
+                field_key: "depth_mm".to_owned(),
+                op: ConditionalFormatOp::Lt(350.0),
+                style: ConditionalCellStyle {
+                    text_rgb: Some([251, 191, 36]),
+                    fill_rgb: Some([245, 158, 11]),
+                    bold: true,
+                    label: Some("SLENDER".to_owned()),
+                },
+            },
+            tag: "SLENDER".to_owned(),
+            tone_class: "cf-tone-warn",
+        },
+        ScheduleFormatRuleVm {
+            rule: ConditionalFormatRule {
+                field_key: "width_mm".to_owned(),
+                op: ConditionalFormatOp::Between {
+                    min: 400.0,
+                    max: 1.0e9,
+                },
+                style: ConditionalCellStyle {
+                    text_rgb: Some([167, 139, 250]),
+                    fill_rgb: Some([139, 92, 246]),
+                    bold: true,
+                    label: Some("HEAVY".to_owned()),
+                },
+            },
+            tag: "HEAVY".to_owned(),
+            tone_class: "cf-tone-info",
+        },
+    ]
+}
+
+const TIMELINER_MC_SEED: u64 = 0xAEC0_2026_0023;
+const TIMELINER_MC_DEFAULT_TRIALS: usize = 2_000;
+const TIMELINER_MC_DEFAULT_SPREAD: f64 = 0.20;
 
 /// Active Civil engineering production sheet inside [`StudioView::CivilSheet`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -1015,6 +1221,14 @@ pub struct AppState {
     pub timeliner_cpm: Option<CpmScheduleResult>,
     /// Sampled 5D cumulative planned cash-flow S-curve points for [`Self::timeliner`].
     pub timeliner_scurve: Vec<SCurvePoint>,
+    /// Reported per-task execution progress and actual cost records for 4D/5D EVM.
+    pub timeliner_progress: Vec<TaskProgressRecord>,
+    /// Latest Earned Value Management snapshot evaluated at [`Self::timeliner_day`].
+    pub timeliner_evm: Option<EvmSnapshot>,
+    /// Latest deterministic Monte Carlo schedule risk simulation result.
+    pub timeliner_mc: Option<MonteCarloResult>,
+    /// Active chart tab in the right-hand card of [`StudioView::TimeLiner`].
+    pub timeliner_chart_tab: TimeLinerChartTab,
     /// Live `aecr-civil` corridor sweep, pad grading, and gravity stormwater pipe network summary.
     pub civil_summary: Option<CivilSiteSummary>,
     /// Active global sanitary sewerage design code preset (`EN 752`, `Ten States`, `MSIG Vol. 3`).
@@ -1129,6 +1343,14 @@ pub struct AppState {
     pub plan_clip_annotations: bool,
     /// Active schedule view tab inside [`StudioView::Schedule`] (`Elements`, `Openings`, `Framing`).
     pub schedule_view_mode: ScheduleViewMode,
+    /// Conditional formatting rules evaluated against [`ScheduleRowSpec`] cells.
+    pub schedule_format_rules: Vec<ScheduleFormatRuleVm>,
+    /// Whether conditional formatting badges are rendered inside [`StudioView::Schedule`].
+    pub schedule_format_rules_enabled: bool,
+    /// Active audit mode inside [`StudioView::CodeAudit`] (`PhysicsAndCode` or `IdsAudit`).
+    pub code_audit_mode: CodeAuditMode,
+    /// Cached result of the most recent buildingSMART IDS 1.0 audit run, if any.
+    pub ids_audit: Option<IdsAuditState>,
     /// Category filter applied in the Door & Window vector thumbnail schedule.
     pub opening_category_filter: OpeningScheduleCategory,
     /// Active Civil production sheet (`C-101`, `C-201`, or `C-202`) inside [`StudioView::CivilSheet`].
@@ -1748,6 +1970,10 @@ impl AppState {
             timeliner_playing: false,
             timeliner_cpm: None,
             timeliner_scurve: Vec::new(),
+            timeliner_progress: Vec::new(),
+            timeliner_evm: None,
+            timeliner_mc: None,
+            timeliner_chart_tab: TimeLinerChartTab::SCurve,
             civil_summary,
             sewer_code_preset: SewerCodePreset::En752,
             sewerage_summary,
@@ -1804,6 +2030,10 @@ impl AppState {
             plan_scope_box: PlanScopeBoxPreset::None,
             plan_clip_annotations: false,
             schedule_view_mode: ScheduleViewMode::Elements,
+            schedule_format_rules: default_schedule_format_rules(),
+            schedule_format_rules_enabled: true,
+            code_audit_mode: CodeAuditMode::PhysicsAndCode,
+            ids_audit: None,
             opening_category_filter: OpeningScheduleCategory::All,
             civil_sheet_mode: CivilSheetMode::PlanProfile,
             command_palette_open: false,
@@ -3245,14 +3475,44 @@ impl AppState {
         let _ = schedule.auto_attach_rules(&self.linked_models, &rules);
         self.timeliner = schedule;
         self.timeliner_day = 54.0;
+        self.timeliner_progress = vec![
+            TaskProgressRecord {
+                task_id: "T100".to_owned(),
+                percent_complete: 100.0,
+                actual_cost: 845_000.0,
+            },
+            TaskProgressRecord {
+                task_id: "T200".to_owned(),
+                percent_complete: 100.0,
+                actual_cost: 765_000.0,
+            },
+            TaskProgressRecord {
+                task_id: "T300".to_owned(),
+                percent_complete: 100.0,
+                actual_cost: 695_000.0,
+            },
+            TaskProgressRecord {
+                task_id: "T400".to_owned(),
+                percent_complete: 32.0,
+                actual_cost: 210_000.0,
+            },
+            TaskProgressRecord {
+                task_id: "T700".to_owned(),
+                percent_complete: 72.0,
+                actual_cost: 405_000.0,
+            },
+        ];
         self.recompute_timeliner();
     }
 
-    /// Runs CPM topological scheduling and 5D S-curve sampling on [`Self::timeliner`].
+    /// Runs CPM topological scheduling, 5D S-curve sampling, 4D/5D EVM evaluation, and
+    /// deterministic Monte Carlo schedule risk simulation on [`Self::timeliner`].
     pub fn recompute_timeliner(&mut self) {
         if self.timeliner.tasks.is_empty() {
             self.timeliner_cpm = None;
             self.timeliner_scurve.clear();
+            self.timeliner_evm = None;
+            self.timeliner_mc = None;
             self.timeliner_day = 0.0;
             return;
         }
@@ -3264,6 +3524,209 @@ impl AppState {
             self.timeliner_cpm = None;
         }
         self.timeliner_scurve = self.timeliner.compute_cost_s_curve(2.0);
+        self.timeliner_evm = self
+            .timeliner
+            .compute_evm(self.timeliner_day, &self.timeliner_progress)
+            .ok();
+        let mc_cfg = MonteCarloConfig {
+            seed: TIMELINER_MC_SEED,
+            trials: TIMELINER_MC_DEFAULT_TRIALS,
+            task_distributions: BTreeMap::new(),
+            default_relative_spread: TIMELINER_MC_DEFAULT_SPREAD,
+        };
+        self.timeliner_mc = self.timeliner.simulate_monte_carlo(&mc_cfg).ok();
+    }
+
+    /// Switches the active right-card chart tab inside [`StudioView::TimeLiner`].
+    pub fn set_timeliner_chart_tab(&mut self, tab: TimeLinerChartTab) {
+        self.timeliner_chart_tab = tab;
+        self.status_message = format!("4D TimeLiner chart: {}", tab.label());
+    }
+
+    /// Runs a fresh deterministic Monte Carlo schedule risk simulation with `trials` samples via
+    /// [`TimeLinerSchedule::simulate_monte_carlo`].
+    pub fn run_timeliner_monte_carlo(&mut self, trials: usize) {
+        if self.timeliner.tasks.is_empty() {
+            self.timeliner_mc = None;
+            self.status_message = "Monte Carlo skipped: schedule has no tasks".to_owned();
+            return;
+        }
+        let cfg = MonteCarloConfig {
+            seed: TIMELINER_MC_SEED,
+            trials: trials.max(1),
+            task_distributions: BTreeMap::new(),
+            default_relative_spread: TIMELINER_MC_DEFAULT_SPREAD,
+        };
+        match self.timeliner.simulate_monte_carlo(&cfg) {
+            Ok(res) => {
+                self.status_message = format!(
+                    "Monte Carlo ({} trials): P50 {:.0}d · P80 {:.0}d · P95 {:.0}d",
+                    res.trials, res.p50_days, res.p80_days, res.p95_days
+                );
+                self.timeliner_mc = Some(res);
+                self.bump_overlay_revision();
+            }
+            Err(err) => {
+                self.status_message = format!("Monte Carlo error: {err}");
+            }
+        }
+    }
+
+    /// Switches the active audit mode inside [`StudioView::CodeAudit`].
+    pub fn set_code_audit_mode(&mut self, mode: CodeAuditMode) {
+        self.code_audit_mode = mode;
+        self.status_message = format!("Code Audit mode: {}", mode.label());
+    }
+
+    /// Validates the active PIG model's IFC4.3 export against raw buildingSMART IDS 1.0 XML bytes,
+    /// resolving failing STEP entities back to PIG [`NodeId`]s for 3D selection and isolation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Ifc`] or [`AppError::Ids`] if IFC export, IDS XML parsing, or IDS
+    /// validation fails.
+    pub fn run_ids_audit_bytes(&mut self, source_name: &str, bytes: &[u8]) -> Result<(), AppError> {
+        let validated = crate::io::validate_pig_against_ids_bytes(self, bytes)?;
+        let report = validated.report;
+        let entity_targets = validated.entity_targets;
+
+        let mut specs = Vec::with_capacity(report.specifications.len());
+        let mut failures = Vec::new();
+        let mut all_failing_set = BTreeSet::new();
+        let mut passing_specs = 0_usize;
+        let mut failing_specs = 0_usize;
+
+        for spec in &report.specifications {
+            let passed = spec.status == IdsStatus::Pass;
+            if passed {
+                passing_specs += 1;
+            } else {
+                failing_specs += 1;
+            }
+
+            let mut spec_nodes = BTreeSet::new();
+            for failure in &spec.failures {
+                let resolved = failure.entity_id.and_then(|eid| entity_targets.get(&eid));
+                let (element_guid, node_id, element_name) = match resolved {
+                    Some((guid, nid, name)) => {
+                        spec_nodes.insert(*nid);
+                        all_failing_set.insert(*nid);
+                        (Some(guid.clone()), Some(*nid), Some(name.clone()))
+                    }
+                    None => (None, None, None),
+                };
+                let facet_kind = match failure.kind {
+                    FacetKind::Entity => "Entity",
+                    FacetKind::Attribute => "Attribute",
+                    FacetKind::Property => "Property",
+                    FacetKind::PartOf => "PartOf",
+                    FacetKind::SpecificationCardinality => "Cardinality",
+                }
+                .to_owned();
+                failures.push(IdsFailureTarget {
+                    spec_name: spec.name.clone(),
+                    entity_id: failure.entity_id,
+                    entity_type: failure.entity_type.clone(),
+                    element_guid,
+                    node_id,
+                    element_name,
+                    facet_kind,
+                    reason: failure.reason.clone(),
+                });
+            }
+
+            specs.push(IdsSpecResultVm {
+                name: spec.name.clone(),
+                identifier: spec.identifier.clone(),
+                passed,
+                applicable_count: spec.applicable_count,
+                passed_count: spec.passed_count,
+                failed_count: spec.failed_count,
+                failing_node_ids: spec_nodes.into_iter().collect(),
+            });
+        }
+
+        let total_specs = specs.len();
+        let all_failing_node_ids: Vec<NodeId> = all_failing_set.into_iter().collect();
+        let failing_elem_count = all_failing_node_ids.len();
+        let all_passed = report.status == IdsStatus::Pass;
+
+        self.ids_audit = Some(IdsAuditState {
+            source_name: source_name.to_owned(),
+            all_passed,
+            total_specs,
+            passing_specs,
+            failing_specs,
+            all_failing_node_ids,
+            specs,
+            failures,
+        });
+        self.code_audit_mode = CodeAuditMode::IdsAudit;
+        self.status_message = format!(
+            "IDS 1.0 audit '{source_name}': {passing_specs}/{total_specs} specs pass · {failing_elem_count} failing element(s)"
+        );
+        self.bump_overlay_revision();
+        Ok(())
+    }
+
+    /// Selects and isolates `node_ids` via [`Self::isolate_nodes`] (`VisibilityMode::AllowList`),
+    /// optionally switching the active view to [`StudioView::Model3D`].
+    pub fn select_and_isolate_ids_nodes(&mut self, node_ids: &[NodeId], switch_to_3d: bool) {
+        let valid: Vec<NodeId> = node_ids
+            .iter()
+            .copied()
+            .filter(|id| self.bus.graph().get(*id).is_some())
+            .collect();
+        if valid.is_empty() {
+            self.status_message =
+                "No matching 3D elements to isolate for this IDS failure".to_owned();
+            return;
+        }
+        self.selected = valid.iter().copied().collect();
+        self.selected_ids = valid.clone();
+        self.isolate_nodes(valid.iter().copied());
+        if switch_to_3d {
+            self.set_studio_view(StudioView::Model3D);
+        }
+        self.status_message = format!("IDS 1.0 isolated {} failing element(s) in 3D", valid.len());
+    }
+
+    /// Toggles inline conditional formatting badges inside [`StudioView::Schedule`].
+    pub fn toggle_schedule_format_rules(&mut self) {
+        self.schedule_format_rules_enabled = !self.schedule_format_rules_enabled;
+        self.status_message = if self.schedule_format_rules_enabled {
+            "Schedule conditional format rules: ON".to_owned()
+        } else {
+            "Schedule conditional format rules: OFF".to_owned()
+        };
+    }
+
+    /// Evaluates active [`ScheduleFormatRuleVm`] rules against `row` for `field_key`
+    /// (`"width_mm"`, `"depth_mm"`, or `"length_m"`), returning matching `(tag, tone_class)` pairs.
+    #[must_use]
+    pub fn evaluate_schedule_cell_badges(
+        &self,
+        row: &ScheduleRowSpec,
+        field_key: &str,
+    ) -> Vec<(String, &'static str)> {
+        if !self.schedule_format_rules_enabled {
+            return Vec::new();
+        }
+        let cell_val = match field_key {
+            "width_mm" => row.width_mm.map(|v| ScheduleValue::Number(v as f64)),
+            "depth_mm" => row.depth_mm.map(|v| ScheduleValue::Number(v as f64)),
+            "length_m" => Some(ScheduleValue::Number(row.length_m)),
+            _ => None,
+        };
+        let Some(value) = cell_val else {
+            return Vec::new();
+        };
+        self.schedule_format_rules
+            .iter()
+            .filter(|vm| vm.rule.field_key == field_key)
+            .filter(|vm| evaluate_conditional_rule(&vm.rule, &value))
+            .map(|vm| (vm.tag.clone(), vm.tone_class))
+            .collect()
     }
 
     /// Returns total project duration in days from the solved CPM schedule.
@@ -3292,6 +3755,10 @@ impl AppState {
         };
         if (self.timeliner_day - clamped).abs() > 1e-9 {
             self.timeliner_day = clamped;
+            self.timeliner_evm = self
+                .timeliner
+                .compute_evm(clamped, &self.timeliner_progress)
+                .ok();
             let frame = self.timeliner.evaluate_at_day(clamped);
             self.status_message = format!(
                 "4D TimeLiner: Day {:.0} / {:.0} · MYR {:.2}M",
@@ -5798,7 +6265,7 @@ impl AppState {
     /// Imports a file dropped onto the OS window by dispatching on its lowercase file extension.
     ///
     /// Supported extensions: `.ifc`, `.ifcxml`, `.dxf`, `.stl`, `.obj`, `.glb`, `.gltf`, `.las`,
-    /// `.laz`, `.e57`, and `.aecrt`.
+    /// `.laz`, `.e57`, `.ids`, and `.aecrt`.
     ///
     /// # Errors
     ///
@@ -5873,6 +6340,16 @@ impl AppState {
                 self.bump_scene_revision();
                 Ok(msg)
             }
+            "ids" => {
+                let bytes = std::fs::read(path)?;
+                let source_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("audit.ids");
+                self.set_studio_view(StudioView::CodeAudit);
+                self.run_ids_audit_bytes(source_name, &bytes)?;
+                Ok(self.status_message.clone())
+            }
             "aecrt" => {
                 let template = crate::io::load_project_template(path)?;
                 let (bus, catalog) = template.instantiate()?;
@@ -5898,7 +6375,7 @@ impl AppState {
                 Ok(msg)
             }
             other => Err(AppError::InvalidInput(format!(
-                "unsupported dropped file extension '.{other}' (supported: .ifc, .dxf, .stl, .obj, .glb, .las, .laz, .e57, .aecrt)"
+                "unsupported dropped file extension '.{other}' (supported: .ifc, .dxf, .stl, .obj, .glb, .las, .laz, .e57, .ids, .aecrt)"
             ))),
         }
     }
@@ -7272,9 +7749,13 @@ fn build_two_level_bvh_from_scene_mesh(mesh: &SceneMesh<CpuRuntime>) -> Option<T
 #[cfg(test)]
 mod tests {
     use aecr_pig::{NodeId, NodePayload};
-    use aecr_view::{FACE_MAX_Z, FACE_MIN_Z, OverlayState, ProjectionMode, RenderMode};
+    use aecr_view::{
+        FACE_MAX_Z, FACE_MIN_Z, OverlayState, ProjectionMode, RenderMode, VisibilityMode,
+    };
 
-    use super::{AppState, PlanScopeBoxPreset, ScheduleField};
+    use super::{
+        AppState, CodeAuditMode, PlanScopeBoxPreset, ScheduleField, ScheduleRowSpec, StudioView,
+    };
     use crate::authoring::AuthoringTool;
     use crate::error::AppError;
     use crate::shortcuts::ShortcutAction;
@@ -8645,6 +9126,147 @@ mod tests {
         let cropped_sheet = state.evaluate_plan_sheet()?;
         assert!(!cropped_sheet.primitives.is_empty());
         assert!((cropped_sheet.width_mm - full_sheet.width_mm).abs() < 1.0e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn ids_drop_and_isolate_failing_nodes_sets_allow_list_visibility() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let ids_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ids xmlns="http://standards.buildingsmart.org/IDS" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <specifications>
+    <specification name="ElementsRequireFireRating" ifcVersion="IFC4X3_ADD2">
+      <applicability minOccurs="1" maxOccurs="unbounded">
+        <entity><name><simpleValue>IFCBUILDINGELEMENTPROXY</simpleValue></name></entity>
+      </applicability>
+      <requirements>
+        <property dataType="IFCLABEL" cardinality="required">
+          <propertySet><simpleValue>Pset_BuildingElementProxyCommon</simpleValue></propertySet>
+          <baseName><simpleValue>FireRating</simpleValue></baseName>
+          <value><simpleValue>REI120</simpleValue></value>
+        </property>
+      </requirements>
+    </specification>
+  </specifications>
+</ids>"#;
+        let ids_path =
+            std::env::temp_dir().join(format!("aec_studio_drop_audit_{}.ids", std::process::id()));
+        std::fs::write(&ids_path, ids_xml.as_bytes())?;
+        let msg = state.import_dropped_file(&ids_path)?;
+        let _ = std::fs::remove_file(&ids_path);
+
+        assert!(msg.contains("IDS 1.0 audit"));
+        assert_eq!(state.studio_view, StudioView::CodeAudit);
+        assert_eq!(state.code_audit_mode, CodeAuditMode::IdsAudit);
+        let audit = state
+            .ids_audit
+            .as_ref()
+            .ok_or_else(|| AppError::InvalidInput("missing ids_audit".to_owned()))?;
+        assert_eq!(audit.total_specs, 1);
+        assert_eq!(audit.failing_specs, 1);
+        assert!(!audit.all_failing_node_ids.is_empty());
+
+        let failing_ids = audit.all_failing_node_ids.clone();
+        state.select_and_isolate_ids_nodes(&failing_ids, true);
+        assert_eq!(state.studio_view, StudioView::Model3D);
+        match &state.visibility {
+            VisibilityMode::AllowList(allowed) => {
+                assert_eq!(allowed.len(), failing_ids.len());
+                for id in &failing_ids {
+                    assert!(allowed.contains(id));
+                }
+            }
+            other => {
+                return Err(AppError::InvalidInput(format!(
+                    "expected VisibilityMode::AllowList, got {other:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn meridian_timeliner_evm_and_monte_carlo_produce_valid_metrics() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let evm = state
+            .timeliner_evm
+            .ok_or_else(|| AppError::InvalidInput("missing timeliner_evm".to_owned()))?;
+        assert!(evm.spi.is_finite() && evm.spi > 0.5 && evm.spi < 1.5);
+        assert!(evm.cpi.is_finite() && evm.cpi > 0.5 && evm.cpi < 1.5);
+        assert!(evm.ev > 0.0);
+        assert!(evm.eac >= evm.bac);
+
+        let mc = state
+            .timeliner_mc
+            .as_ref()
+            .ok_or_else(|| AppError::InvalidInput("missing timeliner_mc".to_owned()))?;
+        assert_eq!(mc.trials, 2_000);
+        assert!(mc.p50_days <= mc.p80_days);
+        assert!(mc.p80_days <= mc.p95_days);
+        assert!(!mc.tornado_sensitivity.is_empty());
+
+        state.run_timeliner_monte_carlo(500);
+        let mc2 = state
+            .timeliner_mc
+            .as_ref()
+            .ok_or_else(|| AppError::InvalidInput("missing updated timeliner_mc".to_owned()))?;
+        assert_eq!(mc2.trials, 500);
+        assert!(mc2.p50_days <= mc2.p80_days && mc2.p80_days <= mc2.p95_days);
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_conditional_format_rules_evaluate_badges_correctly() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let row = ScheduleRowSpec {
+            id: NodeId(42),
+            category: "Beam",
+            level: "Level 02",
+            name: "Beam B-201".to_owned(),
+            width_mm: Some(450),
+            depth_mm: Some(300),
+            length_m: 6.5,
+            short_hash: "deadbeef".to_owned(),
+        };
+
+        let len_badges = state.evaluate_schedule_cell_badges(&row, "length_m");
+        assert_eq!(len_badges, vec![("LONG SPAN".to_owned(), "cf-tone-accent")]);
+
+        let depth_badges = state.evaluate_schedule_cell_badges(&row, "depth_mm");
+        assert_eq!(depth_badges, vec![("SLENDER".to_owned(), "cf-tone-warn")]);
+
+        let width_badges = state.evaluate_schedule_cell_badges(&row, "width_mm");
+        assert_eq!(width_badges, vec![("HEAVY".to_owned(), "cf-tone-info")]);
+
+        let nominal = ScheduleRowSpec {
+            width_mm: Some(300),
+            depth_mm: Some(500),
+            length_m: 4.5,
+            ..row.clone()
+        };
+        assert!(
+            state
+                .evaluate_schedule_cell_badges(&nominal, "length_m")
+                .is_empty()
+        );
+        assert!(
+            state
+                .evaluate_schedule_cell_badges(&nominal, "depth_mm")
+                .is_empty()
+        );
+        assert!(
+            state
+                .evaluate_schedule_cell_badges(&nominal, "width_mm")
+                .is_empty()
+        );
+
+        state.toggle_schedule_format_rules();
+        assert!(!state.schedule_format_rules_enabled);
+        assert!(
+            state
+                .evaluate_schedule_cell_badges(&row, "length_m")
+                .is_empty()
+        );
         Ok(())
     }
 }

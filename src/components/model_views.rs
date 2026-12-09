@@ -29,13 +29,15 @@ use crate::dxf_underlay::DxfUnderlay;
 use crate::io::{
     CivilSheetExportFormat, SheetExportFormat, compile_pavilion_bbs,
     compile_project_framing_cut_list, compile_project_opening_schedule, export_bbs_csv,
-    export_bcf3_file, export_boq_csv, export_boq_xlsx, export_civil_sheet_file, export_dossier_pdf,
-    export_framing_cut_list_csv, export_saf_file, export_sheet_file, export_sld_svg_file,
-    export_with_dialog_status, pavilion_duct_summary,
+    export_bcf3_file, export_boq_csv, export_boq_xlsx, export_civil_sheet_file,
+    export_cobie_24_xlsx, export_dossier_pdf, export_framing_cut_list_csv, export_pdf_binder,
+    export_saf_file, export_sheet_file, export_sld_svg_file, export_with_dialog_status,
+    pavilion_duct_summary, pick_open_ids_path,
 };
 use crate::state::{
-    AppState, CivilSheetMode, ConflictResolution, OrthoViewMode, PlanScopeBoxPreset, ScheduleField,
-    ScheduleViewMode, StudioView, ThemeMode, resolve_active_plan_level,
+    AppState, CivilSheetMode, CodeAuditMode, ConflictResolution, OrthoViewMode, PlanScopeBoxPreset,
+    ScheduleField, ScheduleRowSpec, ScheduleViewMode, StudioView, ThemeMode, TimeLinerChartTab,
+    resolve_active_plan_level,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 use crate::virtual_table::{
@@ -3546,19 +3548,22 @@ pub fn CostBoq5DView() -> Element {
     }
 }
 
-/// Full-canvas Code Audit view with 3 KPI cards and Tier 1 & Tier 2 verification table.
+/// Full-canvas Code Audit view with 3 KPI cards, Tier 1 & Tier 2 verification table, and
+/// buildingSMART IDS 1.0 visual compliance audit runner.
 #[component]
 pub fn CodeAuditView() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
 
-    let ((pass, fail, stale), records, has_tier2) = {
+    let ((pass, fail, stale), records, has_tier2, audit_mode, ids_audit) = {
         let app = state.read();
         let recs: Vec<_> = app.verification.records().values().cloned().collect();
         (
             app.verification_summary(),
             recs,
             app.last_tier2_report.is_some(),
+            app.code_audit_mode,
+            app.ids_audit.clone(),
         )
     };
 
@@ -3572,135 +3577,390 @@ pub fn CodeAuditView() -> Element {
                     }
                 }
                 div { class: "view-actions",
-                    button {
-                        class: "btn",
-                        onclick: move |_| {
-                            export_with_dialog(
-                                state,
-                                "aecr_sld.svg",
-                                "SVG Diagram",
-                                &["svg"],
-                                "Electrical SLD SVG",
-                                "SLD SVG",
-                                export_sld_svg_file,
-                            );
-                        },
-                        "Export SLD SVG"
-                    }
-                    button {
-                        class: "btn",
-                        onclick: move |_| {
-                            export_with_dialog(
-                                state,
-                                "aecr_structural.saf.json",
-                                "SAF JSON",
-                                &["json"],
-                                "SAF JSON",
-                                "SAF",
-                                export_saf_file,
-                            );
-                        },
-                        "Export SAF"
-                    }
-                    button {
-                        class: "btn",
-                        onclick: move |_| {
-                            export_with_dialog(
-                                state,
-                                "aecr_dossier.pdf",
-                                "PDF/A-2b Dossier",
-                                &["pdf"],
-                                "Dossier PDF/A-2b",
-                                "Dossier PDF",
-                                export_dossier_pdf,
-                            );
-                        },
-                        "Export Dossier PDF"
-                    }
-                    button {
-                        class: "btn-primary-pill",
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            if let Err(err) = app.run_tier2_verification() {
-                                app.status_message = format!("Physics error: {err}");
-                            }
-                            sync_bridge(&bridge.read(), &app);
-                        },
-                        IconPlay {}
-                        span { "Run All Tier 2 Physics" }
-                    }
-                }
-            }
-
-            div { class: "kpi-grid kpi-grid-3",
-                div { class: "kpi-card",
-                    span { class: "kpi-label", "Fresh Pass" }
-                    span { class: "kpi-value kpi-value-success tabular-nums", "{pass}" }
-                    span { class: "kpi-meta", "Verified at current revision" }
-                }
-                div { class: "kpi-card",
-                    span { class: "kpi-label", "Stale Checks" }
-                    span { class: "kpi-value kpi-value-warning tabular-nums", "{stale}" }
-                    span { class: "kpi-meta", "Awaiting re-evaluation" }
-                }
-                div { class: "kpi-card",
-                    span { class: "kpi-label", "Failing Checks" }
-                    span { class: "kpi-value kpi-value-danger tabular-nums", "{fail}" }
-                    span { class: "kpi-meta", "Unwaived error diagnostics" }
-                }
-            }
-
-            {render_beam_diagram_card()}
-
-            {render_multi_discipline_telemetry_strip()}
-
-            div { class: "studio-card table-card boq-table-card",
-                div { class: "card-header",
-                    span { class: "card-title", "Verification Registry" }
-                    span { class: "pill-badge badge-muted",
-                        if has_tier2 { "Tier 1 + Tier 2 Active" } else { "Tier 1 Active" }
-                    }
-                }
-                div { class: "card-scroll",
-                    table { class: "studio-table",
-                        thead {
-                            tr {
-                                th { "Check" }
-                                th { "Tier" }
-                                th { "Status" }
-                                th { class: "num-col", "Revision" }
-                                th { "Diagnostics" }
+                    div { class: "segmented-group",
+                        for mode in CodeAuditMode::ALL {
+                            {
+                                let btn_cls = if mode == audit_mode {
+                                    "seg-btn seg-btn-active"
+                                } else {
+                                    "seg-btn"
+                                };
+                                rsx! {
+                                    button {
+                                        key: "audit-mode-{mode.label()}",
+                                        class: "{btn_cls}",
+                                        r#type: "button",
+                                        onclick: move |_| {
+                                            state.write().set_code_audit_mode(mode);
+                                        },
+                                        "{mode.label()}"
+                                    }
+                                }
                             }
                         }
-                        tbody {
-                            for rec in records {
-                                {
-                                    let badge = match rec.state {
-                                        VerificationState::FreshPass => "badge-success",
-                                        VerificationState::FreshFail => "badge-danger",
-                                        VerificationState::Stale | VerificationState::Unchecked => {
-                                            "badge-warning"
-                                        }
-                                    };
-                                    let summary = if rec.diagnostics.is_empty() {
-                                        "Pass — no findings".to_owned()
-                                    } else {
-                                        let mut out = String::new();
-                                        for (idx, d) in rec.diagnostics.iter().enumerate() {
-                                            if idx > 0 {
-                                                out.push_str(" · ");
+                    }
+                    button {
+                        class: "btn",
+                        r#type: "button",
+                        onclick: move |_| {
+                            let Some(path) = pick_open_ids_path() else {
+                                return;
+                            };
+                            match std::fs::read(&path) {
+                                Ok(bytes) => {
+                                    let source_name = path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("audit.ids")
+                                        .to_owned();
+                                    let mut app = state.write();
+                                    if let Err(err) = app.run_ids_audit_bytes(&source_name, &bytes) {
+                                        app.status_message = format!("IDS audit error: {err}");
+                                    }
+                                    sync_bridge(&bridge.read(), &app);
+                                }
+                                Err(err) => {
+                                    state.write().status_message =
+                                        format!("IDS read error: {err}");
+                                }
+                            }
+                        },
+                        "Load .ids"
+                    }
+                    if audit_mode == CodeAuditMode::PhysicsAndCode {
+                        button {
+                            class: "btn",
+                            onclick: move |_| {
+                                export_with_dialog(
+                                    state,
+                                    "aecr_sld.svg",
+                                    "SVG Diagram",
+                                    &["svg"],
+                                    "Electrical SLD SVG",
+                                    "SLD SVG",
+                                    export_sld_svg_file,
+                                );
+                            },
+                            "Export SLD SVG"
+                        }
+                        button {
+                            class: "btn",
+                            onclick: move |_| {
+                                export_with_dialog(
+                                    state,
+                                    "aecr_structural.saf.json",
+                                    "SAF JSON",
+                                    &["json"],
+                                    "SAF JSON",
+                                    "SAF",
+                                    export_saf_file,
+                                );
+                            },
+                            "Export SAF"
+                        }
+                        button {
+                            class: "btn",
+                            onclick: move |_| {
+                                export_with_dialog(
+                                    state,
+                                    "aecr_dossier.pdf",
+                                    "PDF/A-2b Dossier",
+                                    &["pdf"],
+                                    "Dossier PDF/A-2b",
+                                    "Dossier PDF",
+                                    export_dossier_pdf,
+                                );
+                            },
+                            "Export Dossier PDF"
+                        }
+                        button {
+                            class: "btn-primary-pill",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                if let Err(err) = app.run_tier2_verification() {
+                                    app.status_message = format!("Physics error: {err}");
+                                }
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            IconPlay {}
+                            span { "Run All Tier 2 Physics" }
+                        }
+                    } else {
+                        {
+                            let all_failing = ids_audit
+                                .as_ref()
+                                .map(|a| a.all_failing_node_ids.clone())
+                                .unwrap_or_default();
+                            let has_failing = !all_failing.is_empty();
+                            rsx! {
+                                button {
+                                    class: "btn btn-active",
+                                    disabled: !has_failing,
+                                    r#type: "button",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        app.select_and_isolate_ids_nodes(&all_failing, true);
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Isolate All Failing in 3D"
+                                }
+                                button {
+                                    class: "btn",
+                                    r#type: "button",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        app.show_all();
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Show All"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if audit_mode == CodeAuditMode::PhysicsAndCode {
+                div { class: "kpi-grid kpi-grid-3 audit-kpi-grid",
+                    div { class: "kpi-card",
+                        span { class: "kpi-label", "Fresh Pass" }
+                        span { class: "kpi-value kpi-value-success tabular-nums", "{pass}" }
+                        span { class: "kpi-meta", "Verified at current revision" }
+                    }
+                    div { class: "kpi-card",
+                        span { class: "kpi-label", "Stale Checks" }
+                        span { class: "kpi-value kpi-value-warning tabular-nums", "{stale}" }
+                        span { class: "kpi-meta", "Awaiting re-evaluation" }
+                    }
+                    div { class: "kpi-card",
+                        span { class: "kpi-label", "Failing Checks" }
+                        span { class: "kpi-value kpi-value-danger tabular-nums", "{fail}" }
+                        span { class: "kpi-meta", "Unwaived error diagnostics" }
+                    }
+                }
+
+                {render_beam_diagram_card()}
+
+                {render_multi_discipline_telemetry_strip()}
+
+                div { class: "studio-card table-card audit-registry-card",
+                    div { class: "card-header",
+                        span { class: "card-title", "Verification Registry" }
+                        span { class: "pill-badge badge-muted",
+                            if has_tier2 { "Tier 1 + Tier 2 Active" } else { "Tier 1 Active" }
+                        }
+                    }
+                    div { class: "card-scroll",
+                        table { class: "studio-table",
+                            thead {
+                                tr {
+                                    th { "Check" }
+                                    th { "Tier" }
+                                    th { "Status" }
+                                    th { class: "num-col", "Revision" }
+                                    th { "Diagnostics" }
+                                }
+                            }
+                            tbody {
+                                for rec in records {
+                                    {
+                                        let badge = match rec.state {
+                                            VerificationState::FreshPass => "badge-success",
+                                            VerificationState::FreshFail => "badge-danger",
+                                            VerificationState::Stale | VerificationState::Unchecked => {
+                                                "badge-warning"
                                             }
-                                            let _ = write!(out, "[{}] {}", d.code, d.message);
+                                        };
+                                        let summary = if rec.diagnostics.is_empty() {
+                                            "Pass — no findings".to_owned()
+                                        } else {
+                                            let mut out = String::new();
+                                            for (idx, d) in rec.diagnostics.iter().enumerate() {
+                                                if idx > 0 {
+                                                    out.push_str(" · ");
+                                                }
+                                                let _ = write!(out, "[{}] {}", d.code, d.message);
+                                            }
+                                            out
+                                        };
+                                        rsx! {
+                                            tr { key: "{rec.check:?}",
+                                                td { class: "field-value-mono", "{rec.check:?}" }
+                                                td { "{rec.tier:?}" }
+                                                td { span { class: "pill-badge {badge}", "{rec.state:?}" } }
+                                                td { class: "num-col tabular-nums", "Rev {rec.revision.get()}" }
+                                                td { "{summary}" }
+                                            }
                                         }
-                                        out
-                                    };
-                                    rsx! {
-                                        tr { key: "{rec.check:?}",
-                                            td { class: "field-value-mono", "{rec.check:?}" }
-                                            td { "{rec.tier:?}" }
-                                            td { span { class: "pill-badge {badge}", "{rec.state:?}" } }
-                                            td { class: "num-col tabular-nums", "Rev {rec.revision.get()}" }
-                                            td { "{summary}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                {
+                    let total_specs = ids_audit.as_ref().map_or(0, |a| a.total_specs);
+                    let passing_specs = ids_audit.as_ref().map_or(0, |a| a.passing_specs);
+                    let failing_specs = ids_audit.as_ref().map_or(0, |a| a.failing_specs);
+                    let failing_elements = ids_audit
+                        .as_ref()
+                        .map_or(0, |a| a.all_failing_node_ids.len());
+                    let source_label = ids_audit
+                        .as_ref()
+                        .map(|a| a.source_name.clone())
+                        .unwrap_or_else(|| "No .ids file loaded".to_owned());
+                    let spec_rows = ids_audit
+                        .as_ref()
+                        .map(|a| a.specs.clone())
+                        .unwrap_or_default();
+                    let failure_rows = ids_audit
+                        .as_ref()
+                        .map(|a| a.failures.clone())
+                        .unwrap_or_default();
+                    rsx! {
+                        div { class: "kpi-grid kpi-grid-4",
+                            div { class: "kpi-card",
+                                span { class: "kpi-label", "Total Specs" }
+                                span { class: "kpi-value tabular-nums", "{total_specs}" }
+                                span { class: "kpi-meta", "{source_label}" }
+                            }
+                            div { class: "kpi-card",
+                                span { class: "kpi-label", "Passing Specs" }
+                                span { class: "kpi-value kpi-value-success tabular-nums", "{passing_specs}" }
+                                span { class: "kpi-meta", "IDS 1.0 compliant" }
+                            }
+                            div { class: "kpi-card",
+                                span { class: "kpi-label", "Failing Specs" }
+                                span { class: "kpi-value kpi-value-danger tabular-nums", "{failing_specs}" }
+                                span { class: "kpi-meta", "Requires model remediation" }
+                            }
+                            div { class: "kpi-card",
+                                span { class: "kpi-label", "Failing Elements" }
+                                span { class: "kpi-value kpi-value-warning tabular-nums", "{failing_elements}" }
+                                span { class: "kpi-meta", "Click row to isolate in 3D" }
+                            }
+                        }
+
+                        if ids_audit.is_none() {
+                            div { class: "studio-card ids-empty-card",
+                                span { class: "card-title", "buildingSMART IDS 1.0 Visual Audit Runner" }
+                                span { class: "view-subtitle",
+                                    "Click 'Load .ids' or drag-and-drop an IDS 1.0 XML specification onto the window to validate the live IFC4.3 export."
+                                }
+                            }
+                        } else {
+                            div { class: "studio-card table-card",
+                                div { class: "card-header",
+                                    span { class: "card-title", "IDS 1.0 Specifications" }
+                                    span { class: "pill-badge badge-muted tabular-nums", "{total_specs} specs" }
+                                }
+                                div { class: "card-scroll",
+                                    table { class: "studio-table",
+                                        thead {
+                                            tr {
+                                                th { "Specification" }
+                                                th { "Status" }
+                                                th { class: "num-col", "Applicable" }
+                                                th { class: "num-col", "Passed" }
+                                                th { class: "num-col", "Failed" }
+                                                th { "3D Isolate" }
+                                            }
+                                        }
+                                        tbody {
+                                            for (idx, spec) in spec_rows.into_iter().enumerate() {
+                                                {
+                                                    let badge = if spec.passed { "badge-success" } else { "badge-danger" };
+                                                    let status_txt = if spec.passed { "PASS" } else { "FAIL" };
+                                                    let spec_nodes = spec.failing_node_ids;
+                                                    let can_isolate = !spec_nodes.is_empty();
+                                                    rsx! {
+                                                        tr { key: "ids-spec-{idx}",
+                                                            td { "{spec.name}" }
+                                                            td { span { class: "pill-badge {badge}", "{status_txt}" } }
+                                                            td { class: "num-col tabular-nums", "{spec.applicable_count}" }
+                                                            td { class: "num-col tabular-nums", "{spec.passed_count}" }
+                                                            td { class: "num-col tabular-nums", "{spec.failed_count}" }
+                                                            td {
+                                                                if can_isolate {
+                                                                    button {
+                                                                        class: "btn timeliner-step-btn",
+                                                                        r#type: "button",
+                                                                        onclick: move |_| {
+                                                                            let mut app = state.write();
+                                                                            app.select_and_isolate_ids_nodes(&spec_nodes, true);
+                                                                            sync_bridge(&bridge.read(), &app);
+                                                                        },
+                                                                        "Isolate"
+                                                                    }
+                                                                } else {
+                                                                    span { class: "field-value-mono", "-" }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            div { class: "studio-card table-card audit-registry-card",
+                                div { class: "card-header",
+                                    span { class: "card-title", "Per-Facet Failures (Click to Isolate in 3D)" }
+                                    span { class: "pill-badge badge-danger tabular-nums", "{failure_rows.len()} findings" }
+                                }
+                                div { class: "card-scroll",
+                                    table { class: "studio-table",
+                                        thead {
+                                            tr {
+                                                th { "Specification" }
+                                                th { "STEP / Type" }
+                                                th { "PIG Element" }
+                                                th { "Facet" }
+                                                th { "Reason" }
+                                            }
+                                        }
+                                        tbody {
+                                            for (idx, failure) in failure_rows.into_iter().enumerate() {
+                                                {
+                                                    let step_label = match (failure.entity_id, failure.entity_type.as_deref()) {
+                                                        (Some(eid), Some(ty)) => format!("#{eid} {ty}"),
+                                                        (Some(eid), None) => format!("#{eid}"),
+                                                        (None, Some(ty)) => ty.to_owned(),
+                                                        (None, None) => "Document".to_owned(),
+                                                    };
+                                                    let elem_label = failure
+                                                        .element_name
+                                                        .clone()
+                                                        .unwrap_or_else(|| "-".to_owned());
+                                                    let target_nid = failure.node_id;
+                                                    let row_cls = if target_nid.is_some() {
+                                                        "ids-failure-row"
+                                                    } else {
+                                                        ""
+                                                    };
+                                                    rsx! {
+                                                        tr {
+                                                            key: "ids-fail-{idx}",
+                                                            class: "{row_cls}",
+                                                            onclick: move |_| {
+                                                                if let Some(nid) = target_nid {
+                                                                    let mut app = state.write();
+                                                                    app.select_and_isolate_ids_nodes(&[nid], true);
+                                                                    sync_bridge(&bridge.read(), &app);
+                                                                }
+                                                            },
+                                                            td { "{failure.spec_name}" }
+                                                            td { class: "field-value-mono", "{step_label}" }
+                                                            td { "{elem_label}" }
+                                                            td { span { class: "pill-badge badge-warning", "{failure.facet_kind}" } }
+                                                            td { "{failure.reason}" }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -4592,17 +4852,18 @@ fn render_beam_diagram_card() -> Element {
     );
 
     rsx! {
-        div { class: "studio-card",
+        div { class: "studio-card audit-beam-card",
             div { class: "card-header",
                 span { class: "card-title", "Structural Beam Diagram · BM-01 Primary Roof Beam" }
                 span { class: "pill-badge badge-success tabular-nums", "UTIL 72% · PASS" }
             }
-            div { class: "card-body",
-                div { class: "plan-sheet-meta",
-                    span { class: "field-value-mono tabular-nums", "L = 6.00 m · w = 18.0 kN/m" }
-                    span { class: "field-label tabular-nums", "Vmax = ±54.0 kN (wL/2) · Mmax = 81.0 kN·m (wL²/8)" }
+            div { class: "card-body audit-beam-body",
+                div { class: "plan-sheet-meta audit-beam-meta",
+                    span { class: "field-value-mono tabular-nums audit-nowrap", "L = 6.00 m · w = 18.0 kN/m" }
+                    span { class: "field-label tabular-nums audit-nowrap", "Vmax = ±54.0 kN (wL/2) · Mmax = 81.0 kN·m (wL²/8)" }
                 }
                 svg {
+                    class: "audit-beam-svg",
                     width: "700",
                     height: "120",
                     view_box: "0 0 700 120",
@@ -4722,34 +4983,34 @@ fn render_multi_discipline_telemetry_strip() -> Element {
         };
 
     rsx! {
-        div { class: "kpi-grid kpi-grid-2",
-            div { class: "studio-card",
+        div { class: "kpi-grid kpi-grid-2 audit-telemetry-strip",
+            div { class: "studio-card audit-telemetry-card",
                 div { class: "card-header",
                     span { class: "card-title", "MEP HVAC Supply Duct Tree (mepr 0.2)" }
                     span { class: "{duct_badge_class}", "{duct_badge_text}" }
                 }
-                div { class: "card-body",
-                    div { class: "plan-sheet-meta",
-                        span { class: "field-value-mono tabular-nums",
+                div { class: "card-body audit-telemetry-body",
+                    div { class: "plan-sheet-meta audit-telemetry-meta",
+                        span { class: "field-value-mono tabular-nums audit-nowrap",
                             "Total Airflow {airflow_label} · ΔP {dp_label} · Fan {fan_label}"
                         }
-                        span { class: "field-label tabular-nums",
+                        span { class: "field-label tabular-nums audit-nowrap",
                             "AHU Main -> North / South / Atrium ({sections_label})"
                         }
                     }
                 }
             }
-            div { class: "studio-card",
+            div { class: "studio-card audit-telemetry-card",
                 div { class: "card-header",
                     span { class: "card-title", "Electrical Distribution SLD (electr 0.2)" }
                     span { class: "pill-badge badge-success", "IEC 60617 SLD Ready" }
                 }
-                div { class: "card-body",
-                    div { class: "plan-sheet-meta",
-                        span { class: "field-value-mono tabular-nums",
+                div { class: "card-body audit-telemetry-body",
+                    div { class: "plan-sheet-meta audit-telemetry-meta",
+                        span { class: "field-value-mono tabular-nums audit-nowrap",
                             "11 / 0.4 kV · 500 kVA Dyn11 · 4 Buses"
                         }
-                        span { class: "field-label",
+                        span { class: "field-label audit-nowrap",
                             "11 kV HV Bus -> 0.4 kV MSB -> DB-Lighting & DB-ACMV"
                         }
                     }
@@ -5027,21 +5288,9 @@ fn format_grid_level(pt: [f64; 3]) -> String {
     format!("Grid {gx}-{gy} · {lvl}")
 }
 
-#[derive(Debug, Clone)]
-struct ScheduleRow {
-    id: NodeId,
-    category: &'static str,
-    level: &'static str,
-    name: String,
-    width_mm: Option<i64>,
-    depth_mm: Option<i64>,
-    length_m: f64,
-    short_hash: String,
-}
-
 struct ScheduleDataset {
     revision: u64,
-    rows: Vec<ScheduleRow>,
+    rows: Vec<ScheduleRowSpec>,
     structural_count: usize,
     index: ColumnarTextIndex,
 }
@@ -5052,7 +5301,7 @@ impl PartialEq for ScheduleDataset {
     }
 }
 
-fn collect_schedule_rows(app: &AppState) -> Vec<ScheduleRow> {
+fn collect_schedule_rows(app: &AppState) -> Vec<ScheduleRowSpec> {
     let mut rows = Vec::new();
     for node in app.bus.graph().nodes().values() {
         let (width_mm, depth_mm, length_m, z_m) = match &node.payload {
@@ -5142,7 +5391,7 @@ fn collect_schedule_rows(app: &AppState) -> Vec<ScheduleRow> {
             "Roof"
         };
         let short_hash: String = node.content_hash.to_hex().chars().take(8).collect();
-        rows.push(ScheduleRow {
+        rows.push(ScheduleRowSpec {
             id: node.id,
             category,
             level,
@@ -5211,7 +5460,16 @@ pub fn ScheduleView() -> Element {
         }
     });
 
-    let (rev, root_hash_short, can_undo, can_redo, selected_nodes, schedule_mode, opening_cat) = {
+    let (
+        rev,
+        root_hash_short,
+        can_undo,
+        can_redo,
+        selected_nodes,
+        schedule_mode,
+        opening_cat,
+        format_rules_enabled,
+    ) = {
         let app = state.read();
         let rev = app.bus.graph().revision().get();
         let root_hash_short: String = app
@@ -5230,6 +5488,7 @@ pub fn ScheduleView() -> Element {
             app.selected.clone(),
             app.schedule_view_mode,
             app.opening_category_filter,
+            app.schedule_format_rules_enabled,
         )
     };
 
@@ -5261,14 +5520,14 @@ pub fn ScheduleView() -> Element {
 
     rsx! {
         div { class: "studio-view-canvas",
-            div { class: "view-header-bar",
+            div { class: "view-header-bar schedule-header-bar",
                 div { class: "view-title-block",
                     h2 { class: "view-title", "Element Schedule" }
                     span { class: "view-subtitle",
                         "Live two-way BIM schedule synchronized with PIG graph, 3D model, 2D plan, and Merkle hash"
                     }
                 }
-                div { class: "view-actions",
+                div { class: "view-actions schedule-actions",
                     div { class: "segmented-group",
                         for mode in ScheduleViewMode::ALL {
                             {
@@ -5292,7 +5551,7 @@ pub fn ScheduleView() -> Element {
                         }
                     }
                     button {
-                        class: "btn",
+                        class: "btn schedule-toolbar-btn",
                         disabled: !can_undo,
                         onclick: move |_| {
                             let mut app = state.write();
@@ -5305,7 +5564,7 @@ pub fn ScheduleView() -> Element {
                         span { "Undo" }
                     }
                     button {
-                        class: "btn",
+                        class: "btn schedule-toolbar-btn",
                         disabled: !can_redo,
                         onclick: move |_| {
                             let mut app = state.write();
@@ -5318,13 +5577,45 @@ pub fn ScheduleView() -> Element {
                         span { "Redo" }
                     }
                     button {
-                        class: "btn btn-active",
+                        class: "btn schedule-toolbar-btn",
+                        r#type: "button",
+                        onclick: move |_| {
+                            export_with_dialog(
+                                state,
+                                "meridian_cobie_24.xlsx",
+                                "COBie 2.4 XLSX",
+                                &["xlsx"],
+                                "COBie 2.4 XLSX",
+                                "COBie XLSX",
+                                export_cobie_24_xlsx,
+                            );
+                        },
+                        "COBie .xlsx"
+                    }
+                    button {
+                        class: "btn schedule-toolbar-btn",
+                        r#type: "button",
+                        onclick: move |_| {
+                            export_with_dialog(
+                                state,
+                                "meridian_drawing_binder.pdf",
+                                "Unicode PDF Binder",
+                                &["pdf"],
+                                "PDF Binder",
+                                "PDF Binder",
+                                export_pdf_binder,
+                            );
+                        },
+                        "PDF Binder"
+                    }
+                    button {
+                        class: "btn btn-active schedule-toolbar-btn",
                         onclick: move |_| {
                             let mut app = state.write();
                             app.set_studio_view(StudioView::Model3D);
                             sync_bridge(&bridge.read(), &app);
                         },
-                        "Inspect in 3D"
+                        "Inspect 3D"
                     }
                 }
             }
@@ -5385,6 +5676,18 @@ pub fn ScheduleView() -> Element {
                                 "Clear"
                             }
                         }
+                        button {
+                            class: if format_rules_enabled {
+                                "btn btn-active boq-clear-btn"
+                            } else {
+                                "btn boq-clear-btn"
+                            },
+                            r#type: "button",
+                            onclick: move |_| {
+                                state.write().toggle_schedule_format_rules();
+                            },
+                            "Format Rules"
+                        }
                         span { class: "pill-badge badge-muted tabular-nums", "{count_badge}" }
                     }
                 }
@@ -5434,10 +5737,20 @@ pub fn ScheduleView() -> Element {
                                         } else {
                                             ""
                                         };
-                                    let width_str = row.width_mm.map(|v| v.to_string()).unwrap_or_else(|| "-".to_owned());
-                                    let depth_str = row.depth_mm.map(|v| v.to_string()).unwrap_or_else(|| "-".to_owned());
-                                    let has_width = row.width_mm.is_some();
-                                    let has_depth = row.depth_mm.is_some();
+                                     let width_str = row.width_mm.map(|v| v.to_string()).unwrap_or_else(|| "-".to_owned());
+                                     let depth_str = row.depth_mm.map(|v| v.to_string()).unwrap_or_else(|| "-".to_owned());
+                                     let has_width = row.width_mm.is_some();
+                                     let has_depth = row.depth_mm.is_some();
+                                     let (width_badges, depth_badges, length_badges) = if format_rules_enabled {
+                                         let app = state.read();
+                                         (
+                                             app.evaluate_schedule_cell_badges(row, "width_mm"),
+                                             app.evaluate_schedule_cell_badges(row, "depth_mm"),
+                                             app.evaluate_schedule_cell_badges(row, "length_m"),
+                                         )
+                                     } else {
+                                         (Vec::new(), Vec::new(), Vec::new())
+                                     };
                                     let width_focused =
                                         *focused_cell.read() == Some((nid, ScheduleField::SectionWidthMm));
                                     let depth_focused =
@@ -5487,79 +5800,96 @@ pub fn ScheduleView() -> Element {
                                                     },
                                                 }
                                             }
-                                            td { class: "num-col",
-                                                if has_width {
-                                                    div { class: "schedule-num-wrap",
-                                                        input {
-                                                            class: "{width_input_cls}",
-                                                            r#type: "text",
-                                                            value: "{width_str}",
-                                                            onfocusin: move |_| {
-                                                                focused_cell.set(Some((nid, ScheduleField::SectionWidthMm)));
-                                                                state.write().set_text_input_focused(true);
-                                                            },
-                                                            onfocusout: move |_| {
-                                                                focused_cell.set(None);
-                                                                state.write().set_text_input_focused(false);
-                                                            },
-                                                            onchange: move |evt| {
-                                                                let val = evt.value();
-                                                                let mut app = state.write();
-                                                                if let Err(err) = app.update_schedule_element_field(
-                                                                    nid,
-                                                                    ScheduleField::SectionWidthMm,
-                                                                    &val,
-                                                                ) {
-                                                                    app.status_message = format!("Schedule edit error: {err}");
-                                                                }
-                                                                sync_bridge(&bridge.read(), &app);
-                                                            },
-                                                        }
-                                                        if !width_focused {
-                                                            span { class: "schedule-num-overlay tabular-nums", "{width_str}" }
-                                                        }
-                                                    }
-                                                } else {
-                                                    span { class: "field-value-mono", "-" }
-                                                }
-                                            }
-                                            td { class: "num-col",
-                                                if has_depth {
-                                                    div { class: "schedule-num-wrap",
-                                                        input {
-                                                            class: "{depth_input_cls}",
-                                                            r#type: "text",
-                                                            value: "{depth_str}",
-                                                            onfocusin: move |_| {
-                                                                focused_cell.set(Some((nid, ScheduleField::SectionDepthMm)));
-                                                                state.write().set_text_input_focused(true);
-                                                            },
-                                                            onfocusout: move |_| {
-                                                                focused_cell.set(None);
-                                                                state.write().set_text_input_focused(false);
-                                                            },
-                                                            onchange: move |evt| {
-                                                                let val = evt.value();
-                                                                let mut app = state.write();
-                                                                if let Err(err) = app.update_schedule_element_field(
-                                                                    nid,
-                                                                    ScheduleField::SectionDepthMm,
-                                                                    &val,
-                                                                ) {
-                                                                    app.status_message = format!("Schedule edit error: {err}");
-                                                                }
-                                                                sync_bridge(&bridge.read(), &app);
-                                                            },
-                                                        }
-                                                        if !depth_focused {
-                                                            span { class: "schedule-num-overlay tabular-nums", "{depth_str}" }
-                                                        }
-                                                    }
-                                                } else {
-                                                    span { class: "field-value-mono", "-" }
-                                                }
-                                            }
-                                            td { class: "num-col tabular-nums", "{row.length_m:.2}" }
+                                             td { class: "num-col",
+                                                 div { class: "schedule-cell-inline",
+                                                     for (tag, tone) in &width_badges {
+                                                         span { class: "schedule-cf-badge {tone}", "{tag}" }
+                                                     }
+                                                     if has_width {
+                                                         div { class: "schedule-num-wrap",
+                                                             input {
+                                                                 class: "{width_input_cls}",
+                                                                 r#type: "text",
+                                                                 value: "{width_str}",
+                                                                 onfocusin: move |_| {
+                                                                     focused_cell.set(Some((nid, ScheduleField::SectionWidthMm)));
+                                                                     state.write().set_text_input_focused(true);
+                                                                 },
+                                                                 onfocusout: move |_| {
+                                                                     focused_cell.set(None);
+                                                                     state.write().set_text_input_focused(false);
+                                                                 },
+                                                                 onchange: move |evt| {
+                                                                     let val = evt.value();
+                                                                     let mut app = state.write();
+                                                                     if let Err(err) = app.update_schedule_element_field(
+                                                                         nid,
+                                                                         ScheduleField::SectionWidthMm,
+                                                                         &val,
+                                                                     ) {
+                                                                         app.status_message = format!("Schedule edit error: {err}");
+                                                                     }
+                                                                     sync_bridge(&bridge.read(), &app);
+                                                                 },
+                                                             }
+                                                             if !width_focused {
+                                                                 span { class: "schedule-num-overlay tabular-nums", "{width_str}" }
+                                                             }
+                                                         }
+                                                     } else {
+                                                         span { class: "field-value-mono", "-" }
+                                                     }
+                                                 }
+                                             }
+                                             td { class: "num-col",
+                                                 div { class: "schedule-cell-inline",
+                                                     for (tag, tone) in &depth_badges {
+                                                         span { class: "schedule-cf-badge {tone}", "{tag}" }
+                                                     }
+                                                     if has_depth {
+                                                         div { class: "schedule-num-wrap",
+                                                             input {
+                                                                 class: "{depth_input_cls}",
+                                                                 r#type: "text",
+                                                                 value: "{depth_str}",
+                                                                 onfocusin: move |_| {
+                                                                     focused_cell.set(Some((nid, ScheduleField::SectionDepthMm)));
+                                                                     state.write().set_text_input_focused(true);
+                                                                 },
+                                                                 onfocusout: move |_| {
+                                                                     focused_cell.set(None);
+                                                                     state.write().set_text_input_focused(false);
+                                                                 },
+                                                                 onchange: move |evt| {
+                                                                     let val = evt.value();
+                                                                     let mut app = state.write();
+                                                                     if let Err(err) = app.update_schedule_element_field(
+                                                                         nid,
+                                                                         ScheduleField::SectionDepthMm,
+                                                                         &val,
+                                                                     ) {
+                                                                         app.status_message = format!("Schedule edit error: {err}");
+                                                                     }
+                                                                     sync_bridge(&bridge.read(), &app);
+                                                                 },
+                                                             }
+                                                             if !depth_focused {
+                                                                 span { class: "schedule-num-overlay tabular-nums", "{depth_str}" }
+                                                             }
+                                                         }
+                                                     } else {
+                                                         span { class: "field-value-mono", "-" }
+                                                     }
+                                                 }
+                                             }
+                                             td { class: "num-col tabular-nums",
+                                                 div { class: "schedule-cell-inline",
+                                                     for (tag, tone) in &length_badges {
+                                                         span { class: "schedule-cf-badge {tone}", "{tag}" }
+                                                     }
+                                                     span { "{row.length_m:.2}" }
+                                                 }
+                                             }
                                             td { class: "merkle-hash tabular-nums", "{row.short_hash}" }
                                         }
                                     }
@@ -5845,6 +6175,9 @@ pub fn TimeLinerView() -> Element {
         rows,
         scurve_points,
         theme,
+        evm_snapshot,
+        mc_result,
+        chart_tab,
     ) = {
         let app = state.read();
         let total_d = app.timeliner_total_days();
@@ -5906,6 +6239,9 @@ pub fn TimeLinerView() -> Element {
             row_vms,
             app.timeliner_scurve.clone(),
             app.theme,
+            app.timeliner_evm,
+            app.timeliner_mc.clone(),
+            app.timeliner_chart_tab,
         )
     };
 
@@ -6094,7 +6430,58 @@ pub fn TimeLinerView() -> Element {
                 }
             }
 
-            // Bottom half: Side-by-side CPM Gantt Table (Left) + 5D Cost S-Curve SVG (Right).
+            // Compact 32px 4D/5D EVM & Monte Carlo Risk Strip.
+            div { class: "timeliner-evm-mc-strip tabular-nums",
+                div { class: "timeliner-evm-group",
+                    if let Some(evm) = evm_snapshot {
+                        {
+                            let spi_cls = if evm.spi >= 1.0 {
+                                "pill-badge badge-success"
+                            } else if evm.spi >= 0.9 {
+                                "pill-badge badge-warning"
+                            } else {
+                                "pill-badge badge-danger"
+                            };
+                            let cpi_cls = if evm.cpi >= 1.0 {
+                                "pill-badge badge-success"
+                            } else if evm.cpi >= 0.9 {
+                                "pill-badge badge-warning"
+                            } else {
+                                "pill-badge badge-danger"
+                            };
+                            let ev_m = evm.ev / 1_000_000.0;
+                            let eac_m = evm.eac / 1_000_000.0;
+                            rsx! {
+                                span { class: "{spi_cls}", "SPI {evm.spi:.2}" }
+                                span { class: "{cpi_cls}", "CPI {evm.cpi:.2}" }
+                                span { class: "pill-badge badge-muted", "EV MYR {ev_m:.2}M" }
+                                span { class: "pill-badge badge-muted", "EAC MYR {eac_m:.2}M" }
+                            }
+                        }
+                    } else {
+                        span { class: "pill-badge badge-muted", "EVM Pending" }
+                    }
+                }
+                div { class: "timeliner-mc-group",
+                    if let Some(ref mc) = mc_result {
+                        span { class: "pill-badge badge-muted", "P50 D{mc.p50_days:.0}" }
+                        span { class: "pill-badge badge-warning", "P80 D{mc.p80_days:.0}" }
+                        span { class: "pill-badge badge-danger", "P95 D{mc.p95_days:.0}" }
+                    } else {
+                        span { class: "pill-badge badge-muted", "MC Pending" }
+                    }
+                    button {
+                        class: "btn timeliner-step-btn",
+                        r#type: "button",
+                        onclick: move |_| {
+                            state.write().run_timeliner_monte_carlo(2_000);
+                        },
+                        "Run MC"
+                    }
+                }
+            }
+
+            // Bottom half: Side-by-side CPM Gantt Table (Left) + 5D Cost S-Curve / Tornado (Right).
             div { class: "timeliner-bottom-grid",
                 div { class: "studio-card timeliner-card",
                     div { class: "card-header",
@@ -6180,11 +6567,44 @@ pub fn TimeLinerView() -> Element {
 
                 div { class: "studio-card timeliner-card",
                     div { class: "card-header",
-                        span { class: "card-title", "5D Cumulative Cost S-Curve" }
-                        span { class: "pill-badge badge-success tabular-nums",
-                            "MYR {cum_m:.2}M ({cost_pct:.1}%)"
+                        span { class: "card-title",
+                            if chart_tab == TimeLinerChartTab::SCurve {
+                                "5D Cumulative Cost S-Curve"
+                            } else {
+                                "Monte Carlo Tornado Sensitivity"
+                            }
+                        }
+                        div { class: "timeliner-chart-controls",
+                            div { class: "segmented-group",
+                                for tab in TimeLinerChartTab::ALL {
+                                    {
+                                        let btn_cls = if tab == chart_tab {
+                                            "seg-btn seg-btn-active"
+                                        } else {
+                                            "seg-btn"
+                                        };
+                                        rsx! {
+                                            button {
+                                                key: "tl-chart-{tab.label()}",
+                                                class: "{btn_cls}",
+                                                r#type: "button",
+                                                onclick: move |_| {
+                                                    state.write().set_timeliner_chart_tab(tab);
+                                                },
+                                                "{tab.label()}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if chart_tab == TimeLinerChartTab::SCurve {
+                                span { class: "pill-badge badge-success tabular-nums",
+                                    "MYR {cum_m:.2}M ({cost_pct:.1}%)"
+                                }
+                            }
                         }
                     }
+                    if chart_tab == TimeLinerChartTab::SCurve {
                     div { class: "scurve-body",
                         div { class: "scurve-chart-stage",
                             svg {
@@ -6313,6 +6733,52 @@ pub fn TimeLinerView() -> Element {
                             div { class: "scurve-stat",
                                 span { class: "scurve-stat-label", "Total 5D Budget" }
                                 span { class: "scurve-stat-val", "MYR {total_m:.2}M" }
+                            }
+                        }
+                    }
+                    } else {
+                        div { class: "tornado-body",
+                            if let Some(ref mc) = mc_result {
+                                div { class: "tornado-list",
+                                    for item in mc.tornado_sensitivity.iter().take(5) {
+                                        {
+                                            let bar_pct = (item.abs_rank_corr.clamp(0.0, 1.0) * 100.0).max(4.0);
+                                            let bar_style = format!("width: {bar_pct:.1}%;");
+                                            rsx! {
+                                                div {
+                                                    key: "tornado-{item.task_id}",
+                                                    class: "tornado-row",
+                                                    div { class: "tornado-row-head",
+                                                        span { class: "tornado-task-label", "{item.task_id} · {item.task_name}" }
+                                                        span { class: "tornado-corr-val tabular-nums", "ρ {item.spearman_rank_corr:.2}" }
+                                                    }
+                                                    div { class: "tornado-track",
+                                                        div {
+                                                            class: "tornado-bar",
+                                                            style: "{bar_style}",
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                div { class: "scurve-footer tabular-nums",
+                                    div { class: "scurve-stat",
+                                        span { class: "scurve-stat-label", "P50 Finish" }
+                                        span { class: "scurve-stat-val", "Day {mc.p50_days:.0}" }
+                                    }
+                                    div { class: "scurve-stat",
+                                        span { class: "scurve-stat-label", "P80 Finish" }
+                                        span { class: "scurve-stat-val scurve-val-active", "Day {mc.p80_days:.0}" }
+                                    }
+                                    div { class: "scurve-stat",
+                                        span { class: "scurve-stat-label", "P95 Finish" }
+                                        span { class: "scurve-stat-val", "Day {mc.p95_days:.0}" }
+                                    }
+                                }
+                            } else {
+                                span { class: "view-subtitle", "Run Monte Carlo to compute Spearman task sensitivities." }
                             }
                         }
                     }

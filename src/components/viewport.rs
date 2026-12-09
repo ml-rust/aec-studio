@@ -567,7 +567,7 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                         div { class: "viewport-drop-card",
                             span { class: "pill-badge badge-accent", "IMPORT" }
                             span { class: "viewport-drop-title", "Drop file to import into AEC Studio" }
-                            span { class: "viewport-drop-hint", "IFC · DXF · STL · OBJ · GLB · LAS/LAZ · E57 · .aecrt" }
+                            span { class: "viewport-drop-hint", "IFC · DXF · STL · OBJ · GLB · LAS/LAZ · E57 · IDS · .aecrt" }
                         }
                     }
                 }

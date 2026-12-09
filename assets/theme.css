@@ -1237,6 +1237,8 @@
 .boq-clear-btn {
   padding: 3px 8px;
   font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .boq-virtual-row {
@@ -3922,26 +3924,26 @@
 .timeliner-workspace {
   display: flex;
   flex-direction: column;
-  gap: var(--gutter);
+  gap: 8px;
   flex: 1 1 auto;
   min-height: 0;
   min-width: 0;
-  padding: var(--gutter);
+  padding: 8px 12px;
   overflow: hidden;
 }
 
 .timeliner-vp-card {
   display: flex;
   flex-direction: column;
-  flex: 1.05 1 0;
-  min-height: 280px;
+  flex: 0.94 1 0;
+  min-height: 208px;
   overflow: hidden;
 }
 
 .timeliner-vp-stage {
   position: relative;
   flex: 1 1 auto;
-  min-height: 220px;
+  min-height: 172px;
   display: flex;
   overflow: hidden;
 }
@@ -4012,10 +4014,11 @@
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: 12px;
-  padding: 7px 12px;
+  gap: 10px;
+  padding: 5px 10px;
   border-top: 1px solid var(--border-subtle);
   background-color: var(--bg-subtle);
+  flex-shrink: 0;
 }
 
 .timeliner-scrubber-btns {
@@ -4093,9 +4096,10 @@
 .timeliner-bottom-grid {
   display: grid;
   grid-template-columns: 1.45fr 1fr;
-  gap: var(--gutter);
-  flex: 0.95 1 0;
-  min-height: 290px;
+  grid-template-rows: minmax(0, 1fr);
+  gap: 8px;
+  flex: 1.06 1 0;
+  min-height: 240px;
   min-width: 0;
   overflow: hidden;
 }
@@ -4108,10 +4112,21 @@
   overflow: hidden;
 }
 
+.timeliner-card > .card-header {
+  padding: 6px 10px;
+}
+
+.timeliner-card > .card-scroll {
+  padding: 5px 10px;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
 .timeliner-gantt-table th,
 .timeliner-gantt-table td {
-  padding: 5px 7px;
-  font-size: 11.5px;
+  padding: 3.5px 6px;
+  font-size: 11px;
+  line-height: 1.25;
   white-space: nowrap;
 }
 
@@ -6081,4 +6096,279 @@ sub {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-muted);
+}
+
+/* 4D/5D EVM & Monte Carlo Risk Strip + Tornado Sensitivity */
+.timeliner-evm-mc-strip {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 30px;
+  flex: 0 0 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-card);
+  overflow: hidden;
+}
+
+.timeliner-evm-group,
+.timeliner-mc-group,
+.timeliner-chart-controls {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.tornado-body {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 10px 12px;
+  gap: 10px;
+  overflow: hidden;
+}
+
+.tornado-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.tornado-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.tornado-row-head {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.tornado-task-label {
+  color: var(--text-primary);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tornado-corr-val {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.tornado-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.tornado-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), #f59e0b);
+}
+
+/* IDS 1.0 Audit Runner */
+.ids-empty-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 18px 20px;
+}
+
+.ids-failure-row {
+  cursor: pointer;
+}
+
+.ids-failure-row:hover {
+  background-color: var(--accent-soft);
+}
+
+/* Schedule Conditional Formatting Inline Badges */
+.schedule-cell-inline {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.schedule-cf-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-family: var(--font-sans);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.cf-tone-accent {
+  background-color: rgba(14, 165, 233, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  color: #38bdf8;
+}
+
+.cf-tone-warn {
+  background-color: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(251, 191, 36, 0.42);
+  color: #fbbf24;
+}
+
+.cf-tone-info {
+  background-color: rgba(139, 92, 246, 0.16);
+  border: 1px solid rgba(167, 139, 250, 0.42);
+  color: #a78bfa;
+}
+
+[data-theme="light"] .cf-tone-accent {
+  background-color: rgba(2, 132, 199, 0.12);
+  border-color: rgba(2, 132, 199, 0.35);
+  color: #0369a1;
+}
+
+[data-theme="light"] .cf-tone-warn {
+  background-color: rgba(217, 119, 6, 0.12);
+  border-color: rgba(217, 119, 6, 0.35);
+  color: #b45309;
+}
+
+[data-theme="light"] .cf-tone-info {
+  background-color: rgba(124, 58, 237, 0.12);
+  border-color: rgba(124, 58, 237, 0.35);
+  color: #6d28d9;
+}
+
+/* Code Audit & Physics Vertical Budget & Telemetry Nowrap */
+.audit-kpi-grid .kpi-card {
+  padding: 9px 12px;
+  gap: 2px;
+}
+
+.audit-beam-card {
+  flex: 0 0 auto;
+  flex-shrink: 0;
+}
+
+.audit-beam-card > .card-header,
+.audit-telemetry-card > .card-header {
+  padding: 7px 12px;
+}
+
+.audit-beam-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px 10px 12px;
+}
+
+.audit-beam-meta {
+  padding: 5px 10px;
+  justify-content: space-between;
+}
+
+.audit-beam-svg {
+  display: block;
+  width: 100%;
+  max-width: 700px;
+  height: 120px;
+  flex-shrink: 0;
+}
+
+.audit-telemetry-strip {
+  flex-shrink: 0;
+}
+
+.audit-telemetry-card {
+  flex-shrink: 0;
+}
+
+.audit-telemetry-body {
+  padding: 6px 10px;
+}
+
+.audit-telemetry-meta {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 6px 10px;
+  border-bottom: none;
+  border-radius: var(--radius-sm);
+}
+
+.audit-nowrap {
+  white-space: nowrap;
+}
+
+.audit-registry-card {
+  flex: 1 1 0;
+  min-height: 160px;
+}
+
+/* Element Schedule Single-Line Toolbar */
+.schedule-header-bar {
+  gap: 10px;
+}
+
+.schedule-header-bar .view-title-block {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.schedule-header-bar .view-subtitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.schedule-actions {
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+}
+
+.schedule-actions .segmented-group {
+  flex-shrink: 0;
+  height: 30px;
+}
+
+.schedule-actions .seg-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 3px 8px;
+  height: 24px;
+}
+
+.schedule-toolbar-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+  height: 30px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  line-height: 1;
 }

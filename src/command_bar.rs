@@ -1369,9 +1369,10 @@ mod tests {
         assert!(tools_msg.contains("propose_commands"));
 
         let mcp_tools_msg = execute_command_line(&mut state, "mcp-tools")?;
-        assert!(mcp_tools_msg.contains("23"));
+        assert!(mcp_tools_msg.contains("24"));
         assert!(mcp_tools_msg.contains("aec.query_elements"));
         assert!(mcp_tools_msg.contains("aec.audit_model"));
+        assert!(mcp_tools_msg.contains("aec.validate_ids"));
 
         let failing_msg = execute_command_line(&mut state, "ai-failing")?;
         assert!(failing_msg.contains("get_failing_verifications"));
