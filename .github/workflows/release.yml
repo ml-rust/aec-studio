@@ -1,23 +1,37 @@
 name: Release
+run-name: Release ${{ inputs.tag }}
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish, e.g. v0.22.0"
+        required: true
+        type: string
+      github_release:
+        description: "Create the GitHub Release"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  validate-version:
+    uses: ./.github/workflows/release-validate.yml
+    with:
+      ref: ${{ inputs.tag }}
+
   build:
     name: Build (${{ matrix.artifact_suffix }})
+    needs: validate-version
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -38,6 +52,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
 
       - name: Install Linux GUI dev libs
         if: runner.os == 'Linux'
@@ -148,7 +164,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         env:
-          ARCHIVE_NAME: aec-studio-${{ github.ref_name }}-${{ matrix.artifact_suffix }}.tar.gz
+          ARCHIVE_NAME: aec-studio-${{ inputs.tag }}-${{ matrix.artifact_suffix }}.tar.gz
         run: |
           mkdir -p staging dist
           cp target/release/aec-studio LICENSE README.md staging/
@@ -158,13 +174,9 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         env:
-          REF_NAME: ${{ github.ref_name }}
+          VER: ${{ needs.validate-version.outputs.version }}
         run: |
           set -euo pipefail
-          VER="${REF_NAME#v}"
-          if [[ ! "$VER" =~ ^[0-9] ]]; then
-            VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
-          fi
           rm -rf deb-root
           mkdir -p deb-root/DEBIAN deb-root/usr/bin deb-root/usr/share/doc/aec-studio dist
           install -m 0755 target/release/aec-studio deb-root/usr/bin/aec-studio
@@ -185,7 +197,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          ARCHIVE_NAME: aec-studio-${{ github.ref_name }}-${{ matrix.artifact_suffix }}.zip
+          ARCHIVE_NAME: aec-studio-${{ inputs.tag }}-${{ matrix.artifact_suffix }}.zip
         run: |
           New-Item -ItemType Directory -Force -Path staging, dist | Out-Null
           Copy-Item target/release/aec-studio.exe, LICENSE, README.md -Destination staging/
@@ -201,14 +213,16 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build]
+    needs: [validate-version, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -280,33 +294,30 @@ jobs:
           if-no-files-found: error
 
       - name: Extract release notes from CHANGELOG.md
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: inputs.github_release
         shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          VERSION="${TAG#v}"
-          awk -v ver="$VERSION" '
-            $0 ~ "^## \\[" ver "\\]" { in_sec = 1; next }
-            in_sec && ($0 ~ "^## \\[" || $0 ~ "^\\[.*\\]: http") { exit }
-            in_sec { print }
-          ' CHANGELOG.md | sed -e '1{/^$/d;}' -e '${/^$/d;}' > release_notes.md
-          test -s release_notes.md
-          cat release_notes.md
+        run: bash scripts/ci/changelog_section.sh "${{ needs.validate-version.outputs.base_version }}" /tmp/release-notes.md
 
       - name: Create or update GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: inputs.github_release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag }}
+          IS_FULL: ${{ needs.validate-version.outputs.is_full_release }}
         run: |
+          set -euo pipefail
+          FLAGS=()
+          if [[ "$IS_FULL" != "true" ]]; then
+            FLAGS+=(--prerelease)
+          fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release_notes.md
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file /tmp/release-notes.md "${FLAGS[@]}"
           else
             gh release create "$TAG" dist/* \
               --repo "$GITHUB_REPOSITORY" \
               --title "AEC Studio $TAG" \
-              --notes-file release_notes.md
+              --notes-file /tmp/release-notes.md \
+              "${FLAGS[@]}"
           fi
