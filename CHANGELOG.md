@@ -7,6 +7,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-09
+
+### Added
+
+- `units`: add `DisplayUnitSystem` (`mm`, `cm`, `m`, `ft-in`, `ft`) with SI-preserving formatting and parsing (`src/units.rs`) plus a clickable `Units` switcher pill in the status bar (`src/components/status_bar.rs`).
+- `inspector`: add `FieldDraft` dirty-field `f64` preservation so untouched rounded inputs never overwrite thin layers, full-width color-coded `X`/`Y`/`Z` coordinate cells, and a `CustomJson` `WallSpec` layer editor (`src/components/inspector.rs`).
+- `drafting`: add plain two-letter drafting chords (`WA`, `GR`, `DR`, `WN`, `CL`, `CS`, `AL`, `DI`) isolated from `Ctrl/Cmd+C/X/V`, `Spacebar` rotate/flip, arrow-key nudge (`1 mm` / `10 mm` / `100 mm`), `WallLocationLine` centerline offsets, dashed SVG `AlignmentGuide` overlays, selectable `ErrorToastBannerBar`, and diagnostic magenta missing-material fallback.
+
+### Changed
+
+- `deps`: upgrade workspace engine dependencies to `aecr 0.20`.
+
+### Fixed
+
+- `docs`: fix broken intra-doc links in `src/gpu_sentinel.rs`.
+
 ## [0.19.0] - 2026-12-08
 
 ### Added
