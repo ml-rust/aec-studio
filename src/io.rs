@@ -12,6 +12,11 @@ use aecr::ifc::{
     IfcExportConfig, IfcImportConfig, IfcImportReport, export_pig_to_ifc, export_rebar_cage_ifc43,
     import_ifc_into_bus,
 };
+use aecr_arch::{
+    DoorSwing, FramingCutList, FramingMaterial, FramingProfile, LayerFunction, OpeningKind,
+    OpeningSpec, WallAssembly, WallFramingRule, WallLayer, WallSpec, generate_wall_framing,
+};
+use aecr_cost::WorkSection;
 use aecr_cost::rebar::{
     BarBendingSchedule, bbs_to_csv, compile_bbs, generate_beam_cage, generate_column_cage,
 };
@@ -19,13 +24,15 @@ use aecr_draw::dossier::{
     BeamDiagramSeries, CheckAuditRow, DossierHeader, EngineeringDossier, export_dossier_pdf_a2b,
 };
 use aecr_draw::{
-    BatchPublishReport, DimensionChain, DimensionTick, DrawingLayer, DrawingScale, DrawingSheet,
-    DxfVersion, EvaluatedSheet, HatchPattern, PaperOrientation, PaperSize, RevisionCloudMetadata,
-    RevisionEntry, SheetFormat, SheetIssueRecord, SheetPrimitive, SheetViewport, TitleBlockSpec,
+    BatchPublishReport, CompiledOpeningSchedule, CropAnnotationMode, DimensionChain, DimensionTick,
+    DrawingLayer, DrawingScale, DrawingSheet, DxfVersion, EvaluatedSheet, HatchPattern,
+    OpeningScheduleCategory, OpeningScheduleSpec, PaperOrientation, PaperSize,
+    RevisionCloudMetadata, RevisionEntry, SheetFormat, SheetIssueRecord, SheetPrimitive,
+    SheetViewport, TitleBlockSpec, compile_opening_schedule, extract_walls_from_pig,
     publish_sheet_set_with_model, to_dxf, to_pdf, to_svg,
 };
 use aecr_pig::store::{InFlightDraft, PigStore, StartupRecoveryReport};
-use aecr_pig::{ActorId, NodePayload, VerificationState};
+use aecr_pig::{ActorId, DatumAnchor, ElementGuid, NodeId, NodePayload, VerificationState};
 use cadr::brep::{BrepModel, SolidId};
 use cadr::hlr::{HlrConfig, SectionPlane, SectionVolume, ViewProjection};
 use electr::core::{Branch, BranchId, BranchKind, Bus, BusId, BusKind, Load, LoadId, PowerNetwork};
@@ -34,7 +41,7 @@ use mepr::duct::{
 };
 
 use crate::error::AppError;
-use crate::state::{AppState, DraftRecoveryBanner, project_title_from_path};
+use crate::state::{AppState, DraftRecoveryBanner, PlanScopeBoxPreset, project_title_from_path};
 
 static HEADLESS_FILE_DIALOGS: AtomicBool = AtomicBool::new(false);
 
@@ -368,6 +375,11 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
 
     let view = ViewProjection::plan([0.0, 0.0, 0.0], 25.0).map_err(aecr_draw::DrawError::from)?;
     let section_plane = SectionPlane::horizontal(cut_z).map_err(aecr_draw::DrawError::from)?;
+    let crop_annotation_mode = if state.plan_clip_annotations {
+        CropAnnotationMode::ClipAll
+    } else {
+        CropAnnotationMode::KeepAnnotationsOutsideCrop
+    };
     sheet.add_viewport(SheetViewport {
         id: "plan-main".to_owned(),
         title: format!("LEVEL 02 FRAMING PLAN — CUT AT {cut_z:+.2}M"),
@@ -380,6 +392,8 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
         hatch_by_solid: BTreeMap::new(),
         layer_by_solid: BTreeMap::new(),
         walls: Vec::new(),
+        scope_box: state.plan_scope_box.to_scope_box(),
+        crop_annotation_mode,
     });
 
     if !state.world_bounds.is_empty() {
@@ -394,21 +408,25 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
                     label: None,
                     world_point: [0.0, 0.0, 0.0],
                     anchor: None,
+                    snap_target: None,
                 },
                 DimensionTick {
                     label: Some("6,000".to_owned()),
                     world_point: [6.0, 0.0, 0.0],
                     anchor: None,
+                    snap_target: None,
                 },
                 DimensionTick {
                     label: Some("6,000".to_owned()),
                     world_point: [12.0, 0.0, 0.0],
                     anchor: None,
+                    snap_target: None,
                 },
                 DimensionTick {
                     label: Some("6,000".to_owned()),
                     world_point: [18.0, 0.0, 0.0],
                     anchor: None,
+                    snap_target: None,
                 },
             ]
         } else {
@@ -417,11 +435,13 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
                     label: None,
                     world_point: [min_x, min_y, 0.0],
                     anchor: None,
+                    snap_target: None,
                 },
                 DimensionTick {
                     label: None,
                     world_point: [max_x, min_y, 0.0],
                     anchor: None,
+                    snap_target: None,
                 },
             ]
         };
@@ -444,11 +464,13 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
                             label: None,
                             world_point: [0.0, 0.0, 0.0],
                             anchor: None,
+                            snap_target: None,
                         },
                         DimensionTick {
                             label: Some("18,000 mm".to_owned()),
                             world_point: [18.0, 0.0, 0.0],
                             anchor: None,
+                            snap_target: None,
                         },
                     ],
                     offset_mm: -23.0,
@@ -463,16 +485,19 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
                     label: None,
                     world_point: [0.0, 0.0, 0.0],
                     anchor: None,
+                    snap_target: None,
                 },
                 DimensionTick {
                     label: Some("6,000".to_owned()),
                     world_point: [0.0, 6.0, 0.0],
                     anchor: None,
+                    snap_target: None,
                 },
                 DimensionTick {
                     label: Some("6,000".to_owned()),
                     world_point: [0.0, 12.0, 0.0],
                     anchor: None,
+                    snap_target: None,
                 },
             ]
         } else {
@@ -481,11 +506,13 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
                     label: None,
                     world_point: [min_x, min_y, 0.0],
                     anchor: None,
+                    snap_target: None,
                 },
                 DimensionTick {
                     label: None,
                     world_point: [min_x, max_y, 0.0],
                     anchor: None,
+                    snap_target: None,
                 },
             ]
         };
@@ -508,11 +535,13 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
                             label: None,
                             world_point: [0.0, 0.0, 0.0],
                             anchor: None,
+                            snap_target: None,
                         },
                         DimensionTick {
                             label: Some("12,000 mm".to_owned()),
                             world_point: [0.0, 12.0, 0.0],
                             anchor: None,
+                            snap_target: None,
                         },
                     ],
                     offset_mm: 24.0,
@@ -560,16 +589,18 @@ fn rebuild_plan_sheet(
     let (brep, solids) = build_brep_from_state(state);
     let mut evaluated = sheet.rebuild(&brep, &solids, Some(graph))?;
     // Live BIM revision cloud around C-204 beam-column joint (Grid 4 / Grid A corner on S-101).
-    evaluated.primitives.push(SheetPrimitive::RevisionCloud {
-        polygon: vec![[274.0, 99.0], [298.0, 99.0], [298.0, 121.0], [274.0, 121.0]],
-        arc_radius_mm: 3.0,
-        layer: DrawingLayer::AnnoText,
-        metadata: RevisionCloudMetadata {
-            revision_id: "REV 01".to_owned(),
-            date: sheet.title_block.date_iso.clone(),
-            description: "C-204 BEAM-COLUMN JOINT".to_owned(),
-        },
-    });
+    if state.plan_scope_box == PlanScopeBoxPreset::None {
+        evaluated.primitives.push(SheetPrimitive::RevisionCloud {
+            polygon: vec![[274.0, 99.0], [298.0, 99.0], [298.0, 121.0], [274.0, 121.0]],
+            arc_radius_mm: 3.0,
+            layer: DrawingLayer::AnnoText,
+            metadata: RevisionCloudMetadata {
+                revision_id: "REV 01".to_owned(),
+                date: sheet.title_block.date_iso.clone(),
+                description: "C-204 BEAM-COLUMN JOINT".to_owned(),
+            },
+        });
+    }
     Ok(evaluated)
 }
 
@@ -594,7 +625,22 @@ pub(crate) fn is_sheet_mono_text(layer: DrawingLayer, content: &str) -> bool {
     }
     matches!(
         trimmed,
-        "1:100" | "1:50" | "1:200" | "S-101" | "1 OF 1" | "0" | "1" | "2" | "3" | "4" | "5 m"
+        "1:100"
+            | "1:50"
+            | "1:200"
+            | "S-101"
+            | "C-101"
+            | "C-201"
+            | "C-202"
+            | "1 OF 1"
+            | "2 OF 3"
+            | "3 OF 3"
+            | "0"
+            | "1"
+            | "2"
+            | "3"
+            | "4"
+            | "5 m"
     ) || trimmed.chars().all(|c| c.is_ascii_digit() || c == '-')
 }
 
@@ -663,13 +709,13 @@ pub enum CivilSheetExportFormat {
     DxfR2018,
 }
 
-/// Compiles the live Civil Plan-and-Profile production sheet (`C-101`) into raw bytes for the
-/// requested [`CivilSheetExportFormat`].
+/// Compiles the active Civil production sheet (`C-101`, `C-201`, or `C-202`) into raw bytes for
+/// the requested [`CivilSheetExportFormat`].
 pub fn compile_civil_plan_profile_bytes(
     state: &AppState,
     format: CivilSheetExportFormat,
 ) -> Result<Vec<u8>, AppError> {
-    let sheet = state.evaluate_civil_plan_profile_sheet()?;
+    let sheet = state.evaluate_active_civil_sheet()?;
     match format {
         CivilSheetExportFormat::Svg => {
             let svg = to_svg(&sheet)?;
@@ -678,6 +724,314 @@ pub fn compile_civil_plan_profile_bytes(
         CivilSheetExportFormat::Pdf => Ok(to_pdf(&sheet)?),
         CivilSheetExportFormat::DxfR2018 => Ok(to_dxf(&sheet, DxfVersion::R2018)?.into_bytes()),
     }
+}
+
+/// Builds the 4 deterministic `Meridian Office` reference envelope [`WallSpec`]s with hosted
+/// doors and windows used as a fallback when the active PIG graph contains no `WallSpec` with
+/// openings.
+fn meridian_reference_envelope_walls() -> Vec<WallSpec> {
+    let exterior_assembly = WallAssembly {
+        name: "Meridian 200mm Insulated Envelope".to_owned(),
+        layers: vec![
+            WallLayer::new(
+                "Exterior Render",
+                LayerFunction::FinishExterior,
+                0.025,
+                "Cement Render",
+            ),
+            WallLayer::new("Structural Core", LayerFunction::Core, 0.140, "Clay Brick"),
+            WallLayer::new(
+                "Interior Plaster",
+                LayerFunction::FinishInterior,
+                0.035,
+                "Gypsum Plaster",
+            ),
+        ],
+    };
+    let level_anchor = DatumAnchor::LevelDatum {
+        level_id: NodeId(1),
+        elevation_offset_m: 0.0,
+    };
+
+    vec![
+        WallSpec {
+            id: "WALL-S-01".to_owned(),
+            guid: ElementGuid::from_seed(b"meridian-env-wall-south"),
+            start: [0.0, 0.0],
+            end: [18.0, 0.0],
+            base_anchor: level_anchor.clone(),
+            top_anchor: None,
+            start_grid: None,
+            end_grid: None,
+            base_elevation_m: 0.0,
+            height_m: 3.6,
+            assembly: exterior_assembly.clone(),
+            openings: vec![
+                OpeningSpec {
+                    id: "DR-S-01".to_owned(),
+                    guid: ElementGuid::from_seed(b"meridian-env-dr-s01"),
+                    host_wall_id: "WALL-S-01".to_owned(),
+                    kind: OpeningKind::Door {
+                        swing: DoorSwing::Double,
+                        is_main_entrance: true,
+                        leaf_clear_width_mm: 920.0,
+                    },
+                    offset_along_m: 8.1,
+                    width_m: 1.80,
+                    sill_m: 0.0,
+                    head_m: 2.20,
+                    frame_depth_m: 0.20,
+                    rate_code: "ISO-DR-DBL".to_owned(),
+                    phase: None,
+                },
+                OpeningSpec {
+                    id: "WIN-S-01".to_owned(),
+                    guid: ElementGuid::from_seed(b"meridian-env-win-s01"),
+                    host_wall_id: "WALL-S-01".to_owned(),
+                    kind: OpeningKind::Window {
+                        glazing_ratio: 0.85,
+                        openable_vent_ratio: 0.35,
+                    },
+                    offset_along_m: 2.0,
+                    width_m: 2.40,
+                    sill_m: 0.90,
+                    head_m: 2.40,
+                    frame_depth_m: 0.16,
+                    rate_code: "ISO-WIN-AL".to_owned(),
+                    phase: None,
+                },
+                OpeningSpec {
+                    id: "WIN-S-02".to_owned(),
+                    guid: ElementGuid::from_seed(b"meridian-env-win-s02"),
+                    host_wall_id: "WALL-S-01".to_owned(),
+                    kind: OpeningKind::Window {
+                        glazing_ratio: 0.85,
+                        openable_vent_ratio: 0.35,
+                    },
+                    offset_along_m: 13.6,
+                    width_m: 2.40,
+                    sill_m: 0.90,
+                    head_m: 2.40,
+                    frame_depth_m: 0.16,
+                    rate_code: "ISO-WIN-AL".to_owned(),
+                    phase: None,
+                },
+            ],
+            work_section: WorkSection::BrickworkAndBlockwork,
+            rate_code: "ISO-BRK-115".to_owned(),
+            phase: None,
+        },
+        WallSpec {
+            id: "WALL-N-01".to_owned(),
+            guid: ElementGuid::from_seed(b"meridian-env-wall-north"),
+            start: [18.0, 12.0],
+            end: [0.0, 12.0],
+            base_anchor: level_anchor.clone(),
+            top_anchor: None,
+            start_grid: None,
+            end_grid: None,
+            base_elevation_m: 0.0,
+            height_m: 3.6,
+            assembly: exterior_assembly.clone(),
+            openings: vec![
+                OpeningSpec {
+                    id: "DR-N-01".to_owned(),
+                    guid: ElementGuid::from_seed(b"meridian-env-dr-n01"),
+                    host_wall_id: "WALL-N-01".to_owned(),
+                    kind: OpeningKind::Door {
+                        swing: DoorSwing::LeftOut,
+                        is_main_entrance: false,
+                        leaf_clear_width_mm: 900.0,
+                    },
+                    offset_along_m: 2.2,
+                    width_m: 1.00,
+                    sill_m: 0.0,
+                    head_m: 2.10,
+                    frame_depth_m: 0.20,
+                    rate_code: "ISO-DR-SGL".to_owned(),
+                    phase: None,
+                },
+                OpeningSpec {
+                    id: "WIN-N-01".to_owned(),
+                    guid: ElementGuid::from_seed(b"meridian-env-win-n01"),
+                    host_wall_id: "WALL-N-01".to_owned(),
+                    kind: OpeningKind::Window {
+                        glazing_ratio: 0.85,
+                        openable_vent_ratio: 0.35,
+                    },
+                    offset_along_m: 7.5,
+                    width_m: 2.40,
+                    sill_m: 0.90,
+                    head_m: 2.40,
+                    frame_depth_m: 0.16,
+                    rate_code: "ISO-WIN-AL".to_owned(),
+                    phase: None,
+                },
+            ],
+            work_section: WorkSection::BrickworkAndBlockwork,
+            rate_code: "ISO-BRK-115".to_owned(),
+            phase: None,
+        },
+        WallSpec {
+            id: "WALL-E-01".to_owned(),
+            guid: ElementGuid::from_seed(b"meridian-env-wall-east"),
+            start: [18.0, 0.0],
+            end: [18.0, 12.0],
+            base_anchor: level_anchor.clone(),
+            top_anchor: None,
+            start_grid: None,
+            end_grid: None,
+            base_elevation_m: 0.0,
+            height_m: 3.6,
+            assembly: exterior_assembly.clone(),
+            openings: vec![
+                OpeningSpec {
+                    id: "WIN-E-01".to_owned(),
+                    guid: ElementGuid::from_seed(b"meridian-env-win-e01"),
+                    host_wall_id: "WALL-E-01".to_owned(),
+                    kind: OpeningKind::Window {
+                        glazing_ratio: 0.90,
+                        openable_vent_ratio: 0.25,
+                    },
+                    offset_along_m: 2.0,
+                    width_m: 3.00,
+                    sill_m: 0.75,
+                    head_m: 2.55,
+                    frame_depth_m: 0.16,
+                    rate_code: "ISO-WIN-FULL".to_owned(),
+                    phase: None,
+                },
+                OpeningSpec {
+                    id: "WIN-E-02".to_owned(),
+                    guid: ElementGuid::from_seed(b"meridian-env-win-e02"),
+                    host_wall_id: "WALL-E-01".to_owned(),
+                    kind: OpeningKind::Window {
+                        glazing_ratio: 0.90,
+                        openable_vent_ratio: 0.25,
+                    },
+                    offset_along_m: 7.0,
+                    width_m: 3.00,
+                    sill_m: 0.75,
+                    head_m: 2.55,
+                    frame_depth_m: 0.16,
+                    rate_code: "ISO-WIN-FULL".to_owned(),
+                    phase: None,
+                },
+            ],
+            work_section: WorkSection::BrickworkAndBlockwork,
+            rate_code: "ISO-BRK-115".to_owned(),
+            phase: None,
+        },
+        WallSpec {
+            id: "WALL-W-01".to_owned(),
+            guid: ElementGuid::from_seed(b"meridian-env-wall-west"),
+            start: [0.0, 12.0],
+            end: [0.0, 0.0],
+            base_anchor: level_anchor,
+            top_anchor: None,
+            start_grid: None,
+            end_grid: None,
+            base_elevation_m: 0.0,
+            height_m: 3.6,
+            assembly: exterior_assembly,
+            openings: vec![OpeningSpec {
+                id: "DR-W-01".to_owned(),
+                guid: ElementGuid::from_seed(b"meridian-env-dr-w01"),
+                host_wall_id: "WALL-W-01".to_owned(),
+                kind: OpeningKind::Door {
+                    swing: DoorSwing::RightIn,
+                    is_main_entrance: false,
+                    leaf_clear_width_mm: 900.0,
+                },
+                offset_along_m: 4.5,
+                width_m: 1.00,
+                sill_m: 0.0,
+                head_m: 2.10,
+                frame_depth_m: 0.20,
+                rate_code: "ISO-DR-SGL".to_owned(),
+                phase: None,
+            }],
+            work_section: WorkSection::BrickworkAndBlockwork,
+            rate_code: "ISO-BRK-115".to_owned(),
+            phase: None,
+        },
+    ]
+}
+
+/// Compiles the project Door & Window vector thumbnail schedule via
+/// [`aecr_draw::compile_opening_schedule`], falling back to the `Meridian Office` reference
+/// envelope [`WallSpec`]s when the active PIG graph contains no `WallSpec` with hosted openings.
+pub fn compile_project_opening_schedule(
+    state: &AppState,
+    category: OpeningScheduleCategory,
+) -> Result<CompiledOpeningSchedule, AppError> {
+    let pig_walls = extract_walls_from_pig(state.bus.graph());
+    let has_openings = pig_walls.iter().any(|w| !w.openings.is_empty());
+    let walls = if has_openings {
+        pig_walls
+    } else {
+        meridian_reference_envelope_walls()
+    };
+    let spec = OpeningScheduleSpec {
+        category,
+        ..OpeningScheduleSpec::default()
+    };
+    Ok(compile_opening_schedule(&walls, &spec)?)
+}
+
+/// Compiles a stock-optimized wall framing cut list via [`aecr_arch::generate_wall_framing`] and
+/// [`aecr_arch::FramingCutList::from_assemblies`], falling back to the `Meridian Office`
+/// reference envelope walls when the active PIG graph contains no parametric [`WallSpec`]s.
+pub fn compile_project_framing_cut_list(state: &AppState) -> Result<FramingCutList, AppError> {
+    let pig_walls = extract_walls_from_pig(state.bus.graph());
+    let walls = if pig_walls.is_empty() {
+        meridian_reference_envelope_walls()
+    } else {
+        pig_walls
+    };
+    let stud_profile = FramingProfile {
+        name: "45x95 C24".to_owned(),
+        width_m: 0.045,
+        depth_m: 0.095,
+        material: FramingMaterial::TimberC24,
+        rate_code: "ISO-FRM-STUD".to_owned(),
+    };
+    let plate_profile = FramingProfile {
+        name: "45x95 C24 Plate".to_owned(),
+        width_m: 0.045,
+        depth_m: 0.095,
+        material: FramingMaterial::TimberC24,
+        rate_code: "ISO-FRM-PLATE".to_owned(),
+    };
+    let header_profile = FramingProfile {
+        name: "45x190 C24 Header".to_owned(),
+        width_m: 0.045,
+        depth_m: 0.190,
+        material: FramingMaterial::TimberC24,
+        rate_code: "ISO-FRM-HDR".to_owned(),
+    };
+    let rule = WallFramingRule {
+        stud_spacing_m: 0.60,
+        stud_profile,
+        plate_profile,
+        header_profile,
+        double_top_plate: true,
+        nogging_spacing_m: Some(1.20),
+        jack_stud_count_per_side: 1,
+    };
+    let mut assemblies = Vec::with_capacity(walls.len());
+    for wall in &walls {
+        assemblies.push(generate_wall_framing(wall, &rule)?);
+    }
+    Ok(FramingCutList::from_assemblies(&assemblies, 4.8)?)
+}
+
+/// Exports the compiled wall framing cut list as RFC 4180 CSV to `path`, returning bytes written.
+pub fn export_framing_cut_list_csv(state: &AppState, path: &Path) -> Result<usize, AppError> {
+    let cut_list = compile_project_framing_cut_list(state)?;
+    let csv = cut_list.to_csv();
+    std::fs::write(path, csv.as_bytes())?;
+    Ok(csv.len())
 }
 
 /// Exports the live Civil Plan-and-Profile production sheet (`C-101`) to `path` in the requested
@@ -1189,8 +1543,11 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use aecr_draw::OpeningScheduleCategory;
+
     use super::{
-        SheetExportFormat, autosave_project_draft, compile_pavilion_bbs, export_bbs_csv,
+        SheetExportFormat, autosave_project_draft, compile_pavilion_bbs,
+        compile_project_framing_cut_list, compile_project_opening_schedule, export_bbs_csv,
         export_bcf3_file, export_boq_csv, export_boq_xlsx, export_dossier_pdf, export_epanet_file,
         export_ifc_file, export_member_rebar_ifc43, export_saf_file, export_selected_rebar_ifc43,
         export_sheet_file, export_sld_svg_file, import_ifc_file, open_project_store,
@@ -1520,6 +1877,48 @@ mod tests {
         let _ = std::fs::remove_file(&sel_path);
         assert_eq!(sel_bytes, bytes);
         assert_eq!(sel_step.matches("IFCREINFORCINGBAR(").count(), 89);
+        Ok(())
+    }
+
+    #[test]
+    fn compile_project_opening_schedule_and_framing_cut_list_succeed() -> Result<(), AppError> {
+        let state = AppState::with_demo_scene()?;
+
+        let all_openings = compile_project_opening_schedule(&state, OpeningScheduleCategory::All)?;
+        assert!(all_openings.thumbnails.len() >= 4);
+        for thumb in &all_openings.thumbnails {
+            assert!(!thumb.elevation_prims.is_empty());
+            assert!(!thumb.plan_section_prims.is_empty());
+            assert!(!thumb.vertical_section_prims.is_empty());
+        }
+        let doors_only = compile_project_opening_schedule(&state, OpeningScheduleCategory::Doors)?;
+        assert!(
+            doors_only
+                .thumbnails
+                .iter()
+                .all(|t| t.category == OpeningScheduleCategory::Doors)
+        );
+        let windows_only =
+            compile_project_opening_schedule(&state, OpeningScheduleCategory::Windows)?;
+        assert!(
+            windows_only
+                .thumbnails
+                .iter()
+                .all(|t| t.category == OpeningScheduleCategory::Windows)
+        );
+        assert_eq!(
+            doors_only.thumbnails.len() + windows_only.thumbnails.len(),
+            all_openings.thumbnails.len()
+        );
+
+        let cut_list = compile_project_framing_cut_list(&state)?;
+        assert!(!cut_list.lines.is_empty());
+        assert!(cut_list.total_net_length_m > 100.0);
+        assert!(cut_list.total_gross_stock_length_m >= cut_list.total_net_length_m);
+        assert!(cut_list.overall_waste_percent >= 0.0 && cut_list.overall_waste_percent < 35.0);
+        let csv = cut_list.to_csv();
+        assert!(csv.starts_with("profile,material,rate_code,"));
+        assert!(csv.contains("45x95 C24"));
         Ok(())
     }
 }

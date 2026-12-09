@@ -4,6 +4,9 @@
 use std::f64::consts::FRAC_PI_2;
 use std::sync::OnceLock;
 
+use aecr::civil_draw::{
+    build_sewer_long_section_sheet_from_report, build_sewer_schedule_sheet_from_report,
+};
 use aecr_civil::{
     Alignment3D, AlignmentSample, Assembly, CatchmentSpec, CorridorEngine, CorridorResult,
     CorridorSpec, EarthworkSummary, FeatureLine3D, GradingEngine, GradingPad, GradingResult,
@@ -16,7 +19,8 @@ use aecr_civil::{
 pub use aecr_civil::{CivilSewerageSummary, CivilSiteSummary, SewerCodePreset};
 use aecr_draw::{
     DrawingScale, EvaluatedSheet, PaperOrientation, PaperSize, PlanProfileInput,
-    PlanProfileSheetSpec, ProfileSample, TitleBlockSpec, build_plan_profile_sheet,
+    PlanProfileSheetSpec, ProfileSample, SewerLongSectionSheetSpec, TitleBlockSpec,
+    build_plan_profile_sheet,
 };
 
 use crate::error::AppError;
@@ -149,11 +153,8 @@ pub struct CivilContourSegment {
 /// Total tributary Population Equivalent (PE) served by the Meridian Office sanitary sewer.
 pub const MERIDIAN_SEWER_TOTAL_PE: f64 = 180.0;
 
-/// Builds and analyzes the 4-manhole, 3-pipe sanitary sewer network and terminal SPS rising main
-/// serving `Meridian Office` (`180 PE`) under the selected [`SewerCodePreset`].
-pub fn analyze_meridian_sewerage(
-    preset: SewerCodePreset,
-) -> Result<(SewerNetworkReport, PumpingStationReport), AppError> {
+/// Builds the 4-manhole, 3-pipe sanitary gravity sewer network serving `Meridian Office` (`180 PE`).
+pub fn build_meridian_sewer_network() -> Result<SewerNetwork, AppError> {
     let manholes = vec![
         Manhole {
             id: "SAN-MH1".to_owned(),
@@ -235,7 +236,15 @@ pub fn analyze_meridian_sewerage(
         },
     ];
 
-    let network = SewerNetwork::new(manholes, pipes, inflows)?;
+    Ok(SewerNetwork::new(manholes, pipes, inflows)?)
+}
+
+/// Builds and analyzes the 4-manhole, 3-pipe sanitary sewer network and terminal SPS rising main
+/// serving `Meridian Office` (`180 PE`) under the selected [`SewerCodePreset`].
+pub fn analyze_meridian_sewerage(
+    preset: SewerCodePreset,
+) -> Result<(SewerNetworkReport, PumpingStationReport), AppError> {
+    let network = build_meridian_sewer_network()?;
     let code = preset.to_code();
     let report = network.analyze(&code, Some(-2.45))?;
 
@@ -256,6 +265,74 @@ pub fn analyze_meridian_sewerage(
     };
     let sps_report = analyze_pumping_station(&sps_spec)?;
     Ok((report, sps_report))
+}
+
+/// Builds a live ISO A3 Landscape Sanitary Sewerage Longitudinal Section sheet (`C-201`) for
+/// `Meridian Office` under `preset` via [`build_sewer_long_section_sheet_from_report`].
+pub fn build_meridian_sewer_long_section_sheet(
+    preset: SewerCodePreset,
+    rev: u64,
+) -> Result<EvaluatedSheet, AppError> {
+    let network = build_meridian_sewer_network()?;
+    let code = preset.to_code();
+    let report = network.analyze(&code, Some(-2.45))?;
+    let spec = SewerLongSectionSheetSpec {
+        paper: PaperSize::IsoA3,
+        orientation: PaperOrientation::Landscape,
+        horizontal_scale: DrawingScale::scale_1_200(),
+        vertical_exaggeration: 10.0,
+        elevation_grid_interval_m: 0.5,
+        title_block: TitleBlockSpec {
+            project_title: "MERIDIAN OFFICE".to_owned(),
+            drawing_title: "SANITARY SEWERAGE L-SECTION".to_owned(),
+            drawing_no: "C-201".to_owned(),
+            revision: format!("R{rev}"),
+            authority: "AECR".to_owned(),
+            designer_name: "AEC STUDIO".to_owned(),
+            designer_reg_no: "ISO-19650".to_owned(),
+            date_iso: "2026-12-09".to_owned(),
+            client_name: "MERIDIAN HOLDINGS".to_owned(),
+            sheet_index: "2 OF 3".to_owned(),
+        },
+    };
+    Ok(build_sewer_long_section_sheet_from_report(
+        &spec,
+        "SANITARY TRUNK LINE SAN-1",
+        &["SAN-MH1", "SAN-MH2", "SAN-MH3", "SAN-SPS"],
+        &network,
+        &report,
+    )?)
+}
+
+/// Builds a live ISO A3 Landscape Manhole & Gravity Sewer Schedule sheet (`C-202`) for
+/// `Meridian Office` under `preset` via [`build_sewer_schedule_sheet_from_report`].
+pub fn build_meridian_sewer_schedule_sheet(
+    preset: SewerCodePreset,
+    rev: u64,
+) -> Result<EvaluatedSheet, AppError> {
+    let network = build_meridian_sewer_network()?;
+    let code = preset.to_code();
+    let report = network.analyze(&code, Some(-2.45))?;
+    let title_block = TitleBlockSpec {
+        project_title: "MERIDIAN OFFICE".to_owned(),
+        drawing_title: "MANHOLE & GRAVITY SEWER SCHEDULE".to_owned(),
+        drawing_no: "C-202".to_owned(),
+        revision: format!("R{rev}"),
+        authority: "AECR".to_owned(),
+        designer_name: "AEC STUDIO".to_owned(),
+        designer_reg_no: "ISO-19650".to_owned(),
+        date_iso: "2026-12-09".to_owned(),
+        client_name: "MERIDIAN HOLDINGS".to_owned(),
+        sheet_index: "3 OF 3".to_owned(),
+    };
+    Ok(build_sewer_schedule_sheet_from_report(
+        PaperSize::IsoA3,
+        PaperOrientation::Landscape,
+        &title_block,
+        "MERIDIAN OFFICE",
+        &network,
+        &report,
+    )?)
 }
 
 /// Computes the compact [`CivilSewerageSummary`] for `Meridian Office` under `preset`.
@@ -989,7 +1066,8 @@ fn tri_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
 mod tests {
     use super::{
         CivilSurfaceKind, MERIDIAN_SEWER_TOTAL_PE, PAD_ELEVATION_M, ROAD_WIDTH_M, SewerCodePreset,
-        build_meridian_civil_site, compute_meridian_sewerage_summary,
+        build_meridian_civil_site, build_meridian_sewer_long_section_sheet,
+        build_meridian_sewer_schedule_sheet, compute_meridian_sewerage_summary,
     };
     use crate::error::AppError;
 
@@ -1081,6 +1159,26 @@ mod tests {
         assert!(us.outfall_pwwf_ls > en.outfall_pwwf_ls);
         assert!(en.passes_all_checks);
         assert!(us.passes_all_checks);
+        Ok(())
+    }
+
+    #[test]
+    fn meridian_sewer_long_section_and_schedule_sheets_build_cleanly() -> Result<(), AppError> {
+        let lsec = build_meridian_sewer_long_section_sheet(SewerCodePreset::En752, 1)?;
+        assert!(lsec.width_mm > 400.0 && lsec.height_mm > 280.0);
+        assert!(lsec.primitives.len() > 20);
+        let lsec_svg = aecr_draw::to_svg(&lsec)?;
+        assert!(lsec_svg.contains("C-201"));
+        assert!(lsec_svg.contains("SAN-MH1"));
+        assert!(lsec_svg.contains("SAN-SPS"));
+
+        let sched = build_meridian_sewer_schedule_sheet(SewerCodePreset::MsigVol3, 2)?;
+        assert!(sched.width_mm > 400.0 && sched.height_mm > 280.0);
+        assert!(sched.primitives.len() > 20);
+        let sched_svg = aecr_draw::to_svg(&sched)?;
+        assert!(sched_svg.contains("C-202"));
+        assert!(sched_svg.contains("SAN-P1"));
+        assert!(sched_svg.contains("SAN-MH3"));
         Ok(())
     }
 }

@@ -144,9 +144,7 @@ dependencies = [
 
 [[package]]
 name = "aecr"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a079d17d14f96e43b3634b49975027aa2ddb92511fde36d69684214908ee4cbf"
+version = "0.21.0"
 dependencies = [
  "aecr-ai",
  "aecr-arch",
@@ -173,9 +171,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-ai"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08b1071140f24955202a4d4ec4c8b145353a63fcd15cb046303458d6f6613d98"
+version = "0.21.0"
 dependencies = [
  "aecr-codes",
  "aecr-cost",
@@ -188,9 +184,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-arch"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04e5ee86a42b657195cf7470aca47fab4366ad17fa9fa8b7cd8b8b55abfcc821"
+version = "0.21.0"
 dependencies = [
  "aecr-codes",
  "aecr-cost",
@@ -203,9 +197,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-axp"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bce22e196efb1a844c7bf56179eb41e9b89fbcd1c2e74d538ed359c4347a1165"
+version = "0.21.0"
 dependencies = [
  "aecr",
  "aecr-ai",
@@ -235,9 +227,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-civil"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a368ca822c1c60a387af578a96f06b07b90f786eae2bcf273a06b4cf001ea1b8"
+version = "0.21.0"
 dependencies = [
  "aecr-cost",
  "aecr-pig",
@@ -252,21 +242,18 @@ dependencies = [
 
 [[package]]
 name = "aecr-codes"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7edb4d61c14b044c0ba07aa384a076508acf740b329bb505afb41027159c8bf4"
+version = "0.21.0"
 dependencies = [
  "aecr-pig",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "toml 0.8.23",
 ]
 
 [[package]]
 name = "aecr-cost"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6ffb9db422cbe18f756f8ca33ad4b8cf5a4155dce60b555c07d5641c0bb6981"
+version = "0.21.0"
 dependencies = [
  "aecr-pig",
  "matlr",
@@ -277,9 +264,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-draw"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f59c72cc589bf6cf707baf846992434b765926a55e7dc0a338c75289e63f39d"
+version = "0.21.0"
 dependencies = [
  "aecr-arch",
  "aecr-pig",
@@ -291,9 +276,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-pig"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91ce040820b64249841a07376763d34335e9676649f40470222c8d308d4e0c28"
+version = "0.21.0"
 dependencies = [
  "cadr",
  "electr",
@@ -313,9 +296,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-sync"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c62f16c3480bc8485b3ae5dec433ba0ceb7ecb1d0f8d68f63b2b9d114111d3eb"
+version = "0.21.0"
 dependencies = [
  "aecr-pig",
  "axum",
@@ -331,9 +312,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-view"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8eec12db5be681fdf95145640181c60ab23ee091f9fb822e7bc5268c77aed004"
+version = "0.21.0"
 dependencies = [
  "aecr-ai",
  "aecr-pig",
@@ -4967,7 +4946,7 @@ version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
 dependencies = [
- "toml_edit",
+ "toml_edit 0.25.21+spec-1.1.0",
 ]
 
 [[package]]
@@ -5764,6 +5743,15 @@ dependencies = [
 
 [[package]]
 name = "serde_spanned"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "serde_spanned"
 version = "1.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
@@ -6215,7 +6203,7 @@ version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54e6457da825822c818512048e8adcbb80d12a4dc7bd4f848495d54cdcb5aed6"
 dependencies = [
- "toml",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -6602,17 +6590,38 @@ dependencies = [
 
 [[package]]
 name = "toml"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
+dependencies = [
+ "serde",
+ "serde_spanned 0.6.9",
+ "toml_datetime 0.6.11",
+ "toml_edit 0.22.27",
+]
+
+[[package]]
+name = "toml"
 version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
  "indexmap",
  "serde_core",
- "serde_spanned",
- "toml_datetime",
+ "serde_spanned 1.1.3",
+ "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
  "toml_writer",
  "winnow 1.0.5",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "0.6.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -6626,12 +6635,26 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
+version = "0.22.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
+dependencies = [
+ "indexmap",
+ "serde",
+ "serde_spanned 0.6.9",
+ "toml_datetime 0.6.11",
+ "toml_write",
+ "winnow 0.7.15",
+]
+
+[[package]]
+name = "toml_edit"
 version = "0.25.21+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
 dependencies = [
  "indexmap",
- "toml_datetime",
+ "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
  "winnow 1.0.5",
 ]
@@ -6644,6 +6667,12 @@ checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow 1.0.5",
 ]
+
+[[package]]
+name = "toml_write"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "toml_writer"

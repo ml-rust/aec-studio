@@ -29,7 +29,8 @@ use aecr_cost::{
     WallTakeoff, WorkSection, from_pig_box_node,
 };
 use aecr_draw::{
-    DrawingSheet, EvaluatedSheet, KeynoteDatabase, ViewRegistry, extract_walls_from_pig,
+    DrawingSheet, EvaluatedSheet, KeynoteDatabase, OpeningScheduleCategory, ScopeBox, ViewRegistry,
+    extract_walls_from_pig,
 };
 use aecr_pig::physics::{Tier2Config, Tier2Report, register_and_run_tier2_cpu};
 use aecr_pig::{
@@ -339,6 +340,146 @@ pub enum ScheduleField {
     SectionWidthMm,
     /// Cross-section depth or height in millimeters.
     SectionDepthMm,
+}
+
+/// Architectural 3D scope-box crop preset applied to the 2D Plan Sheet viewport (`S-101`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PlanScopeBoxPreset {
+    /// Uncropped full Level 02 framing plan (default).
+    #[default]
+    None,
+    /// Core shear-wall and electrical riser zone (`X = -0.5..6.8 m`, `Y = 5.5..12.8 m`).
+    CoreZone,
+    /// East wing structural bays (`X = 11.2..18.8 m`, `Y = -0.8..12.8 m`).
+    EastWing,
+    /// West wing structural bays (`X = -0.8..6.8 m`, `Y = -0.8..12.8 m`).
+    WestWing,
+}
+
+impl PlanScopeBoxPreset {
+    /// All supported scope-box crop presets in segmented-switcher order.
+    pub const ALL: [Self; 4] = [Self::None, Self::CoreZone, Self::EastWing, Self::WestWing];
+
+    /// Compact segmented-switcher display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "Full",
+            Self::CoreZone => "Core",
+            Self::EastWing => "East",
+            Self::WestWing => "West",
+        }
+    }
+
+    /// Converts this preset into an [`aecr_draw::ScopeBox`] volume, or `None` for full plan.
+    #[must_use]
+    pub fn to_scope_box(self) -> Option<ScopeBox> {
+        match self {
+            Self::None => None,
+            Self::CoreZone => Some(ScopeBox {
+                id: "sb-core".to_owned(),
+                name: "Core Zone".to_owned(),
+                min_m: [-0.5, 5.5, -1.0],
+                max_m: [6.8, 12.8, 12.0],
+                rotation_rad: 0.0,
+                draw_boundary: true,
+            }),
+            Self::EastWing => Some(ScopeBox {
+                id: "sb-east".to_owned(),
+                name: "East Wing".to_owned(),
+                min_m: [11.2, -0.8, -1.0],
+                max_m: [18.8, 12.8, 12.0],
+                rotation_rad: 0.0,
+                draw_boundary: true,
+            }),
+            Self::WestWing => Some(ScopeBox {
+                id: "sb-west".to_owned(),
+                name: "West Wing".to_owned(),
+                min_m: [-0.8, -0.8, -1.0],
+                max_m: [6.8, 12.8, 12.0],
+                rotation_rad: 0.0,
+                draw_boundary: true,
+            }),
+        }
+    }
+}
+
+/// Active schedule table tab inside [`StudioView::Schedule`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ScheduleViewMode {
+    /// Live two-way editable PIG element schedule (default).
+    #[default]
+    Elements,
+    /// Automated Door & Window vector thumbnail schedule (`aecr_draw::compile_opening_schedule`).
+    Openings,
+    /// Rule-driven wall framing stock-bar cut list (`aecr_arch::FramingCutList`).
+    Framing,
+}
+
+impl ScheduleViewMode {
+    /// All supported schedule modes in segmented-switcher order.
+    pub const ALL: [Self; 3] = [Self::Elements, Self::Openings, Self::Framing];
+
+    /// Compact segmented-switcher display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Elements => "Elements",
+            Self::Openings => "Openings",
+            Self::Framing => "Framing",
+        }
+    }
+}
+
+/// Active Civil engineering production sheet inside [`StudioView::CivilSheet`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CivilSheetMode {
+    /// Road alignment Plan & Profile production sheet (`C-101`, default).
+    #[default]
+    PlanProfile,
+    /// Sanitary sewerage Longitudinal Section (`C-201`).
+    SewerLongSection,
+    /// Manhole & Gravity Sewer Schedule (`C-202`).
+    SewerSchedule,
+}
+
+impl CivilSheetMode {
+    /// All supported civil sheets in segmented-switcher order.
+    pub const ALL: [Self; 3] = [
+        Self::PlanProfile,
+        Self::SewerLongSection,
+        Self::SewerSchedule,
+    ];
+
+    /// ISO drawing sheet number (`"C-101"`, `"C-201"`, `"C-202"`).
+    #[must_use]
+    pub const fn sheet_code(self) -> &'static str {
+        match self {
+            Self::PlanProfile => "C-101",
+            Self::SewerLongSection => "C-201",
+            Self::SewerSchedule => "C-202",
+        }
+    }
+
+    /// Compact switcher display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PlanProfile => "C-101 Plan & Profile",
+            Self::SewerLongSection => "C-201 Sewer L-Section",
+            Self::SewerSchedule => "C-202 MH Schedule",
+        }
+    }
+
+    /// Default file stem used when exporting this civil sheet.
+    #[must_use]
+    pub const fn export_stem(self) -> &'static str {
+        match self {
+            Self::PlanProfile => "aecr_civil_c101",
+            Self::SewerLongSection => "aecr_civil_c201",
+            Self::SewerSchedule => "aecr_civil_c202",
+        }
+    }
 }
 
 /// Active tab displayed in the left Studio Browser (`248px`).
@@ -972,6 +1113,16 @@ pub struct AppState {
     pub multiview_split: bool,
     /// Active 2D orthographic view mode in the split pane (`Plan | Section A–A | North Elev | Callout`).
     pub ortho_view_mode: OrthoViewMode,
+    /// Active 3D scope-box crop preset applied to the 2D Plan Sheet (`S-101`).
+    pub plan_scope_box: PlanScopeBoxPreset,
+    /// When `true`, clips 2D Plan Sheet annotations to the active scope-box crop polygon.
+    pub plan_clip_annotations: bool,
+    /// Active schedule view tab inside [`StudioView::Schedule`] (`Elements`, `Openings`, `Framing`).
+    pub schedule_view_mode: ScheduleViewMode,
+    /// Category filter applied in the Door & Window vector thumbnail schedule.
+    pub opening_category_filter: OpeningScheduleCategory,
+    /// Active Civil production sheet (`C-101`, `C-201`, or `C-202`) inside [`StudioView::CivilSheet`].
+    pub civil_sheet_mode: CivilSheetMode,
     /// Whether the `Cmd+K` command palette modal overlay is currently open.
     pub command_palette_open: bool,
     /// Whether a text `<input>` or `<textarea>` control currently holds keyboard focus.
@@ -1634,6 +1785,11 @@ impl AppState {
             view_scale: "1:100".to_owned(),
             multiview_split: false,
             ortho_view_mode: OrthoViewMode::Plan,
+            plan_scope_box: PlanScopeBoxPreset::None,
+            plan_clip_annotations: false,
+            schedule_view_mode: ScheduleViewMode::Elements,
+            opening_category_filter: OpeningScheduleCategory::All,
+            civil_sheet_mode: CivilSheetMode::PlanProfile,
             command_palette_open: false,
             text_input_focused: false,
             project_title: "Untitled".to_owned(),
@@ -1674,6 +1830,41 @@ impl AppState {
         self.status_message = format!("2D orthographic pane: {}", mode.title());
         self.overlay_revision = self.overlay_revision.saturating_add(1);
         self.scene_revision = self.scene_revision.saturating_add(1);
+    }
+
+    /// Sets the active 2D Plan Sheet [`PlanScopeBoxPreset`] crop region.
+    pub fn set_plan_scope_box(&mut self, preset: PlanScopeBoxPreset) {
+        self.plan_scope_box = preset;
+        self.status_message = format!("2D Plan scope box: {}", preset.label());
+        self.overlay_revision = self.overlay_revision.saturating_add(1);
+    }
+
+    /// Toggles annotation clipping against the active 2D Plan Sheet scope box.
+    pub fn set_plan_clip_annotations(&mut self, clip: bool) {
+        self.plan_clip_annotations = clip;
+        self.status_message = if clip {
+            "2D Plan scope box: clip annotations enabled".to_owned()
+        } else {
+            "2D Plan scope box: keep annotations outside crop".to_owned()
+        };
+        self.overlay_revision = self.overlay_revision.saturating_add(1);
+    }
+
+    /// Switches the active [`ScheduleViewMode`] (`Elements`, `Openings`, `Framing`).
+    pub fn set_schedule_view_mode(&mut self, mode: ScheduleViewMode) {
+        self.schedule_view_mode = mode;
+        self.status_message = format!("Schedule view: {}", mode.label());
+    }
+
+    /// Sets the [`OpeningScheduleCategory`] filter for the Door & Window thumbnail schedule.
+    pub fn set_opening_category_filter(&mut self, category: OpeningScheduleCategory) {
+        self.opening_category_filter = category;
+    }
+
+    /// Switches the active [`CivilSheetMode`] (`C-101`, `C-201`, `C-202`).
+    pub fn set_civil_sheet_mode(&mut self, mode: CivilSheetMode) {
+        self.civil_sheet_mode = mode;
+        self.status_message = format!("Civil sheet: {}", mode.label());
     }
 
     /// Seeds realistic multi-discipline worksets, an active borrow request, and a deterministic
@@ -3411,6 +3602,29 @@ impl AppState {
     /// alignment and corridor profile data via [`aecr_draw::build_plan_profile_sheet`].
     pub fn evaluate_civil_plan_profile_sheet(&self) -> Result<EvaluatedSheet, AppError> {
         crate::civil_detail::build_meridian_plan_profile_sheet(self.bus.graph().revision().get())
+    }
+
+    /// Evaluates the currently active Civil production sheet ([`Self::civil_sheet_mode`]):
+    /// `C-101` Plan & Profile, `C-201` Sanitary Sewerage L-Section, or `C-202` Manhole Schedule.
+    pub fn evaluate_active_civil_sheet(&self) -> Result<EvaluatedSheet, AppError> {
+        let rev = self.bus.graph().revision().get();
+        match self.civil_sheet_mode {
+            CivilSheetMode::PlanProfile => {
+                crate::civil_detail::build_meridian_plan_profile_sheet(rev)
+            }
+            CivilSheetMode::SewerLongSection => {
+                crate::civil_detail::build_meridian_sewer_long_section_sheet(
+                    self.sewer_code_preset,
+                    rev,
+                )
+            }
+            CivilSheetMode::SewerSchedule => {
+                crate::civil_detail::build_meridian_sewer_schedule_sheet(
+                    self.sewer_code_preset,
+                    rev,
+                )
+            }
+        }
     }
 
     /// Generates a live 2D architectural plan SVG string from `self.bus.graph()` via `aecr-draw`.
@@ -6911,7 +7125,7 @@ mod tests {
     use aecr_pig::{NodeId, NodePayload};
     use aecr_view::{FACE_MAX_Z, FACE_MIN_Z, OverlayState, ProjectionMode, RenderMode};
 
-    use super::{AppState, ScheduleField};
+    use super::{AppState, PlanScopeBoxPreset, ScheduleField};
     use crate::authoring::AuthoringTool;
     use crate::error::AppError;
     use crate::shortcuts::ShortcutAction;
@@ -8257,6 +8471,31 @@ mod tests {
             state.authoring.wall_location_line,
             WallLocationLine::FinishFaceInterior
         );
+        Ok(())
+    }
+
+    #[test]
+    fn plan_scope_box_presets_validate_and_crop_plan_sheet() -> Result<(), AppError> {
+        assert!(PlanScopeBoxPreset::None.to_scope_box().is_none());
+        for preset in [
+            PlanScopeBoxPreset::CoreZone,
+            PlanScopeBoxPreset::EastWing,
+            PlanScopeBoxPreset::WestWing,
+        ] {
+            let sb = preset.to_scope_box().ok_or_else(|| {
+                AppError::InvalidInput(format!("missing scope box for {preset:?}"))
+            })?;
+            sb.validate()?;
+            assert!(sb.draw_boundary);
+        }
+
+        let mut state = AppState::with_demo_scene()?;
+        let full_sheet = state.evaluate_plan_sheet()?;
+        state.set_plan_scope_box(PlanScopeBoxPreset::CoreZone);
+        state.set_plan_clip_annotations(true);
+        let cropped_sheet = state.evaluate_plan_sheet()?;
+        assert!(!cropped_sheet.primitives.is_empty());
+        assert!((cropped_sheet.width_mm - full_sheet.width_mm).abs() < 1.0e-6);
         Ok(())
     }
 }

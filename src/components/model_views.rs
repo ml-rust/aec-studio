@@ -13,7 +13,7 @@ use aecr_ai::DiffReviewStatus;
 use aecr_arch::{SlabSpec, WallSpec};
 use aecr_cost::{BarBendingSchedule, BoqLineItem, CurrencyCode, format_minor_units};
 use aecr_draw::dossier::BeamDiagramSeries;
-use aecr_draw::{DrawingLayer, SheetPrimitive, TextAlign};
+use aecr_draw::{DrawingLayer, OpeningScheduleCategory, SheetPrimitive, TextAlign};
 use aecr_pig::{NodeId, NodeKind, NodePayload, PigGraph, PigNode, VerificationState};
 use aecr_sync::CdeState;
 use aecr_view::OrbitCamera;
@@ -27,14 +27,15 @@ use crate::components::icons::{IconPlay, IconRedo, IconUndo};
 use crate::components::viewport::Viewport;
 use crate::dxf_underlay::DxfUnderlay;
 use crate::io::{
-    CivilSheetExportFormat, SheetExportFormat, compile_pavilion_bbs, export_bbs_csv,
+    CivilSheetExportFormat, SheetExportFormat, compile_pavilion_bbs,
+    compile_project_framing_cut_list, compile_project_opening_schedule, export_bbs_csv,
     export_bcf3_file, export_boq_csv, export_boq_xlsx, export_civil_sheet_file, export_dossier_pdf,
-    export_saf_file, export_sheet_file, export_sld_svg_file, export_with_dialog_status,
-    pavilion_duct_summary,
+    export_framing_cut_list_csv, export_saf_file, export_sheet_file, export_sld_svg_file,
+    export_with_dialog_status, pavilion_duct_summary,
 };
 use crate::state::{
-    AppState, ConflictResolution, OrthoViewMode, ScheduleField, StudioView, ThemeMode,
-    resolve_active_plan_level,
+    AppState, CivilSheetMode, ConflictResolution, OrthoViewMode, PlanScopeBoxPreset, ScheduleField,
+    ScheduleViewMode, StudioView, ThemeMode, resolve_active_plan_level,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 use crate::virtual_table::{
@@ -68,14 +69,16 @@ impl PartialEq for BoqDataset {
 /// Full-canvas 2D architectural plan sheet view rendered live via `aecr-draw` as native RSX SVG.
 #[component]
 pub fn PlanSheet2DView() -> Element {
-    let state = use_context::<Signal<AppState>>();
+    let mut state = use_context::<Signal<AppState>>();
 
-    let (evaluated_sheet, rev, node_count) = {
+    let (evaluated_sheet, rev, node_count, active_scope_box, clip_annotations) = {
         let app = state.read();
         (
             app.evaluate_plan_sheet().ok(),
             app.bus.graph().revision().get(),
             app.bus.graph().nodes().len(),
+            app.plan_scope_box,
+            app.plan_clip_annotations,
         )
     };
 
@@ -134,6 +137,48 @@ pub fn PlanSheet2DView() -> Element {
                     span { class: "pill-badge badge-accent", "S-101" }
                     span { class: "field-value-mono", "LEVEL 02 FRAMING PLAN" }
                     span { class: "field-label", "ISO A3 Landscape · 1:100 · Analytic HLR + Symbolic Cut" }
+                    div { style: "margin-left: auto; display: inline-flex; align-items: center; gap: 6px;",
+                        div { class: "segmented-group",
+                            for preset in PlanScopeBoxPreset::ALL {
+                                {
+                                    let btn_cls = if preset == active_scope_box {
+                                        "seg-btn seg-btn-active"
+                                    } else {
+                                        "seg-btn"
+                                    };
+                                    rsx! {
+                                        button {
+                                            key: "sb-{preset.label()}",
+                                            class: "{btn_cls}",
+                                            r#type: "button",
+                                            onclick: move |_| {
+                                                state.write().set_plan_scope_box(preset);
+                                            },
+                                            "{preset.label()}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        {
+                            let clip_cls = if clip_annotations {
+                                "pill-badge badge-accent"
+                            } else {
+                                "pill-badge badge-muted"
+                            };
+                            rsx! {
+                                button {
+                                    class: "{clip_cls}",
+                                    r#type: "button",
+                                    onclick: move |_| {
+                                        let next = !state.read().plan_clip_annotations;
+                                        state.write().set_plan_clip_annotations(next);
+                                    },
+                                    "Clip Anno"
+                                }
+                            }
+                        }
+                    }
                 }
                 div { class: "plan-svg-stage",
                     if let Some(sheet) = evaluated_sheet {
@@ -170,6 +215,7 @@ pub fn PlanSheet2DView() -> Element {
                                         for (idx, prim) in vector_prims.into_iter().enumerate() {
                                             {render_sheet_primitive(idx, prim, h)}
                                         }
+                                        if active_scope_box == PlanScopeBoxPreset::None {
                                         // Crisp Section A-A cut line & callout targets (Y = 4.3 m -> y_svg = 146.0 mm)
                                         g {
                                             circle {
@@ -324,10 +370,12 @@ pub fn PlanSheet2DView() -> Element {
                                                 stroke_linejoin: "round",
                                             }
                                         }
+                                        }
                                     }
                                     for (idx, prim) in text_prims.into_iter().enumerate() {
                                         {render_sheet_text_overlay(idx, prim, w, h)}
                                     }
+                                    if active_scope_box == PlanScopeBoxPreset::None {
                                     // Crisp Section A-A target labels, North Arrow label & structural member tags
                                     span {
                                         class: "sheet-text-label",
@@ -399,6 +447,7 @@ pub fn PlanSheet2DView() -> Element {
                                         style: "left: 81.1%; top: 74.85%; font-family: \"Inter\", sans-serif; font-variant-numeric: tabular-nums; font-size: 6.8px; font-weight: 500; color: #dc2626; transform: translate(0, -50%);",
                                         "C-204 BEAM-COLUMN JOINT"
                                     }
+                                    }
                                 }
                             }
                         }
@@ -411,32 +460,73 @@ pub fn PlanSheet2DView() -> Element {
     }
 }
 
-/// Full-canvas Civil Plan-and-Profile production sheet view (`C-101`) rendered live via
-/// `aecr_draw::build_plan_profile_sheet` from `aecr-civil` alignment and corridor data.
+/// Full-canvas Civil engineering production sheet view (`C-101` Plan & Profile, `C-201` Sanitary
+/// Sewerage L-Section, `C-202` Manhole & Gravity Sewer Schedule) rendered live via `aecr-draw`.
 #[component]
 pub fn CivilSheetView() -> Element {
-    let state = use_context::<Signal<AppState>>();
+    let mut state = use_context::<Signal<AppState>>();
 
-    let (evaluated_sheet, rev, corridor_len_m, station_count, cut_m3, fill_m3) = {
+    let (
+        evaluated_sheet,
+        rev,
+        corridor_len_m,
+        station_count,
+        cut_m3,
+        fill_m3,
+        active_mode,
+        sewer_preset,
+    ) = {
         let app = state.read();
         let summary = crate::civil_detail::meridian_civil_site()
             .ok()
             .map(crate::civil_detail::CivilSiteReport::summary);
         (
-            app.evaluate_civil_plan_profile_sheet().ok(),
+            app.evaluate_active_civil_sheet().ok(),
             app.bus.graph().revision().get(),
             summary.as_ref().map_or(50.0, |s| s.corridor_length_m),
             summary.as_ref().map_or(0, |s| s.corridor_stations),
             summary.as_ref().map_or(0.0, |s| s.corridor_cut_m3),
             summary.as_ref().map_or(0.0, |s| s.corridor_fill_m3),
+            app.civil_sheet_mode,
+            app.sewer_code_preset,
         )
+    };
+
+    let (view_title, view_subtitle, meta_title, meta_spec) = match active_mode {
+        CivilSheetMode::PlanProfile => (
+            "Civil Plan & Profile Sheet",
+            format!(
+                "Sheet C-101 · Access Road CL-01 · {corridor_len_m:.1} m · {station_count} stations · Cut {cut_m3:.1} m³ / Fill {fill_m3:.1} m³ · Rev R{rev}"
+            ),
+            "ACCESS ROAD PLAN & PROFILE",
+            "ISO A3 Landscape · H 1:200 · V 10x · EG/PG Profile + 4-Row Data Band",
+        ),
+        CivilSheetMode::SewerLongSection => (
+            "Sanitary Sewerage L-Section",
+            format!(
+                "Sheet C-201 · Trunk Line SAN-1 (SAN-MH1 → SAN-SPS) · {} · Rev R{rev}",
+                sewer_preset.label()
+            ),
+            "SANITARY SEWERAGE L-SECTION",
+            "ISO A3 Landscape · H 1:200 · V 10x · Ground/Invert/HGL Profile + Data Band",
+        ),
+        CivilSheetMode::SewerSchedule => (
+            "Manhole & Gravity Sewer Schedule",
+            format!(
+                "Sheet C-202 · Meridian Office Sanitary Network (4 MHs · 3 Pipes · 180 PE) · {} · Rev R{rev}",
+                sewer_preset.label()
+            ),
+            "MANHOLE & GRAVITY SEWER SCHEDULE",
+            "ISO A3 Landscape · Coordinates, Inverts, Manning Hydraulics & Cover Compliance",
+        ),
     };
 
     let run_export = move |format: CivilSheetExportFormat,
                            ext: &'static str,
                            filter_label: &'static str,
                            label: &'static str| {
-        let default_name = format!("aecr_civil_c101.{ext}");
+        let stem = state.read().civil_sheet_mode.export_stem();
+        let default_name = format!("{stem}.{ext}");
         export_with_dialog(
             state,
             &default_name,
@@ -452,10 +542,8 @@ pub fn CivilSheetView() -> Element {
         div { class: "studio-view-canvas",
             div { class: "view-header-bar",
                 div { class: "view-title-block",
-                    h2 { class: "view-title", "Civil Plan & Profile Sheet" }
-                    span { class: "view-subtitle tabular-nums",
-                        "Sheet C-101 · Access Road CL-01 · {corridor_len_m:.1} m · {station_count} stations · Cut {cut_m3:.1} m³ / Fill {fill_m3:.1} m³ · Rev R{rev}"
-                    }
+                    h2 { class: "view-title", "{view_title}" }
+                    span { class: "view-subtitle tabular-nums", "{view_subtitle}" }
                 }
                 div { class: "view-actions",
                     button {
@@ -489,9 +577,33 @@ pub fn CivilSheetView() -> Element {
 
             div { class: "studio-card plan-sheet-frame",
                 div { class: "plan-sheet-meta",
-                    span { class: "pill-badge badge-accent", "C-101" }
-                    span { class: "field-value-mono", "ACCESS ROAD PLAN & PROFILE" }
-                    span { class: "field-label", "ISO A3 Landscape · H 1:200 · V 10x · EG/PG Profile + 4-Row Data Band" }
+                    span { class: "pill-badge badge-accent", "{active_mode.sheet_code()}" }
+                    span { class: "field-value-mono", "{meta_title}" }
+                    span { class: "field-label", "{meta_spec}" }
+                    div {
+                        class: "segmented-group",
+                        style: "margin-left: auto;",
+                        for mode in CivilSheetMode::ALL {
+                            {
+                                let btn_cls = if mode == active_mode {
+                                    "seg-btn seg-btn-active"
+                                } else {
+                                    "seg-btn"
+                                };
+                                rsx! {
+                                    button {
+                                        key: "civil-mode-{mode.sheet_code()}",
+                                        class: "{btn_cls}",
+                                        r#type: "button",
+                                        onclick: move |_| {
+                                            state.write().set_civil_sheet_mode(mode);
+                                        },
+                                        "{mode.label()}"
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 div { class: "plan-svg-stage",
                     if let Some(sheet) = evaluated_sheet {
@@ -2623,6 +2735,44 @@ fn rgb_hex(rgb: [u8; 3]) -> String {
 }
 
 fn render_sheet_primitive(idx: usize, prim: SheetPrimitive, sheet_height_mm: f64) -> Element {
+    render_sheet_primitive_inner(idx, prim, sheet_height_mm, true)
+}
+
+fn render_opening_thumbnail_svg(key_prefix: &str, prims: &[SheetPrimitive]) -> Element {
+    let box_mm = 36.0_f64;
+    let vector_prims: Vec<SheetPrimitive> = prims
+        .iter()
+        .filter(|p| !matches!(p, SheetPrimitive::Text { .. }))
+        .cloned()
+        .collect();
+    rsx! {
+        svg {
+            key: "{key_prefix}",
+            width: "56",
+            height: "56",
+            view_box: "0 0 36.00 36.00",
+            fill: "none",
+            style: "display: block; border: 1px solid var(--border-subtle); border-radius: 4px; background: #ffffff;",
+            rect {
+                x: "0",
+                y: "0",
+                width: "36.00",
+                height: "36.00",
+                fill: "#ffffff",
+            }
+            for (idx, prim) in vector_prims.into_iter().enumerate() {
+                {render_sheet_primitive_inner(idx, prim, box_mm, false)}
+            }
+        }
+    }
+}
+
+fn render_sheet_primitive_inner(
+    idx: usize,
+    prim: SheetPrimitive,
+    sheet_height_mm: f64,
+    clip_left_fold_tick: bool,
+) -> Element {
     let layer = prim.layer();
     let style = layer.style();
     let hex = rgb_hex(style.rgb);
@@ -2633,7 +2783,7 @@ fn render_sheet_primitive(idx: usize, prim: SheetPrimitive, sheet_height_mm: f64
     match prim {
         SheetPrimitive::Line { a, b, .. } => {
             // Suppress ISO fold tick protruding outside the left sheet margin (`x < 10 mm`).
-            if a[0] < 10.0 || b[0] < 10.0 {
+            if clip_left_fold_tick && (a[0] < 10.0 || b[0] < 10.0) {
                 return rsx! {};
             }
             let x1 = format!("{:.2}", a[0]);
@@ -5061,7 +5211,7 @@ pub fn ScheduleView() -> Element {
         }
     });
 
-    let (rev, root_hash_short, can_undo, can_redo, selected_nodes) = {
+    let (rev, root_hash_short, can_undo, can_redo, selected_nodes, schedule_mode, opening_cat) = {
         let app = state.read();
         let rev = app.bus.graph().revision().get();
         let root_hash_short: String = app
@@ -5078,6 +5228,8 @@ pub fn ScheduleView() -> Element {
             app.bus.can_undo(),
             app.bus.can_redo(),
             app.selected.clone(),
+            app.schedule_view_mode,
+            app.opening_category_filter,
         )
     };
 
@@ -5117,6 +5269,28 @@ pub fn ScheduleView() -> Element {
                     }
                 }
                 div { class: "view-actions",
+                    div { class: "segmented-group",
+                        for mode in ScheduleViewMode::ALL {
+                            {
+                                let btn_cls = if mode == schedule_mode {
+                                    "seg-btn seg-btn-active"
+                                } else {
+                                    "seg-btn"
+                                };
+                                rsx! {
+                                    button {
+                                        key: "sched-mode-{mode.label()}",
+                                        class: "{btn_cls}",
+                                        r#type: "button",
+                                        onclick: move |_| {
+                                            state.write().set_schedule_view_mode(mode);
+                                        },
+                                        "{mode.label()}"
+                                    }
+                                }
+                            }
+                        }
+                    }
                     button {
                         class: "btn",
                         disabled: !can_undo,
@@ -5155,6 +5329,8 @@ pub fn ScheduleView() -> Element {
                 }
             }
 
+            match schedule_mode {
+                ScheduleViewMode::Elements => rsx! {
             div { class: "kpi-grid kpi-grid-4",
                 div { class: "kpi-card",
                     span { class: "kpi-label", "Scheduled Elements" }
@@ -5396,6 +5572,236 @@ pub fn ScheduleView() -> Element {
                                         colspan: "8",
                                         style: "height: {slice.bottom_spacer_px:.1}px; padding: 0; border: none;",
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+                },
+                ScheduleViewMode::Openings => {
+                    let compiled = compile_project_opening_schedule(&state.read(), opening_cat).ok();
+                    let type_count = compiled.as_ref().map_or(0, |c| c.thumbnails.len());
+                    let instance_count: usize = compiled
+                        .as_ref()
+                        .map_or(0, |c| c.thumbnails.iter().map(|t| t.count).sum());
+                    let door_count: usize = compiled.as_ref().map_or(0, |c| {
+                        c.thumbnails
+                            .iter()
+                            .filter(|t| t.category == OpeningScheduleCategory::Doors)
+                            .map(|t| t.count)
+                            .sum()
+                    });
+                    let window_count: usize = compiled.as_ref().map_or(0, |c| {
+                        c.thumbnails
+                            .iter()
+                            .filter(|t| t.category == OpeningScheduleCategory::Windows)
+                            .map(|t| t.count)
+                            .sum()
+                    });
+                    let categories = [
+                        (OpeningScheduleCategory::All, "All"),
+                        (OpeningScheduleCategory::Doors, "Doors"),
+                        (OpeningScheduleCategory::Windows, "Windows"),
+                    ];
+                    rsx! {
+                        div { class: "kpi-grid kpi-grid-4",
+                            div { class: "kpi-card",
+                                span { class: "kpi-label", "Opening Types" }
+                                span { class: "kpi-value tabular-nums", "{type_count}" }
+                                span { class: "kpi-meta", "Deterministic D/W type marks" }
+                            }
+                            div { class: "kpi-card",
+                                span { class: "kpi-label", "Total Instances" }
+                                span { class: "kpi-value tabular-nums", "{instance_count}" }
+                                span { class: "kpi-meta", "Hosted envelope openings" }
+                            }
+                            div { class: "kpi-card",
+                                span { class: "kpi-label", "Door Units" }
+                                span { class: "kpi-value tabular-nums", "{door_count}" }
+                                span { class: "kpi-meta", "Single & double hinged leaves" }
+                            }
+                            div { class: "kpi-card",
+                                span { class: "kpi-label", "Window Units" }
+                                span { class: "kpi-value kpi-value-accent tabular-nums", "{window_count}" }
+                                span { class: "kpi-meta", "Glazed facade & clerestory units" }
+                            }
+                        }
+
+                        div { class: "studio-card table-card schedule-table-card",
+                            div { class: "card-header",
+                                span { class: "card-title", "Door & Window Vector Thumbnail Schedule" }
+                                div { class: "segmented-group",
+                                    for (cat, lbl) in categories {
+                                        {
+                                            let btn_cls = if cat == opening_cat {
+                                                "seg-btn seg-btn-active"
+                                            } else {
+                                                "seg-btn"
+                                            };
+                                            rsx! {
+                                                button {
+                                                    key: "op-cat-{lbl}",
+                                                    class: "{btn_cls}",
+                                                    r#type: "button",
+                                                    onclick: move |_| {
+                                                        state.write().set_opening_category_filter(cat);
+                                                    },
+                                                    "{lbl}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            div { class: "card-scroll",
+                                if let Some(sched) = compiled {
+                                    table { class: "studio-table schedule-table",
+                                        thead {
+                                            tr {
+                                                th { "Mark" }
+                                                th { "Category" }
+                                                th { class: "num-col", "W × H (mm)" }
+                                                th { class: "num-col", "Sill / Head (mm)" }
+                                                th { class: "num-col", "Qty" }
+                                                th { "Operation" }
+                                                th { "Elevation" }
+                                                th { "Plan" }
+                                                th { "Section" }
+                                            }
+                                        }
+                                        tbody {
+                                            for thumb in &sched.thumbnails {
+                                                {
+                                                    let cat_lbl = match thumb.category {
+                                                        OpeningScheduleCategory::Doors => "Door",
+                                                        OpeningScheduleCategory::Windows => "Window",
+                                                        OpeningScheduleCategory::All => "Opening",
+                                                    };
+                                                    let wh_lbl = format!(
+                                                        "{:.0} × {:.0}",
+                                                        thumb.width_m * 1000.0,
+                                                        thumb.height_m * 1000.0
+                                                    );
+                                                    let sh_lbl = format!(
+                                                        "{:.0} / {:.0}",
+                                                        thumb.sill_m * 1000.0,
+                                                        thumb.head_m * 1000.0
+                                                    );
+                                                    let elev_key = format!("op-elev-{}", thumb.type_mark);
+                                                    let plan_key = format!("op-plan-{}", thumb.type_mark);
+                                                    let sect_key = format!("op-sect-{}", thumb.type_mark);
+                                                    rsx! {
+                                                        tr { key: "op-row-{thumb.type_mark}",
+                                                            td { class: "field-value-mono", "{thumb.type_mark}" }
+                                                            td {
+                                                                span { class: "pill-badge badge-muted", "{cat_lbl}" }
+                                                            }
+                                                            td { class: "num-col tabular-nums", "{wh_lbl}" }
+                                                            td { class: "num-col tabular-nums", "{sh_lbl}" }
+                                                            td { class: "num-col tabular-nums", "{thumb.count}" }
+                                                            td { "{thumb.operation_label}" }
+                                                            td { {render_opening_thumbnail_svg(&elev_key, &thumb.elevation_prims)} }
+                                                            td { {render_opening_thumbnail_svg(&plan_key, &thumb.plan_section_prims)} }
+                                                            td { {render_opening_thumbnail_svg(&sect_key, &thumb.vertical_section_prims)} }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    div { class: "empty-hint", "No hosted door or window openings available." }
+                                }
+                            }
+                        }
+                    }
+                }
+                ScheduleViewMode::Framing => {
+                    let cut_list = compile_project_framing_cut_list(&state.read()).ok();
+                    let group_count = cut_list.as_ref().map_or(0, |c| c.lines.len());
+                    let total_net = cut_list.as_ref().map_or(0.0, |c| c.total_net_length_m);
+                    let total_gross = cut_list.as_ref().map_or(0.0, |c| c.total_gross_stock_length_m);
+                    let waste_pct = cut_list.as_ref().map_or(0.0, |c| c.overall_waste_percent);
+                    let stock_len = cut_list.as_ref().map_or(4.8, |c| c.stock_length_m);
+                    rsx! {
+                        div { class: "kpi-grid kpi-grid-4",
+                            div { class: "kpi-card",
+                                span { class: "kpi-label", "Framing Profiles" }
+                                span { class: "kpi-value tabular-nums", "{group_count}" }
+                                span { class: "kpi-meta", "Studs, plates & headers" }
+                            }
+                            div { class: "kpi-card",
+                                span { class: "kpi-label", "Net Cut Length" }
+                                span { class: "kpi-value tabular-nums", "{total_net:.1} m" }
+                                span { class: "kpi-meta", "Sum of exact framing members" }
+                            }
+                            div { class: "kpi-card",
+                                span { class: "kpi-label", "Gross Stock ({stock_len:.1} m)" }
+                                span { class: "kpi-value tabular-nums", "{total_gross:.1} m" }
+                                span { class: "kpi-meta", "FFD bin-packed stock bars" }
+                            }
+                            div { class: "kpi-card",
+                                span { class: "kpi-label", "Offcut Waste" }
+                                span { class: "kpi-value kpi-value-accent tabular-nums", "{waste_pct:.1}%" }
+                                span { class: "kpi-meta", "Optimized stock utilization" }
+                            }
+                        }
+
+                        div { class: "studio-card table-card schedule-table-card",
+                            div { class: "card-header",
+                                span { class: "card-title", "Wall Framing Stock-Bar Cut List" }
+                                button {
+                                    class: "btn btn-active",
+                                    r#type: "button",
+                                    onclick: move |_| {
+                                        export_with_dialog(
+                                            state,
+                                            "aecr_framing_cut_list.csv",
+                                            "CSV Cut List",
+                                            &["csv"],
+                                            "Framing Cut-List CSV",
+                                            "Framing Cut-List CSV",
+                                            export_framing_cut_list_csv,
+                                        );
+                                    },
+                                    "Export Cut-List CSV"
+                                }
+                            }
+                            div { class: "card-scroll",
+                                if let Some(cl) = cut_list {
+                                    table { class: "studio-table schedule-table",
+                                        thead {
+                                            tr {
+                                                th { "Profile" }
+                                                th { "Material" }
+                                                th { "Rate Code" }
+                                                th { class: "num-col", "Members" }
+                                                th { class: "num-col", "Net (m)" }
+                                                th { class: "num-col", "Stock Bars" }
+                                                th { class: "num-col", "Gross (m)" }
+                                                th { class: "num-col", "Waste (m)" }
+                                                th { class: "num-col", "Waste %" }
+                                            }
+                                        }
+                                        tbody {
+                                            for line in &cl.lines {
+                                                tr { key: "frm-{line.profile_name}-{line.rate_code}",
+                                                    td { class: "field-value-mono", "{line.profile_name}" }
+                                                    td { "{line.material}" }
+                                                    td { class: "field-value-mono", "{line.rate_code}" }
+                                                    td { class: "num-col tabular-nums", "{line.member_count}" }
+                                                    td { class: "num-col tabular-nums", "{line.net_length_m:.2}" }
+                                                    td { class: "num-col tabular-nums", "{line.stock_bars_required}" }
+                                                    td { class: "num-col tabular-nums", "{line.gross_stock_length_m:.2}" }
+                                                    td { class: "num-col tabular-nums", "{line.waste_length_m:.2}" }
+                                                    td { class: "num-col tabular-nums", "{line.waste_percent:.1}%" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    div { class: "empty-hint", "No wall framing assemblies available." }
                                 }
                             }
                         }

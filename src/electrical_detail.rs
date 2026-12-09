@@ -4,6 +4,9 @@
 
 use std::sync::OnceLock;
 
+use aecr_pig::physics::{
+    FinalCircuitSpec, PanelSchedule, PhaseAssignment, balance_panel_phases, evaluate_panel_schedule,
+};
 use electr::core::{
     Branch, BranchId, BranchKind, Bus, BusId, BusKind, Complex64, Generator, GeneratorId, Load,
     LoadId, PowerNetwork,
@@ -150,6 +153,8 @@ pub struct ElectricalSystemReport {
     pub buses: Vec<ElectricalBusTelemetry>,
     /// Reconciled switchboard & feeder schedule rows for Right Inspector display.
     pub schedule_rows: Vec<ElectricalScheduleRow>,
+    /// Evaluated IEC 60364 final-circuit panel schedule & L1/L2/L3 phase balance for `DB-L02`.
+    pub db_l02_panel_schedule: PanelSchedule,
     /// `true` when worst-case LV voltage drop satisfies IEC 60364 (`<= 3.0%`).
     pub voltage_drop_compliant: bool,
     /// `true` when `MSB-01` & `DB-L03` fault levels sit within switchgear breaking ratings.
@@ -474,6 +479,8 @@ pub fn build_meridian_electrical_system() -> Result<ElectricalSystemReport, AppE
         msb_tel.ik3_ka <= MSB_BREAKING_CAPACITY_KA && db_l03_tel.ik3_ka <= DB_BREAKING_CAPACITY_KA;
     let code_compliant = power_flow.converged && voltage_drop_compliant && fault_breaking_compliant;
 
+    let db_l02_panel_schedule = build_db_l02_panel_schedule(db_l02_tel.v_drop_pct)?;
+
     let schedule_rows = vec![
         ElectricalScheduleRow {
             tag: "TX-01",
@@ -570,10 +577,160 @@ pub fn build_meridian_electrical_system() -> Result<ElectricalSystemReport, AppE
         lighting_v_drop_pct: lighting_cable.v_drop_pct,
         buses,
         schedule_rows,
+        db_l02_panel_schedule,
         voltage_drop_compliant,
         fault_breaking_compliant,
         code_compliant,
     })
+}
+
+/// Builds and evaluates the 7-way `DB-L02` final-circuit panel schedule with greedy LPT
+/// three-phase balancing (`balance_panel_phases`) and cumulative IEC 60364 voltage-drop checks.
+fn build_db_l02_panel_schedule(feeder_v_drop_pct: f64) -> Result<PanelSchedule, AppError> {
+    let mut circuits = vec![
+        FinalCircuitSpec {
+            circuit_id: "C1".to_owned(),
+            description: "L02 South Bay LED Lighting".to_owned(),
+            phase: PhaseAssignment::L1,
+            load_va: 2_400.0,
+            power_factor: DESIGN_POWER_FACTOR,
+            demand_factor: 1.0,
+            length_m: 22.0,
+            cable_spec: None,
+            cable_code: Some("CU-XLPE-2.5".to_owned()),
+            n_parallel: 1,
+            installation: InstallationMethod::CableTray,
+            k_temp: 1.0,
+            k_group: 0.85,
+            max_v_drop_pct: 3.0,
+            breaker_rating_a: Some(16.0),
+            i_sc_a: None,
+            t_clear_s: None,
+        },
+        FinalCircuitSpec {
+            circuit_id: "C2".to_owned(),
+            description: "L02 North Bay LED Lighting".to_owned(),
+            phase: PhaseAssignment::L1,
+            load_va: 2_200.0,
+            power_factor: DESIGN_POWER_FACTOR,
+            demand_factor: 1.0,
+            length_m: 20.0,
+            cable_spec: None,
+            cable_code: Some("CU-XLPE-2.5".to_owned()),
+            n_parallel: 1,
+            installation: InstallationMethod::CableTray,
+            k_temp: 1.0,
+            k_group: 0.85,
+            max_v_drop_pct: 3.0,
+            breaker_rating_a: Some(16.0),
+            i_sc_a: None,
+            t_clear_s: None,
+        },
+        FinalCircuitSpec {
+            circuit_id: "C3".to_owned(),
+            description: "L02 East Workstation Sockets".to_owned(),
+            phase: PhaseAssignment::L1,
+            load_va: 3_800.0,
+            power_factor: DESIGN_POWER_FACTOR,
+            demand_factor: DIVERSITY_FACTOR,
+            length_m: 24.0,
+            cable_spec: None,
+            cable_code: Some("CU-XLPE-4".to_owned()),
+            n_parallel: 1,
+            installation: InstallationMethod::CableTray,
+            k_temp: 1.0,
+            k_group: 0.85,
+            max_v_drop_pct: 3.0,
+            breaker_rating_a: Some(20.0),
+            i_sc_a: None,
+            t_clear_s: None,
+        },
+        FinalCircuitSpec {
+            circuit_id: "C4".to_owned(),
+            description: "L02 West Workstation Sockets".to_owned(),
+            phase: PhaseAssignment::L1,
+            load_va: 3_600.0,
+            power_factor: DESIGN_POWER_FACTOR,
+            demand_factor: DIVERSITY_FACTOR,
+            length_m: 22.0,
+            cable_spec: None,
+            cable_code: Some("CU-XLPE-4".to_owned()),
+            n_parallel: 1,
+            installation: InstallationMethod::CableTray,
+            k_temp: 1.0,
+            k_group: 0.85,
+            max_v_drop_pct: 3.0,
+            breaker_rating_a: Some(20.0),
+            i_sc_a: None,
+            t_clear_s: None,
+        },
+        FinalCircuitSpec {
+            circuit_id: "C5".to_owned(),
+            description: "L02 Pantry & Small Power".to_owned(),
+            phase: PhaseAssignment::L1,
+            load_va: 3_400.0,
+            power_factor: DESIGN_POWER_FACTOR,
+            demand_factor: DIVERSITY_FACTOR,
+            length_m: 18.0,
+            cable_spec: None,
+            cable_code: Some("CU-XLPE-4".to_owned()),
+            n_parallel: 1,
+            installation: InstallationMethod::CableTray,
+            k_temp: 1.0,
+            k_group: 0.85,
+            max_v_drop_pct: 3.0,
+            breaker_rating_a: Some(20.0),
+            i_sc_a: None,
+            t_clear_s: None,
+        },
+        FinalCircuitSpec {
+            circuit_id: "C6".to_owned(),
+            description: "L02 FCU / HVAC Fan Coils (3P)".to_owned(),
+            phase: PhaseAssignment::ThreePhase,
+            load_va: 18_000.0,
+            power_factor: DESIGN_POWER_FACTOR,
+            demand_factor: DIVERSITY_FACTOR,
+            length_m: 20.0,
+            cable_spec: None,
+            cable_code: Some("CU-XLPE-10".to_owned()),
+            n_parallel: 1,
+            installation: InstallationMethod::CableTray,
+            k_temp: 1.0,
+            k_group: 0.85,
+            max_v_drop_pct: 3.0,
+            breaker_rating_a: Some(32.0),
+            i_sc_a: None,
+            t_clear_s: None,
+        },
+        FinalCircuitSpec {
+            circuit_id: "C7".to_owned(),
+            description: "L02 Core & Corridor Power".to_owned(),
+            phase: PhaseAssignment::L1,
+            load_va: 2_100.0,
+            power_factor: DESIGN_POWER_FACTOR,
+            demand_factor: 1.0,
+            length_m: 16.0,
+            cable_spec: None,
+            cable_code: Some("CU-XLPE-2.5".to_owned()),
+            n_parallel: 1,
+            installation: InstallationMethod::CableTray,
+            k_temp: 1.0,
+            k_group: 0.85,
+            max_v_drop_pct: 3.0,
+            breaker_rating_a: Some(16.0),
+            i_sc_a: None,
+            t_clear_s: None,
+        },
+    ];
+
+    let _ = balance_panel_phases(&mut circuits);
+    Ok(evaluate_panel_schedule(
+        "DB-L02",
+        LV_BASE_KV * 1_000.0,
+        feeder_v_drop_pct,
+        5.0,
+        &circuits,
+    )?)
 }
 
 /// Generates clash-free 3D electrical equipment (`TX-01`, `MSB-01`, `BB-01`, `DB-L01..L03`),
@@ -858,6 +1015,20 @@ mod tests {
         assert!(report.sld_svg.contains("<svg"));
         assert!(report.sld_svg.contains("MSB-01"));
         assert!(report.sld_svg.contains("DB-L03"));
+        Ok(())
+    }
+
+    #[test]
+    fn db_l02_panel_schedule_balances_phases_and_passes_iec_checks() -> Result<(), AppError> {
+        let report = build_meridian_electrical_system()?;
+        let panel = &report.db_l02_panel_schedule;
+        assert_eq!(panel.panel_name, "DB-L02");
+        assert_eq!(panel.rows.len(), 7);
+        assert!(panel.passed);
+        assert!(panel.diagnostics.is_empty());
+        assert!(panel.phase_balance.imbalance_pct < 5.0);
+        assert!(panel.max_observed_cumulative_v_drop_pct <= panel.max_cumulative_v_drop_pct);
+        assert!(panel.to_csv().contains("DB-L02,C1,"));
         Ok(())
     }
 

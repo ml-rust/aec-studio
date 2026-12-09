@@ -19,6 +19,7 @@ use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 pub fn BottomDrawer() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let show_panel_schedule = use_signal(|| false);
 
     let (
         active_tab,
@@ -303,7 +304,9 @@ pub fn BottomDrawer() -> Element {
                             }
                         }
                     },
-                    BottomDrawerTab::ElectricalSld => render_electrical_sld_drawer(theme),
+                    BottomDrawerTab::ElectricalSld => {
+                        render_electrical_sld_drawer(theme, show_panel_schedule)
+                    }
                     BottomDrawerTab::Clashes => rsx! {
                         div { class: "drawer-table-wrap",
                             table { class: "studio-table",
@@ -409,12 +412,16 @@ pub fn BottomDrawer() -> Element {
     }
 }
 
-fn render_electrical_sld_drawer(theme: ThemeMode) -> Element {
+fn render_electrical_sld_drawer(
+    theme: ThemeMode,
+    mut show_panel_schedule: Signal<bool>,
+) -> Element {
     let Ok(elec) = meridian_electrical_system() else {
         return rsx! {
             div { class: "empty-hint", "IEC 60617 Single-Line Diagram unavailable." }
         };
     };
+    let panel_mode = *show_panel_schedule.read();
 
     let (line_col, bus_col, xfmr_col, busbar_col, breaker_fill, breaker_stroke, load_col, panel_bg) =
         match theme {
@@ -493,19 +500,99 @@ fn render_electrical_sld_drawer(theme: ThemeMode) -> Element {
         ThemeMode::Light => "#b45309",
     };
 
+    let panel = &elec.db_l02_panel_schedule;
+    let pb = &panel.phase_balance;
+    let panel_toggle_cls = if panel_mode {
+        "pill-badge badge-accent"
+    } else {
+        "pill-badge badge-muted"
+    };
+    let panel_imbalance_badge = format!(
+        "L1 {:.1}A · L2 {:.1}A · L3 {:.1}A · Imb {:.1}%",
+        pb.l1_current_a, pb.l2_current_a, pb.l3_current_a, pb.imbalance_pct
+    );
+
     rsx! {
         div { class: "drawer-fea-chart-card drawer-sld-card",
             div { class: "drawer-chart-header",
                 span { class: "field-value-mono",
-                    "IEC 60617 SLD · Meridian Office (11 kV / 415 V · 50 Hz)"
+                    if panel_mode {
+                        "DB-L02 Panel Schedule · 415 V / 240 V IEC 60364 Final Circuits"
+                    } else {
+                        "IEC 60617 SLD · Meridian Office (11 kV / 415 V · 50 Hz)"
+                    }
                 }
                 div { class: "drawer-chart-badges",
-                    span { class: "pill-badge badge-accent", "NR FLOW CONV" }
-                    span { class: "pill-badge badge-success tabular-nums sld-badge", "{vdrop_badge}" }
-                    span { class: "pill-badge badge-success tabular-nums sld-badge", "{fault_badge}" }
+                    if panel_mode {
+                        span { class: "pill-badge badge-success tabular-nums sld-badge", "{panel_imbalance_badge}" }
+                    } else {
+                        span { class: "pill-badge badge-accent", "NR FLOW CONV" }
+                        span { class: "pill-badge badge-success tabular-nums sld-badge", "{vdrop_badge}" }
+                        span { class: "pill-badge badge-success tabular-nums sld-badge", "{fault_badge}" }
+                    }
+                    button {
+                        class: "{panel_toggle_cls}",
+                        r#type: "button",
+                        onclick: move |_| {
+                            let cur = *show_panel_schedule.read();
+                            show_panel_schedule.set(!cur);
+                        },
+                        if panel_mode { "SLD View" } else { "Panel Schedule" }
+                    }
                 }
             }
 
+            if panel_mode {
+                div { class: "drawer-table-wrap",
+                    table { class: "studio-table",
+                        thead {
+                            tr {
+                                th { "Way" }
+                                th { "Circuit Description" }
+                                th { "Phase" }
+                                th { class: "num-col", "Demand (kVA)" }
+                                th { class: "num-col", "I_B (A)" }
+                                th { class: "num-col", "Breaker" }
+                                th { "Cable" }
+                                th { class: "num-col", "Cum ΔV%" }
+                                th { "Status" }
+                            }
+                        }
+                        tbody {
+                            for row in &panel.rows {
+                                {
+                                    let brk = row
+                                        .breaker_rating_a
+                                        .map_or_else(|| "—".to_owned(), |v| format!("{v:.0} A"));
+                                    let status_cls = if row.passed {
+                                        "pill-badge badge-success"
+                                    } else {
+                                        "pill-badge badge-danger"
+                                    };
+                                    let status_lbl = if row.passed { "PASS" } else { "FAIL" };
+                                    rsx! {
+                                        tr { key: "drawer-ps-{row.circuit_id}",
+                                            td { class: "field-value-mono", "{row.circuit_id}" }
+                                            td { "{row.description}" }
+                                            td {
+                                                span { class: "pill-badge badge-accent", "{row.phase.as_str()}" }
+                                            }
+                                            td { class: "num-col tabular-nums", "{row.demand_va * 1.0e-3:.2}" }
+                                            td { class: "num-col tabular-nums", "{row.design_current_a:.1}" }
+                                            td { class: "num-col tabular-nums", "{brk}" }
+                                            td { class: "field-value-mono", "{row.cable_code}" }
+                                            td { class: "num-col tabular-nums", "{row.cumulative_v_drop_pct:.2}%" }
+                                            td {
+                                                span { class: "{status_cls}", "{status_lbl}" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
             div { class: "drawer-sld-wrap",
                 svg {
                     class: "drawer-sld-svg",
@@ -742,6 +829,7 @@ fn render_electrical_sld_drawer(theme: ThemeMode) -> Element {
                         }
                     }
                 }
+            }
             }
         }
     }

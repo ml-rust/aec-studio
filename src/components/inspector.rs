@@ -1404,6 +1404,77 @@ fn render_electrical_telemetry_panel() -> Element {
                 }
             }
         }
+        {
+            let panel = &elec.db_l02_panel_schedule;
+            let pb = &panel.phase_balance;
+            let panel_badge_cls = if panel.passed {
+                "pill-badge badge-success"
+            } else {
+                "pill-badge badge-danger"
+            };
+            let panel_badge_lbl = if panel.passed { "BALANCED PASS" } else { "CHECK FAIL" };
+            let phase_amps_lbl = format!(
+                "L1 {:.1} A · L2 {:.1} A · L3 {:.1} A",
+                pb.l1_current_a, pb.l2_current_a, pb.l3_current_a
+            );
+            let imbalance_lbl = format!(
+                "{:.1}% · Max Cum ΔV {:.2}% / {:.1}%",
+                pb.imbalance_pct,
+                panel.max_observed_cumulative_v_drop_pct,
+                panel.max_cumulative_v_drop_pct
+            );
+            let demand_kva_lbl = format!(
+                "{:.1} kVA ({} ways)",
+                panel.total_demand_va * 1.0e-3,
+                panel.rows.len()
+            );
+            rsx! {
+                div { class: "section-subtitle elec-section-subtitle",
+                    "DB-L02 Panel Schedule & Phase Balance"
+                }
+                div { class: "rebar-schedule-card elec-schedule-card",
+                    div { class: "rebar-mark-top",
+                        span { class: "field-value-mono tabular-nums", "{demand_kva_lbl}" }
+                        span { class: "{panel_badge_cls}", "{panel_badge_lbl}" }
+                    }
+                    div { class: "form-grid form-grid-ec2 form-grid-elec",
+                        span { class: "field-label", "Phase Load" }
+                        span { class: "field-value-mono tabular-nums", "{phase_amps_lbl}" }
+                        span { class: "field-label", "Imbalance" }
+                        span { class: "field-value-mono tabular-nums", "{imbalance_lbl}" }
+                    }
+                    div { class: "rebar-marks-list",
+                        for row in &panel.rows {
+                            {
+                                let breaker_txt = row
+                                    .breaker_rating_a
+                                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.0}A"));
+                                let sub_txt = format!(
+                                    "{} · {:.1} A · {} · {} · ΔV {:.2}%",
+                                    row.description,
+                                    row.design_current_a,
+                                    breaker_txt,
+                                    row.cable_code,
+                                    row.cumulative_v_drop_pct
+                                );
+                                rsx! {
+                                    div { key: "db-l02-{row.circuit_id}", class: "rebar-mark-row",
+                                        div { class: "rebar-mark-top",
+                                            div { class: "rebar-mark-id",
+                                                span { class: "pill-badge badge-muted tabular-nums", "{row.circuit_id}" }
+                                                span { class: "pill-badge badge-accent tabular-nums", "{row.phase.as_str()}" }
+                                                span { class: "field-value-mono tabular-nums", "{row.demand_va * 1.0e-3:.2} kVA" }
+                                            }
+                                        }
+                                        div { class: "rebar-mark-sub tabular-nums", "{sub_txt}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
