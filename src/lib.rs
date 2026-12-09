@@ -49,8 +49,9 @@ pub use automation::{
 pub use cde::{CdeSession, PromotionDecision};
 pub use command_bar::{ParsedCommand, execute_command_line, parse_command_line};
 pub use components::{
-    AssistantDrawer, DetachedAssistantProps, DetachedAssistantRoot, RootApp, StudioRoot,
-    StudioRootProps,
+    AssistantDrawer, DetachedAssistantProps, DetachedAssistantRoot, DetachedPlanProps,
+    DetachedPlanRoot, DetachedScheduleProps, DetachedScheduleRoot, DetachedWindowMode, RootApp,
+    StudioRoot, StudioRootProps, detach_studio_window,
 };
 pub use dxf_underlay::{DxfUnderlay, DxfUnderlaySegment, DxfUnits};
 pub use error::AppError;
@@ -82,9 +83,10 @@ pub use shortcuts::{
     resolve_two_letter_chord_step,
 };
 pub use state::{
-    AppState, AppearanceProfile, AppearanceRule, CameraSignalState, DockTab, DraftRecoveryBanner,
-    MeasureResult, MeasureState, NavigationMode, PointCloudDeviationVm, SelectionSignalState,
-    StudioView, ThemeMode, WorkspaceRole,
+    AppState, AppearanceProfile, AppearanceRule, CameraSignalState, CurtainWallEditAction, DockTab,
+    DraftRecoveryBanner, FamilyStudioState, FormulaMatrixRow, MeasureResult, MeasureState,
+    NavigationMode, PointCloudDeviationVm, SelectionSignalState, StudioView, ThemeMode,
+    WorkspaceRole,
 };
 pub use sync_http::{
     sync_health, sync_remote_borrow, sync_remote_pull, sync_remote_push, sync_remote_push_as,

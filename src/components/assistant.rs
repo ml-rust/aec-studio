@@ -26,7 +26,8 @@ use crate::assistant_state::{
 };
 use crate::automation::sync_automation_snapshots;
 use crate::components::markdown::render_markdown_blocks;
-use crate::state::AppState;
+use crate::components::model_views::{PlanSheet2DView, ScheduleView};
+use crate::state::{AppState, StudioView};
 use crate::viewport_bridge::{SharedViewportBridge, new_shared_bridge, sync_bridge};
 
 const TOKENS_CSS: &str = include_str!("../../assets/tokens.css");
@@ -227,6 +228,163 @@ pub fn AssistantDrawer(#[props(default = false)] docked: bool) -> Element {
 
     rsx! {
         AssistantSurface { mode: AssistantSurfaceMode::Floating }
+    }
+}
+
+/// Secondary native window target spawned over loopback AXP without duplicating 3D GPU VRAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DetachedWindowMode {
+    /// Detached AI Assistant window (`--assistant-window`).
+    Assistant,
+    /// Detached 2D Architectural Plan Sheet window (`--plan-window`).
+    Plan,
+    /// Detached Live Element Schedule window (`--schedule-window`).
+    Schedule,
+}
+
+impl DetachedWindowMode {
+    /// CLI launch flag passed to the secondary `aec-studio` process.
+    #[must_use]
+    pub const fn cli_flag(self) -> &'static str {
+        match self {
+            Self::Assistant => "--assistant-window",
+            Self::Plan => "--plan-window",
+            Self::Schedule => "--schedule-window",
+        }
+    }
+
+    /// Human-readable status label for this detached window kind.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Assistant => "AI Assistant",
+            Self::Plan => "2D Plan Sheet",
+            Self::Schedule => "Element Schedule",
+        }
+    }
+}
+
+/// Props for [`DetachedPlanRoot`] launched via `aec-studio --plan-window`.
+#[derive(Props, Clone, PartialEq, Eq)]
+pub struct DetachedPlanProps {
+    /// Optional loopback AXP endpoint URL (`http://127.0.0.1:<port>`).
+    pub endpoint: Option<String>,
+}
+
+/// Standalone native OS window root for a detached 2D Plan Sheet (`AEC Studio — 2D Plan Sheet`).
+#[component]
+pub fn DetachedPlanRoot(props: DetachedPlanProps) -> Element {
+    let endpoint_label = props
+        .endpoint
+        .clone()
+        .unwrap_or_else(|| "standalone".to_owned());
+    let app_init = use_hook(|| {
+        AppState::with_rich_demo_scene()
+            .map(|mut s| {
+                s.set_studio_view(StudioView::PlanSheet2D);
+                s.status_message = format!("Detached 2D Plan Sheet ({endpoint_label})");
+                s
+            })
+            .map_err(|e| e.to_string())
+    });
+    let initial_app = match app_init {
+        Ok(s) => s,
+        Err(err) => {
+            return rsx! {
+                style { "{TOKENS_CSS}" }
+                style { "{LAYOUT_CSS}" }
+                style { "{THEME_CSS}" }
+                if let Some(ref css) = crate::fonts::font_override_css() {
+                    style { "{css}" }
+                }
+                div { class: "assistant-detached-shell", "data-theme": "dark",
+                    div { class: "empty-hint", "Failed to initialize Plan window: {err}" }
+                }
+            };
+        }
+    };
+
+    let app_state = use_context_provider(|| Signal::new(initial_app));
+    let _bridge: CopyValue<SharedViewportBridge> = use_context_provider(|| {
+        let snapshot = app_state.peek();
+        CopyValue::new(new_shared_bridge(&snapshot))
+    });
+    let theme_attr = app_state.read().theme.as_attr();
+
+    rsx! {
+        style { "{TOKENS_CSS}" }
+        style { "{LAYOUT_CSS}" }
+        style { "{THEME_CSS}" }
+        if let Some(ref css) = crate::fonts::font_override_css() {
+            style { "{css}" }
+        }
+        div {
+            class: "assistant-detached-shell",
+            "data-theme": "{theme_attr}",
+            PlanSheet2DView {}
+        }
+    }
+}
+
+/// Props for [`DetachedScheduleRoot`] launched via `aec-studio --schedule-window`.
+#[derive(Props, Clone, PartialEq, Eq)]
+pub struct DetachedScheduleProps {
+    /// Optional loopback AXP endpoint URL (`http://127.0.0.1:<port>`).
+    pub endpoint: Option<String>,
+}
+
+/// Standalone native OS window root for a detached Schedule (`AEC Studio — Element Schedule`).
+#[component]
+pub fn DetachedScheduleRoot(props: DetachedScheduleProps) -> Element {
+    let endpoint_label = props
+        .endpoint
+        .clone()
+        .unwrap_or_else(|| "standalone".to_owned());
+    let app_init = use_hook(|| {
+        AppState::with_rich_demo_scene()
+            .map(|mut s| {
+                s.set_studio_view(StudioView::Schedule);
+                s.status_message = format!("Detached Element Schedule ({endpoint_label})");
+                s
+            })
+            .map_err(|e| e.to_string())
+    });
+    let initial_app = match app_init {
+        Ok(s) => s,
+        Err(err) => {
+            return rsx! {
+                style { "{TOKENS_CSS}" }
+                style { "{LAYOUT_CSS}" }
+                style { "{THEME_CSS}" }
+                if let Some(ref css) = crate::fonts::font_override_css() {
+                    style { "{css}" }
+                }
+                div { class: "assistant-detached-shell", "data-theme": "dark",
+                    div { class: "empty-hint", "Failed to initialize Schedule window: {err}" }
+                }
+            };
+        }
+    };
+
+    let app_state = use_context_provider(|| Signal::new(initial_app));
+    let _bridge: CopyValue<SharedViewportBridge> = use_context_provider(|| {
+        let snapshot = app_state.peek();
+        CopyValue::new(new_shared_bridge(&snapshot))
+    });
+    let theme_attr = app_state.read().theme.as_attr();
+
+    rsx! {
+        style { "{TOKENS_CSS}" }
+        style { "{LAYOUT_CSS}" }
+        style { "{THEME_CSS}" }
+        if let Some(ref css) = crate::fonts::font_override_css() {
+            style { "{css}" }
+        }
+        div {
+            class: "assistant-detached-shell",
+            "data-theme": "{theme_attr}",
+            ScheduleView {}
+        }
     }
 }
 
@@ -2315,9 +2473,16 @@ fn detach_server_slot() -> &'static tokio::sync::Mutex<Option<LoopbackServerHand
     DETACH_HANDLE.get_or_init(|| tokio::sync::Mutex::new(None))
 }
 
-fn detach_assistant_window(
+fn detach_assistant_window(app_state: Signal<AppState>, assistant: Signal<AssistantUiState>) {
+    detach_studio_window(DetachedWindowMode::Assistant, app_state, Some(assistant));
+}
+
+/// Spawns a secondary native OS window (`Assistant`, `Plan`, or `Schedule`) connected over
+/// loopback `aecr_axp::serve_loopback_axp` without duplicating 3D `wgpu::Device` VRAM.
+pub fn detach_studio_window(
+    mode: DetachedWindowMode,
     mut app_state: Signal<AppState>,
-    mut assistant: Signal<AssistantUiState>,
+    assistant: Option<Signal<AssistantUiState>>,
 ) {
     let (engine, workspace_root) = {
         let app = app_state.read();
@@ -2362,20 +2527,24 @@ fn detach_assistant_window(
                     }
                 };
                 match std::process::Command::new(exe)
-                    .arg("--assistant-window")
+                    .arg(mode.cli_flag())
                     .arg("--endpoint")
                     .arg(&endpoint)
                     .env("AECR_ASSISTANT_TOKEN", token)
                     .spawn()
                 {
                     Ok(_child) => {
-                        let mut ui = assistant.write();
-                        ui.open = false;
-                        ui.detached = true;
-                        ui.detached_endpoint = Some(endpoint);
                         app_state.write().status_message =
-                            "AI Assistant detached to native window".to_owned();
-                        sync_automation_snapshots(&app_state.read(), &ui, None);
+                            format!("{} detached to native window", mode.label());
+                        if mode == DetachedWindowMode::Assistant
+                            && let Some(mut assistant_sig) = assistant
+                        {
+                            let mut ui = assistant_sig.write();
+                            ui.open = false;
+                            ui.detached = true;
+                            ui.detached_endpoint = Some(endpoint);
+                            sync_automation_snapshots(&app_state.read(), &ui, None);
+                        }
                     }
                     Err(err) => {
                         app_state.write().status_message = format!("Detach spawn failed: {err}");

@@ -28,38 +28,76 @@ fn DetachedAssistantApp() -> Element {
     }
 }
 
+#[component]
+fn DetachedPlanApp() -> Element {
+    let endpoint = DETACHED_ENDPOINT.get().cloned().flatten();
+    rsx! {
+        aec_studio::DetachedPlanRoot { endpoint }
+    }
+}
+
+#[component]
+fn DetachedScheduleApp() -> Element {
+    let endpoint = DETACHED_ENDPOINT.get().cloned().flatten();
+    rsx! {
+        aec_studio::DetachedScheduleRoot { endpoint }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowMode {
+    Main,
+    Assistant,
+    Plan,
+    Schedule,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct LaunchArgs {
-    assistant_window: bool,
+    mode: WindowMode,
     endpoint: Option<String>,
     automation: bool,
 }
 
-fn parse_launch_args() -> LaunchArgs {
-    let mut args = std::env::args().skip(1);
-    let mut assistant_window = false;
+fn parse_launch_args_from<I, S>(iter: I) -> LaunchArgs
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut args = iter.into_iter();
+    let mut mode = WindowMode::Main;
     let mut endpoint = None;
     let mut automation = false;
     while let Some(arg) = args.next() {
+        let arg = arg.as_ref();
         if arg == "--assistant-window" {
-            assistant_window = true;
+            mode = WindowMode::Assistant;
+        } else if arg == "--plan-window" {
+            mode = WindowMode::Plan;
+        } else if arg == "--schedule-window" {
+            mode = WindowMode::Schedule;
         } else if arg == "--automation" {
             automation = true;
         } else if arg == "--endpoint" {
-            endpoint = args.next();
+            endpoint = args.next().map(|v| v.as_ref().to_owned());
         } else if let Some(val) = arg.strip_prefix("--endpoint=") {
             endpoint = Some(val.to_owned());
         }
     }
     LaunchArgs {
-        assistant_window,
+        mode,
         endpoint,
         automation,
     }
 }
 
+fn parse_launch_args() -> LaunchArgs {
+    parse_launch_args_from(std::env::args().skip(1))
+}
+
 fn main() {
     let launch_args = parse_launch_args();
-    if !launch_args.assistant_window {
+    if launch_args.mode == WindowMode::Main {
         match aec_studio::prepare_startup_sentinel() {
             Ok(aec_studio::SentinelAction::Continue(_)) => {}
             Ok(aec_studio::SentinelAction::ReexecWithBackend {
@@ -94,18 +132,47 @@ fn main() {
         }
     }
 
-    if launch_args.assistant_window {
-        let _ = DETACHED_ENDPOINT.set(launch_args.endpoint);
-        let window_attrs = WindowAttributes::default()
-            .with_title("AEC Studio — AI Assistant")
-            .with_surface_size(LogicalSize::new(440.0, 720.0))
-            .with_resizable(true)
-            .with_decorations(true);
-        let config = Config::new()
-            .with_window_attributes(window_attrs)
-            .with_font_ctx(aec_studio::build_bundled_font_context());
-        launch_cfg(DetachedAssistantApp, Vec::new(), vec![Box::new(config)]);
-        return;
+    match launch_args.mode {
+        WindowMode::Assistant => {
+            let _ = DETACHED_ENDPOINT.set(launch_args.endpoint);
+            let window_attrs = WindowAttributes::default()
+                .with_title("AEC Studio — AI Assistant")
+                .with_surface_size(LogicalSize::new(440.0, 720.0))
+                .with_resizable(true)
+                .with_decorations(true);
+            let config = Config::new()
+                .with_window_attributes(window_attrs)
+                .with_font_ctx(aec_studio::build_bundled_font_context());
+            launch_cfg(DetachedAssistantApp, Vec::new(), vec![Box::new(config)]);
+            return;
+        }
+        WindowMode::Plan => {
+            let _ = DETACHED_ENDPOINT.set(launch_args.endpoint);
+            let window_attrs = WindowAttributes::default()
+                .with_title("AEC Studio — 2D Plan Sheet")
+                .with_surface_size(LogicalSize::new(1120.0, 780.0))
+                .with_resizable(true)
+                .with_decorations(true);
+            let config = Config::new()
+                .with_window_attributes(window_attrs)
+                .with_font_ctx(aec_studio::build_bundled_font_context());
+            launch_cfg(DetachedPlanApp, Vec::new(), vec![Box::new(config)]);
+            return;
+        }
+        WindowMode::Schedule => {
+            let _ = DETACHED_ENDPOINT.set(launch_args.endpoint);
+            let window_attrs = WindowAttributes::default()
+                .with_title("AEC Studio — Element Schedule")
+                .with_surface_size(LogicalSize::new(1080.0, 720.0))
+                .with_resizable(true)
+                .with_decorations(true);
+            let config = Config::new()
+                .with_window_attributes(window_attrs)
+                .with_font_ctx(aec_studio::build_bundled_font_context());
+            launch_cfg(DetachedScheduleApp, Vec::new(), vec![Box::new(config)]);
+            return;
+        }
+        WindowMode::Main => {}
     }
 
     let _automation_guard = if launch_args.automation || aec_studio::is_automation_enabled() {
@@ -136,4 +203,31 @@ fn main() {
         .with_window_attributes(window_attrs)
         .with_font_ctx(aec_studio::build_bundled_font_context());
     launch_cfg(InteractiveLaunchApp, Vec::new(), vec![Box::new(config)]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WindowMode, parse_launch_args_from};
+
+    #[test]
+    fn parse_launch_args_handles_plan_and_schedule_detached_windows() {
+        let plan = parse_launch_args_from(["--plan-window", "--endpoint", "http://127.0.0.1:4123"]);
+        assert_eq!(plan.mode, WindowMode::Plan);
+        assert_eq!(plan.endpoint.as_deref(), Some("http://127.0.0.1:4123"));
+        assert!(!plan.automation);
+
+        let schedule =
+            parse_launch_args_from(["--schedule-window", "--endpoint", "http://127.0.0.1:4123"]);
+        assert_eq!(schedule.mode, WindowMode::Schedule);
+        assert_eq!(schedule.endpoint.as_deref(), Some("http://127.0.0.1:4123"));
+
+        let assistant =
+            parse_launch_args_from(["--assistant-window", "--endpoint=http://127.0.0.1:4124"]);
+        assert_eq!(assistant.mode, WindowMode::Assistant);
+        assert_eq!(assistant.endpoint.as_deref(), Some("http://127.0.0.1:4124"));
+
+        let main = parse_launch_args_from(["--automation"]);
+        assert_eq!(main.mode, WindowMode::Main);
+        assert!(main.automation);
+    }
 }

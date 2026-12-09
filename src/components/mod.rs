@@ -16,5 +16,9 @@ mod status_bar;
 mod toolstrip;
 mod viewport;
 
-pub use assistant::{AssistantDrawer, DetachedAssistantProps, DetachedAssistantRoot};
+pub use assistant::{
+    AssistantDrawer, DetachedAssistantProps, DetachedAssistantRoot, DetachedPlanProps,
+    DetachedPlanRoot, DetachedScheduleProps, DetachedScheduleRoot, DetachedWindowMode,
+    detach_studio_window,
+};
 pub use root::{RootApp, StudioRoot, StudioRootProps};
