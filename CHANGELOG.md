@@ -7,6 +7,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-09
+
+### Added
+
+- `ids-audit`: add buildingSMART IDS 1.0 visual audit runner in `CodeAuditView` (`Physics & Code | IDS 1.0` switcher, `Load .ids` dialog, OS `.ids` drag-and-drop, per-spec KPI cards, and one-click `VisibilityMode::AllowList` 3D isolation of failing PIG nodes).
+- `timeliner`: add 4D/5D Earned Value Management strip (`SPI`, `CPI`, `EV`, `EAC`) and deterministic seeded PERT Monte Carlo schedule risk (`P50`/`P80`/`P95`, `Run MC`, `[S-Curve | Tornado]` switcher) backed by `aecr::timeliner`.
+- `schedules`: add inline conditional formatting badges (`HEAVY`, `SLENDER`, `LONG SPAN`), `Format Rules` toggle, 10-sheet official COBie 2.4 `.xlsx` handover export (`COBie .xlsx`), and multi-page Unicode Geist PDF binder export (`PDF Binder`) with `/Outlines` bookmarks.
+
+### Changed
+
+- `deps`: upgrade workspace engine dependencies to `aecr 0.23` and add direct `ifcr 0.6` dependency.
+
 ## [0.22.0] - 2026-12-09
 
 ### Added
