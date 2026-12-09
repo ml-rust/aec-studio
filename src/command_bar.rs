@@ -20,7 +20,7 @@ use crate::io::{
     export_sheet_file, export_sld_svg_file, import_ifc_file, open_project_store,
     publish_plan_sheet_set, save_project_store,
 };
-use crate::state::{AppState, WorkspaceRole};
+use crate::state::{AppState, CurtainWallEditAction, StudioView, WorkspaceRole};
 
 const DEFAULT_WALL_THICKNESS_M: f64 = 0.2;
 const DEFAULT_SNAP_TOLERANCE_M: f64 = 5.0;
@@ -40,7 +40,8 @@ save <path> | open <path> | export-ifc <path> | export-ifc-rebar <path> | import
 export-svg <path> | export-pdf <path> | export-dxf <path> | export-boq <path> | \
 export-xlsx <path> | export-dossier <path> | export-bbs <path> | export-saf <path> | \
 export-sld <path> | clash-run | export-bcf <path> | \
-crs <epsg> [survey_x,y,z] [true_north_deg] | cloud-deviation | scan-to-bim";
+crs <epsg> [survey_x,y,z] [true_north_deg] | cloud-deviation | scan-to-bim | \
+family-studio | grade-pad <w> <l> | skylight <w> <l> | curtain-split <col> <ratio>";
 
 /// Parsed workbench command emitted by [`parse_command_line`].
 #[derive(Debug, Clone, PartialEq)]
@@ -248,6 +249,29 @@ pub enum ParsedCommand {
     CloudDeviation,
     /// Extract BIM primitives via RANSAC from active point-cloud tiles and stage into Spatial Diff.
     ScanToBim,
+    /// Switch the active workspace view to the 2D Constraint Sketcher / Family Studio.
+    FamilyStudio,
+    /// Balance a rectangular civil grading pad (`width_m` x `length_m`) on the Meridian site TIN.
+    GradePad {
+        /// Grading pad width along X in meters (`> 0`).
+        width_m: f64,
+        /// Grading pad length along Y in meters (`> 0`).
+        length_m: f64,
+    },
+    /// Add a validated roof skylight (`width_m` x `length_m`) centered on the Meridian main roof.
+    Skylight {
+        /// Skylight opening width in meters (`> 0`).
+        width_m: f64,
+        /// Skylight opening length in meters (`> 0`).
+        length_m: f64,
+    },
+    /// Split vertical bay `col` of the active Meridian curtain wall at fractional `ratio`.
+    CurtainSplit {
+        /// Zero-based vertical bay column index.
+        col: usize,
+        /// Fractional split ratio in `(0.05..0.95)`.
+        ratio: f64,
+    },
 }
 
 /// Parses a single Rhino-style command bar string into a [`ParsedCommand`].
@@ -626,6 +650,32 @@ pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
             expect_args::<0>(verb, args)?;
             Ok(ParsedCommand::ScanToBim)
         }
+        "family-studio" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::FamilyStudio)
+        }
+        "grade-pad" => {
+            let [raw_w, raw_l] = expect_args(verb, args)?;
+            let width_m = parse_f64(raw_w, "width_m")?;
+            let length_m = parse_f64(raw_l, "length_m")?;
+            Ok(ParsedCommand::GradePad { width_m, length_m })
+        }
+        "skylight" => {
+            let [raw_w, raw_l] = expect_args(verb, args)?;
+            let width_m = parse_f64(raw_w, "width_m")?;
+            let length_m = parse_f64(raw_l, "length_m")?;
+            Ok(ParsedCommand::Skylight { width_m, length_m })
+        }
+        "curtain-split" => {
+            let [raw_col, raw_ratio] = expect_args(verb, args)?;
+            let col: usize = raw_col.parse().map_err(|_| {
+                AppError::InvalidInput(format!(
+                    "invalid column index '{raw_col}' for curtain-split"
+                ))
+            })?;
+            let ratio = parse_f64(raw_ratio, "ratio")?;
+            Ok(ParsedCommand::CurtainSplit { col, ratio })
+        }
         other => Err(AppError::InvalidInput(format!(
             "unknown command '{other}'; type 'help' for available commands"
         ))),
@@ -866,6 +916,7 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
                 flipped: false,
                 instance_overrides: BTreeMap::new(),
                 phase: None,
+                adaptive_points: Vec::new(),
             };
             let (record, instance) = state.family_catalog.place_instance(
                 &mut state.bus,
@@ -1063,6 +1114,22 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
         } => state.set_project_crs(epsg, survey_point_m, true_north_deg)?,
         ParsedCommand::CloudDeviation => state.run_point_cloud_deviation_heatmap()?,
         ParsedCommand::ScanToBim => state.run_scan_to_bim_extract()?,
+        ParsedCommand::FamilyStudio => {
+            state.set_studio_view(StudioView::FamilyStudio);
+            state.status_message.clone()
+        }
+        ParsedCommand::GradePad { width_m, length_m } => {
+            state.balance_civil_grading_pad(width_m, length_m)?
+        }
+        ParsedCommand::Skylight { width_m, length_m } => {
+            state.add_roof_skylight([9.0, 6.0], width_m, length_m)?
+        }
+        ParsedCommand::CurtainSplit { col, ratio } => {
+            state.edit_curtain_wall_demo(CurtainWallEditAction::SplitVertical {
+                col_idx: col,
+                ratio,
+            })?
+        }
     };
     state.status_message = msg.clone();
     Ok(msg)
@@ -1770,6 +1837,48 @@ mod tests {
         assert!(bcf_msg.contains("proj-meridian"));
         assert_eq!(state.bcf_server_url, "http://127.0.0.1:4050");
         assert_eq!(state.bcf_project_id, "proj-meridian");
+        Ok(())
+    }
+
+    #[test]
+    fn family_studio_grading_skylight_and_curtain_split_commands_parse_and_execute()
+    -> Result<(), AppError> {
+        assert_eq!(
+            parse_command_line("family-studio")?,
+            ParsedCommand::FamilyStudio
+        );
+        assert_eq!(
+            parse_command_line("grade-pad 16 12")?,
+            ParsedCommand::GradePad {
+                width_m: 16.0,
+                length_m: 12.0,
+            }
+        );
+        assert_eq!(
+            parse_command_line("skylight 2.4 1.6")?,
+            ParsedCommand::Skylight {
+                width_m: 2.4,
+                length_m: 1.6,
+            }
+        );
+        assert_eq!(
+            parse_command_line("curtain-split 1 0.5")?,
+            ParsedCommand::CurtainSplit { col: 1, ratio: 0.5 }
+        );
+
+        let mut state = AppState::with_demo_scene()?;
+        let fs_msg = execute_command_line(&mut state, "family-studio")?;
+        assert!(fs_msg.contains("Family Studio"));
+        assert_eq!(state.studio_view, crate::state::StudioView::FamilyStudio);
+
+        let pad_msg = execute_command_line(&mut state, "grade-pad 16 12")?;
+        assert!(pad_msg.contains("Balanced 16.0x12.0 m pad"));
+
+        let sky_msg = execute_command_line(&mut state, "skylight 2.4 1.6")?;
+        assert!(sky_msg.contains("SKY-01"));
+
+        let cw_msg = execute_command_line(&mut state, "curtain-split 1 0.5")?;
+        assert!(cw_msg.contains("Split curtain wall vertical bay 1"));
         Ok(())
     }
 }

@@ -14,7 +14,10 @@ use aecr_arch::{SlabSpec, WallSpec};
 use aecr_cost::{BarBendingSchedule, BoqLineItem, CurrencyCode, format_minor_units};
 use aecr_draw::dossier::BeamDiagramSeries;
 use aecr_draw::{DrawingLayer, OpeningScheduleCategory, SheetPrimitive, TextAlign};
-use aecr_pig::{NodeId, NodeKind, NodePayload, PigGraph, PigNode, VerificationState};
+use aecr_pig::{
+    NodeId, NodeKind, NodePayload, PigGraph, PigNode, SketchConstraint, SketchFormOp,
+    VerificationState,
+};
 use aecr_sync::{CdeState, ConflictKind};
 use aecr_view::OrbitCamera;
 use dioxus_native::prelude::*;
@@ -7607,6 +7610,394 @@ pub fn VisualScriptView() -> Element {
                             span { class: "pill-badge badge-muted", "UTF-8" }
                         }
                         pre { class: "vscript-json-pre", "{json_preview}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Full-canvas 2D Constraint Sketcher & Parametric Family Studio view.
+#[component]
+pub fn FamilyStudioView() -> Element {
+    let mut state = use_context::<Signal<AppState>>();
+    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+
+    let fs = state.read().family_studio.clone();
+    let dof = fs.dof_report;
+    let dof_badge_class = if dof.degrees_of_freedom == 0 && !dof.under_constrained {
+        "pill-badge badge-ok tabular-nums"
+    } else {
+        "pill-badge badge-warn tabular-nums"
+    };
+    let dof_badge_label = if dof.degrees_of_freedom == 0 && !dof.under_constrained {
+        if dof.over_constrained {
+            "0 DOF · Over-Constrained".to_owned()
+        } else {
+            "0 DOF · Fully Constrained".to_owned()
+        }
+    } else {
+        format!("{} DOF · Under-Constrained", dof.degrees_of_freedom)
+    };
+
+    let active_form_slug = match fs.form_op {
+        SketchFormOp::Extrude { .. } => "extrude",
+        SketchFormOp::Revolve { .. } => "revolve",
+        SketchFormOp::Sweep { .. } => "sweep",
+        SketchFormOp::Loft { .. } => "loft",
+        SketchFormOp::VoidCut { .. } => "void_cut",
+    };
+
+    let verts = if fs.solved_vertices.is_empty() {
+        fs.sketch
+            .points
+            .iter()
+            .map(|p| [p.x, p.y])
+            .collect::<Vec<_>>()
+    } else {
+        fs.solved_vertices.clone()
+    };
+
+    // Map solved 2D vertices into a clean 480x300 SVG viewport with generous padding.
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (0.0_f64, 1.2_f64, 0.0_f64, 0.8_f64);
+    for &[x, y] in &verts {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let span_x = (max_x - min_x).max(0.2);
+    let span_y = (max_y - min_y).max(0.2);
+    let scale = (360.0 / span_x).min(200.0 / span_y);
+    let ox = 60.0 + (360.0 - span_x * scale) * 0.5;
+    let oy = 250.0 - (200.0 - span_y * scale) * 0.5;
+    let to_svg =
+        |x: f64, y: f64| -> (f64, f64) { (ox + (x - min_x) * scale, oy - (y - min_y) * scale) };
+
+    let mut poly_points = String::new();
+    let mut svg_nodes: Vec<(usize, f64, f64, bool, f64, f64)> = Vec::with_capacity(verts.len());
+    for (idx, &[x, y]) in verts.iter().enumerate() {
+        let (sx, sy) = to_svg(x, y);
+        if !poly_points.is_empty() {
+            poly_points.push(' ');
+        }
+        let _ = write!(poly_points, "{sx:.1},{sy:.1}");
+        let is_fixed = fs.sketch.points.get(idx).is_some_and(|p| p.fixed);
+        svg_nodes.push((idx, sx, sy, is_fixed, x, y));
+    }
+
+    let volume_label = fs
+        .last_volume_m3
+        .map_or_else(|| "—".to_owned(), |v| format!("{v:.3} m³"));
+
+    let mut apply_constraint = move |constraint: SketchConstraint| {
+        let mut app = state.write();
+        if let Err(err) = app.add_family_sketch_constraint(constraint) {
+            app.status_message = format!("Constraint error: {err}");
+        }
+    };
+
+    let form_btn_class = |slug: &'static str| -> &'static str {
+        if active_form_slug == slug {
+            "btn btn-primary"
+        } else {
+            "btn"
+        }
+    };
+
+    rsx! {
+        div { class: "studio-view-canvas",
+            div { class: "view-header-bar",
+                div { class: "view-title-block",
+                    h2 { class: "view-title", "Family Studio — 2D Constraint Sketcher" }
+                    span { class: "view-subtitle tabular-nums",
+                        {format!(
+                            "{} · {} pts · {} constraints · residual {:.2e} · vol {volume_label}",
+                            fs.sketch.name,
+                            fs.sketch.points.len(),
+                            fs.sketch.constraints.len(),
+                            dof.residual
+                        )}
+                    }
+                }
+                div { class: "view-actions",
+                    span { class: "{dof_badge_class}", "{dof_badge_label}" }
+                    button {
+                        class: "btn",
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            if let Err(err) = app.solve_family_sketch() {
+                                app.status_message = format!("Solve error: {err}");
+                            }
+                        },
+                        "Solve"
+                    }
+                    button {
+                        class: "btn",
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            if let Err(err) = app.build_family_form_preview() {
+                                app.status_message = format!("Form build error: {err}");
+                            }
+                        },
+                        "Build Form"
+                    }
+                    button {
+                        class: "btn btn-primary",
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            if let Err(err) = app.place_custom_sketch_family([4.0, 2.0, 0.0]) {
+                                app.status_message = format!("Place family error: {err}");
+                            } else {
+                                app.set_studio_view(StudioView::Model3D);
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "Place in 3D"
+                    }
+                }
+            }
+
+            div { class: "studio-card",
+                div { class: "card-header",
+                    span { class: "card-title", "Constraint Toolstrip & 3D Form Op" }
+                    div { class: "view-actions",
+                        button {
+                            class: "btn",
+                            title: "Add Horizontal constraint (P0-P1)",
+                            onclick: move |_| apply_constraint(SketchConstraint::Horizontal { p0: 0, p1: 1 }),
+                            "H"
+                        }
+                        button {
+                            class: "btn",
+                            title: "Add Vertical constraint (P1-P2)",
+                            onclick: move |_| apply_constraint(SketchConstraint::Vertical { p0: 1, p1: 2 }),
+                            "V"
+                        }
+                        button {
+                            class: "btn",
+                            title: "Add Coincident constraint (P0=P0)",
+                            onclick: move |_| apply_constraint(SketchConstraint::Coincident { p1: 0, p2: 0 }),
+                            "Coincident"
+                        }
+                        button {
+                            class: "btn",
+                            title: "Add Parallel constraint (P0-P1 || P3-P2)",
+                            onclick: move |_| apply_constraint(SketchConstraint::Parallel {
+                                line1: (0, 1),
+                                line2: (3, 2),
+                            }),
+                            "Parallel"
+                        }
+                        button {
+                            class: "btn",
+                            title: "Add Perpendicular constraint (P0-P1 ⊥ P1-P2)",
+                            onclick: move |_| apply_constraint(SketchConstraint::Perpendicular {
+                                a0: 0,
+                                a1: 1,
+                                b0: 1,
+                                b1: 2,
+                            }),
+                            "Perp"
+                        }
+                        button {
+                            class: "btn",
+                            title: "Add Distance constraint (P0-P1 = 1.20 m)",
+                            onclick: move |_| apply_constraint(SketchConstraint::Distance {
+                                p0: 0,
+                                p1: 1,
+                                distance_m: 1.20,
+                            }),
+                            "Dist"
+                        }
+                        button {
+                            class: "btn",
+                            title: "Add Angle constraint (90 deg)",
+                            onclick: move |_| apply_constraint(SketchConstraint::Angle {
+                                line1: (0, 1),
+                                line2: (0, 3),
+                                angle_rad: std::f64::consts::FRAC_PI_2,
+                            }),
+                            "Angle"
+                        }
+                    }
+                }
+                div { class: "view-actions", style: "padding: 8px 12px; gap: 6px; flex-wrap: wrap;",
+                    span { class: "pill-badge badge-muted", "Form Op" }
+                    button {
+                        class: form_btn_class("extrude"),
+                        onclick: move |_| {
+                            state.write().set_family_form_op(SketchFormOp::Extrude {
+                                height_m: 1.60,
+                                symmetric: false,
+                            });
+                        },
+                        "Extrude"
+                    }
+                    button {
+                        class: form_btn_class("revolve"),
+                        onclick: move |_| {
+                            state.write().set_family_form_op(SketchFormOp::Revolve {
+                                axis_origin: [-0.25, 0.0, 0.0],
+                                axis_dir: [0.0, 0.0, 1.0],
+                                angle_rad: TAU,
+                            });
+                        },
+                        "Revolve"
+                    }
+                    button {
+                        class: form_btn_class("sweep"),
+                        onclick: move |_| {
+                            state.write().set_family_form_op(SketchFormOp::Sweep {
+                                spine_3d: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 2.0]],
+                                closed_spine: false,
+                            });
+                        },
+                        "Sweep"
+                    }
+                    button {
+                        class: form_btn_class("loft"),
+                        onclick: move |_| {
+                            state.write().set_family_form_op(SketchFormOp::Loft {
+                                sections_3d: vec![
+                                    vec![
+                                        [0.0, 0.0, 0.0],
+                                        [1.2, 0.0, 0.0],
+                                        [1.2, 0.8, 0.0],
+                                        [0.0, 0.8, 0.0],
+                                    ],
+                                    vec![
+                                        [0.2, 0.1, 1.6],
+                                        [1.0, 0.1, 1.6],
+                                        [1.0, 0.7, 1.6],
+                                        [0.2, 0.7, 1.6],
+                                    ],
+                                ],
+                            });
+                        },
+                        "Loft"
+                    }
+                    button {
+                        class: form_btn_class("void_cut"),
+                        onclick: move |_| {
+                            state.write().set_family_form_op(SketchFormOp::VoidCut {
+                                host_height_m: 1.60,
+                                void_profile_2d: vec![
+                                    [0.25, 0.20],
+                                    [0.95, 0.20],
+                                    [0.95, 0.60],
+                                    [0.25, 0.60],
+                                ],
+                                void_z_min_m: -0.10,
+                                void_z_max_m: 1.70,
+                            });
+                        },
+                        "VoidCut"
+                    }
+                }
+            }
+
+            div { style: "display: grid; grid-template-columns: 1.3fr 1fr; gap: 12px; min-height: 0; flex: 1;",
+                div { class: "studio-card",
+                    div { class: "card-header",
+                        span { class: "card-title", "2D Parametric Sketch Canvas (XY Plane)" }
+                        span { class: "pill-badge badge-muted tabular-nums", "Vol: {volume_label}" }
+                    }
+                    div { style: "padding: 12px; display: flex; justify-content: center; align-items: center;",
+                        svg {
+                            width: "480",
+                            height: "300",
+                            view_box: "0 0 480 300",
+                            rect {
+                                x: "0",
+                                y: "0",
+                                width: "480",
+                                height: "300",
+                                rx: "6",
+                                fill: "var(--bg-canvas, #12151a)",
+                                stroke: "var(--border-subtle, #2a303c)",
+                            }
+                            line {
+                                x1: "20",
+                                y1: "{oy:.1}",
+                                x2: "460",
+                                y2: "{oy:.1}",
+                                stroke: "#334155",
+                                stroke_width: "1",
+                                stroke_dasharray: "4 4",
+                            }
+                            line {
+                                x1: "{ox:.1}",
+                                y1: "20",
+                                x2: "{ox:.1}",
+                                y2: "280",
+                                stroke: "#334155",
+                                stroke_width: "1",
+                                stroke_dasharray: "4 4",
+                            }
+                            polygon {
+                                points: "{poly_points}",
+                                fill: "rgba(56, 189, 248, 0.16)",
+                                stroke: "#38bdf8",
+                                stroke_width: "2.2",
+                            }
+                            for (idx, sx, sy, is_fixed, x, y) in svg_nodes {
+                                g {
+                                    circle {
+                                        cx: "{sx:.1}",
+                                        cy: "{sy:.1}",
+                                        r: if is_fixed { "6" } else { "4.5" },
+                                        fill: if is_fixed { "#f59e0b" } else { "#38bdf8" },
+                                        stroke: "#0f172a",
+                                        stroke_width: "1.5",
+                                    }
+                                    text {
+                                        x: "{sx + 8.0:.1}",
+                                        y: "{sy - 6.0:.1}",
+                                        fill: "#cbd5e1",
+                                        font_size: "11",
+                                        "P{idx} ({x:.2}, {y:.2})"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                div { class: "studio-card table-card",
+                    div { class: "card-header",
+                        span { class: "card-title", "Parametric Formula Matrix" }
+                        span { class: "pill-badge badge-muted tabular-nums", "{fs.formula_rows.len()} params" }
+                    }
+                    if let Some(ref err_msg) = fs.formula_error {
+                        div { class: "pill-badge badge-warn", style: "margin: 8px 12px;", "Cycle / Formula Error: {err_msg}" }
+                    }
+                    div { class: "card-scroll",
+                        table { class: "studio-table",
+                            thead {
+                                tr {
+                                    th { "Parameter" }
+                                    th { "Formula" }
+                                    th { class: "num-col", "Value" }
+                                    th { "Unit" }
+                                }
+                            }
+                            tbody {
+                                for row in fs.formula_rows {
+                                    {
+                                        let formula_text = row.formula.unwrap_or_else(|| "—".to_owned());
+                                        rsx! {
+                                            tr {
+                                                td { class: "mono-cell", "{row.name}" }
+                                                td { class: "mono-cell", "{formula_text}" }
+                                                td { class: "num-col tabular-nums", "{row.value:.3}" }
+                                                td { "{row.unit}" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

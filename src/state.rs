@@ -20,14 +20,17 @@ use aecr::timeliner::{
     TimeLinerFrame, TimeLinerSchedule,
 };
 use aecr_ai::{DiffReviewStatus, SpatialDiffSession};
-use aecr_arch::{LayerFunction, WallAssembly, WallLayer, WallSpec};
+use aecr_arch::{
+    CurtainGridSpacing, CurtainPanelKind, CurtainWallSpec, LayerFunction, MullionProfile,
+    RoofProfile, RoofSpec, SkylightSpec, WallAssembly, WallLayer, WallSpec, curtain_wall_takeoff,
+};
 use aecr_axp::{
     ActiveViewSnapshot, ActivityBus, BimSessionEngine, BimWorld, CameraCommand, LlmConfig,
     WindowGeometry,
 };
 use aecr_civil::{
-    CrsDefinition, DeviationTolerance, OctreeTile, OctreeTileSource, RansacConfig,
-    extract_primitives_from_tiles,
+    CrsDefinition, DeviationTolerance, DxfContourImportConfig, GradingPad, OctreeTile,
+    OctreeTileSource, RansacConfig, extract_primitives_from_tiles, import_dxf_contours_to_tin,
 };
 use aecr_cost::rebar::bbs_to_quantity_items;
 use aecr_cost::{
@@ -39,13 +42,15 @@ use aecr_draw::{
     KeynoteDatabase, OpeningScheduleCategory, ScheduleValue, ScopeBox, ViewRegistry,
     evaluate_conditional_rule, extract_walls_from_pig,
 };
+use aecr_pig::formula::evaluate_param_formula_set;
 use aecr_pig::physics::{Tier2Config, Tier2Report, register_and_run_tier2_cpu};
 use aecr_pig::{
-    ActorId, CadrGeometryCache, CheckKind, Command, CommandBus, ContentHash, DatumAnchor,
-    Diagnostic, DiagnosticSeverity, ElementGuid, FamilyCatalog, FamilyCategory, FamilyParamValue,
-    NodeId, NodeKind, NodePayload, PigGraph, PigNode, PinRegistry, PlaceInstanceSpec, RevisionId,
-    SharedCoordinates, SnapMask, VerificationPipeline, VerificationState, VerificationTier,
-    copy_nodes, move_nodes, rotate_nodes,
+    ActorId, AecrfPackage, CURRENT_AECRF_SCHEMA_VERSION, CadrGeometryCache, CheckKind, Command,
+    CommandBus, ConstraintSketch2D, ContentHash, DatumAnchor, Diagnostic, DiagnosticSeverity,
+    ElementGuid, FamilyCatalog, FamilyCategory, FamilyParamValue, NodeId, NodeKind, NodePayload,
+    PigGraph, PigNode, PinRegistry, PlaceInstanceSpec, RevisionId, SharedCoordinates,
+    SketchConstraint, SketchDofReport, SketchFormOp, SnapMask, VerificationPipeline,
+    VerificationState, VerificationTier, copy_nodes, move_nodes, rotate_nodes,
 };
 use aecr_sync::{
     CdeState, ConflictEntry, ConflictKind, PresenceFrame, SyncApplyOutcome, SyncEvent,
@@ -273,11 +278,13 @@ pub enum StudioView {
     VisualScript,
     /// Immutable transactional Command Bus audit trail with revision hashes and undo/redo.
     CommandLog,
+    /// Interactive 2D constraint sketcher and parametric family studio (`cadr::constraints`).
+    FamilyStudio,
 }
 
 impl StudioView {
     /// All supported studio views in canonical navigation order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Model3D,
         Self::PlanSheet2D,
         Self::CivilSheet,
@@ -290,6 +297,7 @@ impl StudioView {
         Self::TimeLiner,
         Self::VisualScript,
         Self::CommandLog,
+        Self::FamilyStudio,
     ];
 
     /// Human-readable navigation label.
@@ -308,6 +316,7 @@ impl StudioView {
             Self::TimeLiner => "4D TimeLiner",
             Self::VisualScript => "Visual Script",
             Self::CommandLog => "Command Log",
+            Self::FamilyStudio => "Family Studio",
         }
     }
 
@@ -327,7 +336,248 @@ impl StudioView {
             Self::TimeLiner => "timeliner-4d",
             Self::VisualScript => "visual-script",
             Self::CommandLog => "command-log",
+            Self::FamilyStudio => "family-studio",
         }
+    }
+}
+
+/// Single row in the Family Studio parametric formula matrix.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormulaMatrixRow {
+    /// Parameter identifier referenced by formulas (for example, `"width_m"`).
+    pub name: String,
+    /// Optional formula expression evaluated via `aecr_pig::formula::evaluate_param_formula_set`.
+    pub formula: Option<String>,
+    /// Current resolved scalar value in SI units.
+    pub value: f64,
+    /// Display unit label (for example, `"m"` or `"m²"`).
+    pub unit: String,
+}
+
+/// Interactive 2D constraint-sketch & parametric family studio state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FamilyStudioState {
+    /// Editable 2D constraint sketch driving the active parametric family profile.
+    pub sketch: ConstraintSketch2D,
+    /// Active 3D solid form generator applied to the solved sketch profile.
+    pub form_op: SketchFormOp,
+    /// Last solved degrees-of-freedom and residual report from `cadr::constraints`.
+    pub dof_report: SketchDofReport,
+    /// Last solved 2D closed-loop vertices `[x, y]` in meters for SVG rendering.
+    pub solved_vertices: Vec<[f64; 2]>,
+    /// Last built Euler-manifold 3D solid volume in cubic meters (`m³`), if built.
+    pub last_volume_m3: Option<f64>,
+    /// Ordered formula matrix rows backed by `aecr_pig::formula::evaluate_param_formula_set`.
+    pub formula_rows: Vec<FormulaMatrixRow>,
+    /// Last formula validation or Tarjan SCC cycle-detection error message, if any.
+    pub formula_error: Option<String>,
+}
+
+impl FamilyStudioState {
+    /// Builds a pre-seeded fully constrained (`0 DOF`) 4-point parametric bracket/window profile.
+    #[must_use]
+    pub fn seeded_bracket_window() -> Self {
+        let mut sketch = ConstraintSketch2D::new("Parametric Bracket Window", 1.60);
+        let p0 = sketch.add_fixed_point(0.0, 0.0);
+        let p1 = sketch.add_point(1.20, 0.0);
+        let p2 = sketch.add_point(1.20, 0.80);
+        let p3 = sketch.add_point(0.0, 0.80);
+        sketch
+            .add_constraint(SketchConstraint::Horizontal { p0, p1 })
+            .add_constraint(SketchConstraint::Vertical { p0: p1, p1: p2 })
+            .add_constraint(SketchConstraint::Horizontal { p0: p2, p1: p3 })
+            .add_constraint(SketchConstraint::Vertical { p0: p3, p1: p0 })
+            .add_constraint(SketchConstraint::Distance {
+                p0,
+                p1,
+                distance_m: 1.20,
+            })
+            .add_constraint(SketchConstraint::Distance {
+                p0: p1,
+                p1: p2,
+                distance_m: 0.80,
+            });
+
+        let (solved_vertices, dof_report) = match sketch.solve_with_dof() {
+            Ok((solved, dof)) => (solved.vertices, dof),
+            Err(_) => (
+                vec![[0.0, 0.0], [1.20, 0.0], [1.20, 0.80], [0.0, 0.80]],
+                SketchDofReport {
+                    degrees_of_freedom: 0,
+                    under_constrained: false,
+                    over_constrained: false,
+                    residual: 0.0,
+                },
+            ),
+        };
+
+        let formula_rows = vec![
+            FormulaMatrixRow {
+                name: "width_m".to_owned(),
+                formula: None,
+                value: 1.20,
+                unit: "m".to_owned(),
+            },
+            FormulaMatrixRow {
+                name: "depth_m".to_owned(),
+                formula: None,
+                value: 0.80,
+                unit: "m".to_owned(),
+            },
+            FormulaMatrixRow {
+                name: "height_m".to_owned(),
+                formula: Some("width_m * 1.25 + 0.10".to_owned()),
+                value: 1.60,
+                unit: "m".to_owned(),
+            },
+            FormulaMatrixRow {
+                name: "profile_area_m2".to_owned(),
+                formula: Some("width_m * depth_m".to_owned()),
+                value: 0.96,
+                unit: "m²".to_owned(),
+            },
+            FormulaMatrixRow {
+                name: "perimeter_m".to_owned(),
+                formula: Some("2.0 * (width_m + depth_m)".to_owned()),
+                value: 4.00,
+                unit: "m".to_owned(),
+            },
+        ];
+
+        Self {
+            sketch,
+            form_op: SketchFormOp::Extrude {
+                height_m: 1.60,
+                symmetric: false,
+            },
+            dof_report,
+            solved_vertices,
+            last_volume_m3: None,
+            formula_rows,
+            formula_error: None,
+        }
+    }
+
+    /// Evaluates all formula matrix rows via `evaluate_param_formula_set` with Tarjan SCC
+    /// cycle detection, updating resolved values in place.
+    pub fn evaluate_formulas(&mut self) -> Result<BTreeMap<String, f64>, AppError> {
+        let mut base_params = BTreeMap::new();
+        let mut formulas = BTreeMap::new();
+        for row in &self.formula_rows {
+            match &row.formula {
+                Some(expr) if !expr.trim().is_empty() => {
+                    formulas.insert(row.name.clone(), expr.clone());
+                }
+                _ => {
+                    base_params.insert(row.name.clone(), row.value);
+                }
+            }
+        }
+        match evaluate_param_formula_set(&base_params, &formulas) {
+            Ok(evaluated) => {
+                for row in &mut self.formula_rows {
+                    if let Some(&val) = evaluated.get(&row.name) {
+                        row.value = val;
+                    }
+                }
+                self.formula_error = None;
+                Ok(evaluated)
+            }
+            Err(err) => {
+                self.formula_error = Some(err.to_string());
+                Err(AppError::Pig(err))
+            }
+        }
+    }
+}
+
+impl Default for FamilyStudioState {
+    fn default() -> Self {
+        Self::seeded_bracket_window()
+    }
+}
+
+/// Interactive curtain-wall grid and infill edit action dispatched to `aecr_arch::CurtainWallSpec`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CurtainWallEditAction {
+    /// Splits vertical bay `col_idx` at fractional position `ratio` in `(0.05..0.95)`.
+    SplitVertical {
+        /// Zero-based vertical bay column index.
+        col_idx: usize,
+        /// Fractional split position in `(0.05..0.95)`.
+        ratio: f64,
+    },
+    /// Merges adjacent bays starting at `(col, row)` with span `(col_span, row_span)`.
+    MergeBays {
+        /// Origin column index.
+        col: usize,
+        /// Origin row index.
+        row: usize,
+        /// Column span (`>= 1`).
+        col_span: usize,
+        /// Row span (`>= 1`).
+        row_span: usize,
+    },
+    /// Swaps the mullion or transom profile on `grid_key` (for example, `"V1"` or `"H0"`).
+    SwapMullion {
+        /// Gridline key (`"V{idx}"` or `"H{idx}"`).
+        grid_key: String,
+        /// Replacement mullion face width in meters (`> 0`).
+        width_m: f64,
+        /// Replacement mullion depth in meters (`> 0`).
+        depth_m: f64,
+        /// Material specification identifier.
+        material: String,
+    },
+    /// Replaces the panel at `(col, row)` with an integrated curtain-wall door leaf.
+    ReplaceDoor {
+        /// Target bay column index.
+        col: usize,
+        /// Target bay row index.
+        row: usize,
+        /// Door leaf width in meters (`> 0`).
+        width_m: f64,
+        /// Door leaf height in meters (`> 0`).
+        height_m: f64,
+    },
+}
+
+fn default_demo_curtain_wall() -> CurtainWallSpec {
+    CurtainWallSpec {
+        name: "CW-SOUTH-01".to_owned(),
+        start_xy: [0.0, 0.0],
+        end_xy: [12.0, 0.0],
+        base_z_m: 0.0,
+        height_m: 3.80,
+        vertical_grid: CurtainGridSpacing::FixedCount(4),
+        horizontal_grid: CurtainGridSpacing::FixedCount(2),
+        mullion: MullionProfile {
+            width_m: 0.06,
+            depth_m: 0.15,
+            material: "Anodized Aluminum 6063-T6".to_owned(),
+        },
+        default_panel: CurtainPanelKind::Glazed {
+            thickness_m: 0.028,
+            u_value_w_m2k: 1.4,
+        },
+        panel_overrides: BTreeMap::new(),
+        merged_cells: BTreeMap::new(),
+        mullion_overrides: BTreeMap::new(),
+    }
+}
+
+fn default_demo_roof() -> RoofSpec {
+    RoofSpec {
+        id: "ROOF-MAIN".to_owned(),
+        guid: ElementGuid::from_seed(b"meridian-roof-main-01"),
+        eave_elevation_m: 11.40,
+        min_xy: [0.0, 0.0],
+        max_xy: [18.0, 12.0],
+        overhang_m: 0.50,
+        thickness_m: 0.25,
+        profile: RoofProfile::Flat { slope_rad: 0.02 },
+        rate_code: "ROOF-FLAT-RC".to_owned(),
+        skylights: Vec::new(),
     }
 }
 
@@ -1403,6 +1653,18 @@ pub struct AppState {
     pub opening_category_filter: OpeningScheduleCategory,
     /// Active Civil production sheet (`C-101`, `C-201`, or `C-202`) inside [`StudioView::CivilSheet`].
     pub civil_sheet_mode: CivilSheetMode,
+    /// Interactive 2D constraint-sketch & parametric family studio state.
+    pub family_studio: FamilyStudioState,
+    /// Parametric Meridian facade curtain wall specification edited by curtain-wall actions.
+    pub demo_curtain_wall: CurtainWallSpec,
+    /// Parametric Meridian main roof specification hosting validated skylights.
+    pub demo_roof: RoofSpec,
+    /// Cumulative horizontal glazed daylight area (`m²`) across all hosted roof skylights.
+    pub skylight_daylight_total_m2: f64,
+    /// Summary of the most recent civil grading-pad cut/fill balance run, if any.
+    pub last_pad_balance_summary: Option<String>,
+    /// Summary of the most recent ASCII DXF contour TIN import, if any.
+    pub last_dxf_tin_summary: Option<String>,
     /// Whether the `Cmd+K` command palette modal overlay is currently open.
     pub command_palette_open: bool,
     /// Whether a text `<input>` or `<textarea>` control currently holds keyboard focus.
@@ -2098,6 +2360,12 @@ impl AppState {
             ids_audit: None,
             opening_category_filter: OpeningScheduleCategory::All,
             civil_sheet_mode: CivilSheetMode::PlanProfile,
+            family_studio: FamilyStudioState::seeded_bracket_window(),
+            demo_curtain_wall: default_demo_curtain_wall(),
+            demo_roof: default_demo_roof(),
+            skylight_daylight_total_m2: 0.0,
+            last_pad_balance_summary: None,
+            last_dxf_tin_summary: None,
             command_palette_open: false,
             text_input_focused: false,
             project_title: "Untitled".to_owned(),
@@ -5176,6 +5444,7 @@ impl AppState {
                     flipped: false,
                     instance_overrides: overrides,
                     phase: None,
+                    adaptive_points: Vec::new(),
                 };
                 let (record, instance) = self.family_catalog.place_instance(
                     &mut self.bus,
@@ -8618,6 +8887,324 @@ fn octree_tile_from_gpu_payload(payload: &PointCloudTilePayload) -> OctreeTile {
     }
 }
 
+impl AppState {
+    /// Evaluates Family Studio parameter formulas (with Tarjan SCC cycle validation) and solves
+    /// the active 2D constraint sketch via `cadr::constraints`, updating DOF telemetry.
+    pub fn solve_family_sketch(&mut self) -> Result<String, AppError> {
+        let _ = self.family_studio.evaluate_formulas()?;
+        let (solved, dof) = self.family_studio.sketch.solve_with_dof()?;
+        self.family_studio.dof_report = dof;
+        self.family_studio.solved_vertices = solved.vertices.clone();
+        let msg = format!(
+            "Family sketch solved: {} DOF · area {:.2} m² · residual {:.2e}",
+            dof.degrees_of_freedom, solved.area_m2, dof.residual
+        );
+        self.status_message = msg.clone();
+        self.bump_scene_revision();
+        Ok(msg)
+    }
+
+    /// Solves the active Family Studio 2D constraint sketch and builds an Euler-manifold 3D B-Rep
+    /// preview solid using `self.family_studio.form_op`, returning its exact volume in `m³`.
+    pub fn build_family_form_preview(&mut self) -> Result<f64, AppError> {
+        let _ = self.family_studio.evaluate_formulas()?;
+        let (solved, dof) = self.family_studio.sketch.solve_with_dof()?;
+        let built = solved.build_form_brep(&self.family_studio.form_op)?;
+        self.family_studio.dof_report = dof;
+        self.family_studio.solved_vertices = solved.vertices;
+        self.family_studio.last_volume_m3 = Some(built.volume_m3);
+        self.status_message = format!(
+            "Built family form ({:.3} m³, Euler manifold: {})",
+            built.volume_m3, built.is_euler_manifold
+        );
+        self.bump_scene_revision();
+        Ok(built.volume_m3)
+    }
+
+    /// Solves the active Family Studio sketch, registers the custom parametric family in the
+    /// catalog if needed, and places a live instance in the 3D PIG graph at `origin_m`.
+    pub fn place_custom_sketch_family(&mut self, origin_m: [f64; 3]) -> Result<NodeId, AppError> {
+        if !origin_m.iter().all(|v| v.is_finite()) {
+            return Err(AppError::InvalidInput(
+                "custom family placement origin must have finite coordinates".to_owned(),
+            ));
+        }
+        let _ = self.family_studio.evaluate_formulas()?;
+        let (solved, dof) = self.family_studio.sketch.solve_with_dof()?;
+        let built = solved.build_form_brep(&self.family_studio.form_op)?;
+        self.family_studio.dof_report = dof;
+        self.family_studio.solved_vertices = solved.vertices.clone();
+        self.family_studio.last_volume_m3 = Some(built.volume_m3);
+
+        let family_id = family_slug_from_name(&self.family_studio.sketch.name);
+        if self.family_catalog.family(&family_id).is_none() {
+            let def =
+                solved.to_family_definition(family_id.clone(), FamilyCategory::GenericModel)?;
+            self.family_catalog.register_family(def)?;
+        }
+
+        let ts = self.alloc_timestamp();
+        let node_id = self.next_node_id();
+        let spec = PlaceInstanceSpec {
+            node_id: Some(node_id),
+            name: Some(self.family_studio.sketch.name.clone()),
+            family_id: family_id.clone(),
+            type_id: "default".to_owned(),
+            host_node_id: None,
+            level_id: self.placement_level_node_id(),
+            origin: origin_m,
+            rotation_rad: 0.0,
+            flipped: false,
+            phase: None,
+            instance_overrides: BTreeMap::new(),
+            adaptive_points: Vec::new(),
+        };
+        let (record, instance) =
+            self.family_catalog
+                .place_instance(&mut self.bus, spec, ActorId::new("author"), ts)?;
+        let msg = format!(
+            "Placed custom family '{}' (#{}) at ({:.2}, {:.2}, {:.2}) m ({:.3} m³)",
+            family_id,
+            instance.node_id.get(),
+            origin_m[0],
+            origin_m[1],
+            origin_m[2],
+            built.volume_m3
+        );
+        self.finish_external_mutation(&record.affected_nodes, msg)?;
+        self.select_single_node(instance.node_id);
+        Ok(instance.node_id)
+    }
+
+    /// Exports the active Family Studio definition, 2D constraint sketch, and 3D form operation
+    /// as a validated `.aecrf` portable family package, returning the written byte count.
+    pub fn export_family_aecrf(&self, path: &Path) -> Result<usize, AppError> {
+        let solved = self.family_studio.sketch.solve()?;
+        let family_id = family_slug_from_name(&self.family_studio.sketch.name);
+        let definition = solved.to_family_definition(family_id, FamilyCategory::GenericModel)?;
+        let pkg = AecrfPackage {
+            schema_version: CURRENT_AECRF_SCHEMA_VERSION,
+            definition,
+            sketch: Some(self.family_studio.sketch.clone()),
+            form_op: Some(self.family_studio.form_op.clone()),
+            adaptive_point_labels: vec!["Origin".to_owned(), "SpanEnd".to_owned()],
+        };
+        let bytes = pkg.to_aecrf_bytes()?;
+        pkg.save_aecrf(path)?;
+        Ok(bytes.len())
+    }
+
+    /// Switches the active Family Studio 3D [`SketchFormOp`] generator.
+    pub fn set_family_form_op(&mut self, op: SketchFormOp) {
+        self.family_studio.form_op = op;
+        self.family_studio.last_volume_m3 = None;
+        self.bump_scene_revision();
+    }
+
+    /// Appends a geometric [`SketchConstraint`] to the active Family Studio sketch and re-solves.
+    pub fn add_family_sketch_constraint(
+        &mut self,
+        constraint: SketchConstraint,
+    ) -> Result<String, AppError> {
+        self.family_studio.sketch.add_constraint(constraint);
+        self.solve_family_sketch()
+    }
+
+    /// Executes an interactive [`CurtainWallEditAction`] on the active Meridian facade curtain
+    /// wall specification and returns updated grid/panel takeoff telemetry.
+    pub fn edit_curtain_wall_demo(
+        &mut self,
+        action: CurtainWallEditAction,
+    ) -> Result<String, AppError> {
+        let action_label = match action {
+            CurtainWallEditAction::SplitVertical { col_idx, ratio } => {
+                self.demo_curtain_wall.split_vertical_bay(col_idx, ratio)?;
+                format!("Split curtain wall vertical bay {col_idx} @ {ratio:.2}")
+            }
+            CurtainWallEditAction::MergeBays {
+                col,
+                row,
+                col_span,
+                row_span,
+            } => {
+                self.demo_curtain_wall
+                    .merge_adjacent_bays(col, row, col_span, row_span)?;
+                format!("Merged curtain wall bays ({col},{row})+{col_span}x{row_span}")
+            }
+            CurtainWallEditAction::SwapMullion {
+                grid_key,
+                width_m,
+                depth_m,
+                material,
+            } => {
+                let profile = MullionProfile {
+                    width_m,
+                    depth_m,
+                    material,
+                };
+                self.demo_curtain_wall
+                    .swap_mullion_profile(grid_key.clone(), profile)?;
+                format!(
+                    "Swapped curtain wall mullion '{grid_key}' to {:.0}x{:.0} mm",
+                    width_m * 1000.0,
+                    depth_m * 1000.0
+                )
+            }
+            CurtainWallEditAction::ReplaceDoor {
+                col,
+                row,
+                width_m,
+                height_m,
+            } => {
+                self.demo_curtain_wall.replace_panel_with_door(
+                    col,
+                    row,
+                    CurtainPanelKind::DoorPanel { width_m, height_m },
+                )?;
+                format!(
+                    "Replaced curtain wall panel ({col},{row}) with {width_m:.2}x{height_m:.2} m door"
+                )
+            }
+        };
+        let takeoff = curtain_wall_takeoff(&self.demo_curtain_wall)?;
+        let msg = format!(
+            "{action_label} · {} panels · {:.1} m² glazed · {:.1} m mullions",
+            takeoff.panel_count, takeoff.glazed_area_m2, takeoff.total_mullion_length_m
+        );
+        self.status_message = msg.clone();
+        self.bump_scene_revision();
+        Ok(msg)
+    }
+
+    /// Validates and adds a [`SkylightSpec`] onto the Meridian roof assembly and records
+    /// cumulative zenithal daylight area takeoff.
+    pub fn add_roof_skylight(
+        &mut self,
+        center_xy_m: [f64; 2],
+        width_m: f64,
+        length_m: f64,
+    ) -> Result<String, AppError> {
+        let next_idx = self.demo_roof.skylights.len() + 1;
+        let id = format!("SKY-{next_idx:02}");
+        let skylight = SkylightSpec {
+            id: id.clone(),
+            guid: ElementGuid::from_seed(format!("meridian-skylight-{next_idx}").as_bytes()),
+            center_xy_m,
+            width_m,
+            length_m,
+            curb_height_m: 0.20,
+            u_value_w_m2k: 1.40,
+        };
+        skylight.validate()?;
+
+        let mut candidate = self.demo_roof.clone();
+        candidate.skylights.push(skylight.clone());
+        candidate.validate()?;
+        self.demo_roof = candidate;
+
+        let added_area_m2 = skylight.daylight_area_m2();
+        self.skylight_daylight_total_m2 = self
+            .demo_roof
+            .skylights
+            .iter()
+            .map(SkylightSpec::daylight_area_m2)
+            .sum();
+        let msg = format!(
+            "Added skylight {id} ({width_m:.2}x{length_m:.2} m, {added_area_m2:.2} m²) · total roof daylight {:.2} m² ({} skylights)",
+            self.skylight_daylight_total_m2,
+            self.demo_roof.skylights.len()
+        );
+        self.status_message = msg.clone();
+        self.bump_scene_revision();
+        Ok(msg)
+    }
+
+    /// Balances a rectangular civil grading pad (`pad_width_m` x `pad_length_m`) centered on the
+    /// Meridian site TIN using [`aecr_civil::GradingPad::balance_cut_fill`].
+    pub fn balance_civil_grading_pad(
+        &mut self,
+        pad_width_m: f64,
+        pad_length_m: f64,
+    ) -> Result<String, AppError> {
+        if !pad_width_m.is_finite()
+            || pad_width_m <= 0.0
+            || !pad_length_m.is_finite()
+            || pad_length_m <= 0.0
+        {
+            return Err(AppError::InvalidInput(format!(
+                "grading pad dimensions must be finite and > 0 (got {pad_width_m} x {pad_length_m})"
+            )));
+        }
+        let site = meridian_civil_site()?;
+        let cx = 9.0;
+        let cy = 5.9;
+        let hw = 0.5 * pad_width_m;
+        let hl = 0.5 * pad_length_m;
+        let pad = GradingPad {
+            footprint_xy: vec![
+                [cx - hw, cy - hl],
+                [cx + hw, cy - hl],
+                [cx + hw, cy + hl],
+                [cx - hw, cy + hl],
+            ],
+            target_elev_m: 0.0,
+            cut_slope_h_to_v: 2.0,
+            fill_slope_h_to_v: 2.0,
+        };
+        let balance = pad.balance_cut_fill(&site.existing_tin, 0.25, 32)?;
+        let msg = format!(
+            "Balanced {pad_width_m:.1}x{pad_length_m:.1} m pad @ {:.3} m · Cut {:.1} m³ · Fill {:.1} m³ · Net {:+.2} m³ ({} iters)",
+            balance.balanced_elev_m,
+            balance.cut_volume_m3,
+            balance.fill_volume_m3,
+            balance.net_volume_m3,
+            balance.iterations
+        );
+        self.last_pad_balance_summary = Some(msg.clone());
+        self.status_message = msg.clone();
+        self.bump_scene_revision();
+        Ok(msg)
+    }
+
+    /// Parses ASCII DXF 3D contours and triangulates a Delaunay [`aecr_civil::TinSurface`].
+    pub fn import_dxf_contours_tin(&mut self, dxf_text: &str) -> Result<String, AppError> {
+        let (tin, report) =
+            import_dxf_contours_to_tin(dxf_text, &DxfContourImportConfig::default())?;
+        let msg = format!(
+            "Imported DXF TIN: {} contours · {} pts · {} tris · Z [{:.2}, {:.2}] m",
+            report.contour_polylines,
+            report.sample_points,
+            tin.triangles.len(),
+            report.min_elevation_m,
+            report.max_elevation_m
+        );
+        self.last_dxf_tin_summary = Some(msg.clone());
+        self.status_message = msg.clone();
+        self.bump_scene_revision();
+        Ok(msg)
+    }
+}
+
+fn family_slug_from_name(name: &str) -> String {
+    let mut slug = String::from("custom-");
+    let mut last_dash = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = slug.trim_end_matches('-');
+    if trimmed == "custom" || trimmed.is_empty() {
+        "custom-sketch-family".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -10462,6 +11049,117 @@ mod tests {
             Some("ali@struct")
         );
         assert!(state.deny_borrow_request(&req_id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn family_studio_solve_preview_place_and_export_aecrf_roundtrips() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let solve_msg = state.solve_family_sketch()?;
+        assert!(solve_msg.contains("0 DOF"));
+        assert_eq!(state.family_studio.dof_report.degrees_of_freedom, 0);
+        assert!(!state.family_studio.dof_report.under_constrained);
+
+        let vol = state.build_family_form_preview()?;
+        assert!((vol - 1.20 * 0.80 * 1.60).abs() < 1e-4);
+        assert_eq!(state.family_studio.last_volume_m3, Some(vol));
+
+        let placed_id = state.place_custom_sketch_family([4.0, 2.0, 0.0])?;
+        assert!(state.bus.graph().get(placed_id).is_some());
+
+        let tmp_path = std::env::temp_dir().join("aec_studio_family_studio_unit_test.aecrf");
+        let written_bytes = state.export_family_aecrf(&tmp_path)?;
+        assert!(written_bytes > 128);
+        let loaded = aecr_pig::AecrfPackage::load_aecrf(&tmp_path)?;
+        assert!(loaded.sketch.is_some());
+        assert!(loaded.form_op.is_some());
+        let _ = std::fs::remove_file(&tmp_path);
+
+        // Verify Tarjan SCC cycle guard catches cyclic formulas.
+        state
+            .family_studio
+            .formula_rows
+            .push(super::FormulaMatrixRow {
+                name: "cycle_a".to_owned(),
+                formula: Some("cycle_b + 1.0".to_owned()),
+                value: 0.0,
+                unit: "m".to_owned(),
+            });
+        state
+            .family_studio
+            .formula_rows
+            .push(super::FormulaMatrixRow {
+                name: "cycle_b".to_owned(),
+                formula: Some("cycle_a + 1.0".to_owned()),
+                value: 0.0,
+                unit: "m".to_owned(),
+            });
+        assert!(state.solve_family_sketch().is_err());
+        assert!(state.family_studio.formula_error.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn civil_grading_pad_skylight_curtain_wall_and_dxf_tin_actions_work() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+
+        // 1. Balance civil grading pad against Meridian site TIN (|net| < 1 m^3).
+        let pad_msg = state.balance_civil_grading_pad(16.0, 12.0)?;
+        assert!(pad_msg.contains("Balanced 16.0x12.0 m pad"));
+        let site = crate::civil_detail::meridian_civil_site()?;
+        let pad = aecr_civil::GradingPad {
+            footprint_xy: vec![[1.0, -0.1], [17.0, -0.1], [17.0, 11.9], [1.0, 11.9]],
+            target_elev_m: 0.0,
+            cut_slope_h_to_v: 2.0,
+            fill_slope_h_to_v: 2.0,
+        };
+        let bal = pad.balance_cut_fill(&site.existing_tin, 0.25, 32)?;
+        assert!(bal.net_volume_m3.abs() < 1.0);
+
+        // 2. Roof skylight validation and daylight takeoff.
+        let sky_msg = state.add_roof_skylight([9.0, 6.0], 2.5, 1.8)?;
+        assert!(sky_msg.contains("SKY-01"));
+        assert!((state.skylight_daylight_total_m2 - 4.5).abs() < 1e-6);
+
+        // 3. Curtain wall edits: SplitVertical, MergeBays, SwapMullion, ReplaceDoor.
+        let cw_split =
+            state.edit_curtain_wall_demo(super::CurtainWallEditAction::SplitVertical {
+                col_idx: 0,
+                ratio: 0.5,
+            })?;
+        assert!(cw_split.contains("Split curtain wall vertical bay 0"));
+        let cw_merge = state.edit_curtain_wall_demo(super::CurtainWallEditAction::MergeBays {
+            col: 2,
+            row: 0,
+            col_span: 2,
+            row_span: 1,
+        })?;
+        assert!(cw_merge.contains("Merged curtain wall bays"));
+        let cw_mullion =
+            state.edit_curtain_wall_demo(super::CurtainWallEditAction::SwapMullion {
+                grid_key: "V1".to_owned(),
+                width_m: 0.08,
+                depth_m: 0.18,
+                material: "Steel RHS".to_owned(),
+            })?;
+        assert!(cw_mullion.contains("Swapped curtain wall mullion 'V1'"));
+        let cw_door = state.edit_curtain_wall_demo(super::CurtainWallEditAction::ReplaceDoor {
+            col: 1,
+            row: 0,
+            width_m: 1.0,
+            height_m: 1.7,
+        })?;
+        assert!(cw_door.contains("Replaced curtain wall panel (1,0)"));
+
+        // 4. ASCII DXF contour TIN import.
+        let sample_dxf = "\
+0\nSECTION\n2\nENTITIES\n\
+0\nLWPOLYLINE\n8\nCONTOUR\n38\n10.0\n10\n0.0\n20\n0.0\n10\n10.0\n20\n0.0\n\
+0\nLWPOLYLINE\n8\nCONTOUR\n38\n12.5\n10\n0.0\n20\n10.0\n10\n10.0\n20\n10.0\n\
+0\nENDSEC\n0\nEOF\n";
+        let dxf_msg = state.import_dxf_contours_tin(sample_dxf)?;
+        assert!(dxf_msg.contains("Imported DXF TIN: 2 contours"));
+        assert!(state.last_dxf_tin_summary.is_some());
         Ok(())
     }
 }

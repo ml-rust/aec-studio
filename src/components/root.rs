@@ -31,7 +31,8 @@ use crate::components::header::Header;
 use crate::components::inspector::Inspector;
 use crate::components::model_views::{
     AiDiffView, CivilSheetView, ClashCoordView, CodeAuditView, CommandLogView, CostBoq5DView,
-    PlanSheet2DView, PlanViewportPane, ScheduleView, SyncCdeView, TimeLinerView, VisualScriptView,
+    FamilyStudioView, PlanSheet2DView, PlanViewportPane, ScheduleView, SyncCdeView, TimeLinerView,
+    VisualScriptView,
 };
 use crate::components::sidebar::Sidebar;
 use crate::components::status_bar::StatusBar;
@@ -617,6 +618,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                             StudioView::TimeLiner => rsx! { TimeLinerView {} },
                             StudioView::VisualScript => rsx! { VisualScriptView {} },
                             StudioView::CommandLog => rsx! { CommandLogView {} },
+                            StudioView::FamilyStudio => rsx! { FamilyStudioView {} },
                         }
                     }
                     if has_drawer {

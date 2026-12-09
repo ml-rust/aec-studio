@@ -1043,6 +1043,7 @@ impl AppState {
             flipped: false,
             instance_overrides: overrides,
             phase: None,
+            adaptive_points: Vec::new(),
         };
         let (record, instance) =
             self.family_catalog
