@@ -18,6 +18,7 @@ pub mod gpu_compositor;
 pub mod gpu_sentinel;
 pub mod io;
 pub mod mep_detail;
+pub mod multiphysics_detail;
 pub mod rebar_detail;
 pub mod screenshots;
 pub mod shortcuts;
@@ -77,6 +78,9 @@ pub use io::{
     import_ifc_file, load_point_cloud_e57_stream, load_point_cloud_las_stream, open_project_store,
     pavilion_duct_summary, pick_export_file_path, pick_import_ifc_path, pick_open_aecr_path,
     pick_save_aecr_path, recover_project_store, save_project_store, set_headless_file_dialogs,
+};
+pub use multiphysics_detail::{
+    MultiphysicsAuditReport, run_multiphysics_suite, summarize_from_tier2,
 };
 pub use shortcuts::{
     KeyChord, NudgeStepKind, ShortcutAction, TWO_LETTER_CHORD_TIMEOUT_MS,

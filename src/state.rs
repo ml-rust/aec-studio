@@ -1662,6 +1662,9 @@ pub struct AppState {
     pub workspace_role: WorkspaceRole,
     /// Latest Tier 2 multi-physics verification report, if executed.
     pub last_tier2_report: Option<Tier2Report>,
+    /// Consolidated multiphysics audit report (seismic, pushover, foundations, annual energy,
+    /// daylight autonomy, and room acoustics), if executed.
+    pub multiphysics_report: Option<crate::multiphysics_detail::MultiphysicsAuditReport>,
     /// Active bottom dock tab.
     pub active_dock_tab: DockTab,
     /// Active UI color theme (`Dark` or `Light`).
@@ -2403,6 +2406,7 @@ impl AppState {
             overlay_states: BTreeMap::new(),
             workspace_role: WorkspaceRole::Structure,
             last_tier2_report: None,
+            multiphysics_report: None,
             active_dock_tab: DockTab::Diagnostics,
             theme: ThemeMode::Dark,
             studio_view: StudioView::Model3D,
@@ -5878,6 +5882,9 @@ impl AppState {
         let active_count = report.disciplines().iter().filter(|d| d.active).count();
         let diag_count = report.all_diagnostics().len();
         let verdict = if report.is_passed() { "PASS" } else { "FAIL" };
+        if let Some(mp) = crate::multiphysics_detail::summarize_from_tier2(&report) {
+            self.multiphysics_report = Some(mp);
+        }
         self.last_tier2_report = Some(report.clone());
         self.recompute_overlay_states();
         self.bump_overlay_revision();
@@ -5885,6 +5892,30 @@ impl AppState {
             "Tier 2 physics ({verdict}): {active_count} active discipline(s), {diag_count} diagnostic(s)"
         );
         self.sync_domain_to_engine();
+        Ok(report)
+    }
+
+    /// Runs the multiphysics audit across seismic response-spectrum, pushover ductility,
+    /// shallow/pile foundations, ISO 52016-1 annual energy, Perez daylight autonomy, and
+    /// ISO 3382 room acoustics.
+    ///
+    /// Uses active multiphysics specs from [`Self::last_tier2_report`] when present, otherwise
+    /// evaluates the built-in reference suite via
+    /// [`crate::multiphysics_detail::run_multiphysics_suite`].
+    pub fn run_multiphysics_audit(
+        &mut self,
+    ) -> Result<crate::multiphysics_detail::MultiphysicsAuditReport, AppError> {
+        let report = if let Some(live) = self
+            .last_tier2_report
+            .as_ref()
+            .and_then(crate::multiphysics_detail::summarize_from_tier2)
+        {
+            live
+        } else {
+            crate::multiphysics_detail::run_multiphysics_suite().map_err(AppError::InvalidInput)?
+        };
+        self.multiphysics_report = Some(report.clone());
+        self.status_message = report.summary_line();
         Ok(report)
     }
 

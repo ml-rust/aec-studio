@@ -87,6 +87,7 @@ enum PaletteAction {
     ToggleDxfUnderlay,
     ToggleTheme,
     RunTier2Physics,
+    RunMultiphysicsAudit,
     ExportBoqXlsx,
     ExportBbsCsv,
     ExportIfcRebar,
@@ -434,6 +435,14 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         shortcut: None,
         icon: PaletteIcon::Play,
         action: PaletteAction::RunTier2Physics,
+    },
+    PaletteEntry {
+        id: "eng-multiphysics-audit",
+        category: PaletteCategory::EngineeringAndExports,
+        label: "Run Multiphysics Audit (Seismic, Energy, Daylight, Acoustics)",
+        shortcut: None,
+        icon: PaletteIcon::Play,
+        action: PaletteAction::RunMultiphysicsAudit,
     },
     PaletteEntry {
         id: "eng-export-boq-xlsx",
@@ -784,6 +793,11 @@ fn execute_palette_action(app: &mut AppState, action: PaletteAction) {
                 app.status_message = format!("Physics error: {err}");
             }
         }
+        PaletteAction::RunMultiphysicsAudit => {
+            if let Err(err) = app.run_multiphysics_audit() {
+                app.status_message = format!("Multiphysics error: {err}");
+            }
+        }
         PaletteAction::ExportBoqXlsx => {
             export_with_dialog_status(
                 app,
@@ -885,7 +899,12 @@ mod tests {
 
     #[test]
     fn palette_entries_cover_all_commands() {
-        assert_eq!(PALETTE_ENTRIES.len(), 48);
+        assert_eq!(PALETTE_ENTRIES.len(), 49);
+        assert!(
+            PALETTE_ENTRIES
+                .iter()
+                .any(|e| e.label == "Run Multiphysics Audit (Seismic, Energy, Daylight, Acoustics)")
+        );
         assert!(
             PALETTE_ENTRIES
                 .iter()

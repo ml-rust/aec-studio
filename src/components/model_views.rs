@@ -3558,7 +3558,7 @@ pub fn CodeAuditView() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
 
-    let ((pass, fail, stale), records, has_tier2, audit_mode, ids_audit) = {
+    let ((pass, fail, stale), records, has_tier2, audit_mode, ids_audit, multiphysics_report) = {
         let app = state.read();
         let recs: Vec<_> = app.verification.records().values().cloned().collect();
         (
@@ -3567,6 +3567,7 @@ pub fn CodeAuditView() -> Element {
             app.last_tier2_report.is_some(),
             app.code_audit_mode,
             app.ids_audit.clone(),
+            app.multiphysics_report.clone(),
         )
     };
 
@@ -3745,6 +3746,49 @@ pub fn CodeAuditView() -> Element {
                 {render_beam_diagram_card()}
 
                 {render_multi_discipline_telemetry_strip()}
+
+                if let Some(mp) = multiphysics_report.as_ref() {
+                    {
+                        let mp_badge_cls = if mp.passed {
+                            "pill-badge badge-success"
+                        } else {
+                            "pill-badge badge-danger"
+                        };
+                        let mp_badge_lbl = if mp.passed { "PASS" } else { "FAIL" };
+                        let mp_struct_line = format!(
+                            "Seismic Vb {:.1} kN (meff {:.0}%) · Pushover {:.1} kN (μ {:.2}) · Fdn D/C {:.2} ({})",
+                            mp.seismic_base_shear_kn,
+                            mp.seismic_effective_mass_ratio * 100.0,
+                            mp.pushover_peak_base_shear_kn,
+                            mp.pushover_ductility_demand,
+                            mp.max_foundation_utilization,
+                            mp.foundations_checked,
+                        );
+                        let mp_env_line = format!(
+                            "ISO 52016-1 Heat {:.0} / Cool {:.0} kWh · sDA {:.0}% / ASE {:.0}% · RT60 {:.2} s / STI {:.2}",
+                            mp.annual_heating_kwh,
+                            mp.annual_cooling_kwh,
+                            mp.daylight_sda_percent,
+                            mp.daylight_ase_percent,
+                            mp.mid_freq_rt60_s,
+                            mp.min_sti,
+                        );
+                        rsx! {
+                            div { class: "studio-card audit-telemetry-card",
+                                div { class: "card-header",
+                                    span { class: "card-title", "Multiphysics Telemetry (Seismic · Energy · Daylight · Acoustics)" }
+                                    span { class: "{mp_badge_cls}", "{mp_badge_lbl}" }
+                                }
+                                div { class: "card-body audit-telemetry-body",
+                                    div { class: "plan-sheet-meta audit-telemetry-meta",
+                                        span { class: "field-value-mono tabular-nums audit-nowrap", "{mp_struct_line}" }
+                                        span { class: "field-label tabular-nums audit-nowrap", "{mp_env_line}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 div { class: "studio-card table-card audit-registry-card",
                     div { class: "card-header",

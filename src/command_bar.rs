@@ -61,6 +61,8 @@ pub enum ParsedCommand {
     Section,
     /// Run live Tier 2 multi-physics verification (`femr`/`electr`/`mepr`).
     Verify,
+    /// Run multiphysics audit (seismic, pushover, foundations, annual energy, daylight, acoustics).
+    Multiphysics,
     /// Activate an interactive viewport [`AuthoringTool`].
     Tool(AuthoringTool),
     /// Cancel the active interactive authoring tool and return to [`AuthoringTool::Select`].
@@ -337,6 +339,10 @@ pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
         "verify" => {
             expect_args::<0>(verb, args)?;
             Ok(ParsedCommand::Verify)
+        }
+        "multiphysics" | "seismic" | "energy-annual" | "daylight" | "acoustics" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::Multiphysics)
         }
         "tool" => {
             let [raw_tool] = expect_args(verb, args)?;
@@ -751,6 +757,10 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
         ParsedCommand::Verify => {
             let _ = state.run_tier2_verification()?;
             state.status_message.clone()
+        }
+        ParsedCommand::Multiphysics => {
+            let report = state.run_multiphysics_audit()?;
+            report.summary_line()
         }
         ParsedCommand::Tool(tool) => {
             state.set_authoring_tool(tool);
@@ -1995,6 +2005,33 @@ mod tests {
         let kf_msg = execute_command_line(&mut state, "walkthrough-keyframe")?;
         assert!(kf_msg.contains("Captured walkthrough keyframe"));
         assert_eq!(state.walkthrough_path.keyframes.len(), prev_kfs + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn multiphysics_command_aliases_and_execution() -> Result<(), AppError> {
+        for alias in [
+            "multiphysics",
+            "seismic",
+            "energy-annual",
+            "daylight",
+            "acoustics",
+        ] {
+            assert_eq!(parse_command_line(alias)?, ParsedCommand::Multiphysics);
+        }
+
+        let mut state = AppState::with_demo_scene()?;
+        let msg = execute_command_line(&mut state, "multiphysics")?;
+        assert!(msg.contains("Vb="));
+        assert!(msg.contains("Pushover="));
+        assert!(msg.contains("Fdn="));
+        assert!(msg.contains("Heat="));
+        assert!(msg.contains("Cool="));
+        assert!(msg.contains("sDA="));
+        assert!(msg.contains("ASE="));
+        assert!(msg.contains("RT60="));
+        assert!(msg.contains("STI="));
+        assert!(state.multiphysics_report.is_some());
         Ok(())
     }
 }

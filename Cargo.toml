@@ -21,16 +21,16 @@ default = []
 video = ["dep:vidr"]
 
 [dependencies]
-aecr = { version = "0.27", features = ["wgpu", "store", "bcf-rest"] }
-aecr-ai = "0.27"
-aecr-arch = "0.27"
-aecr-axp = "0.27"
-aecr-civil = "0.27"
-aecr-cost = "0.27"
-aecr-draw = "0.27"
-aecr-pig = { version = "0.27", default-features = false, features = ["store"] }
-aecr-sync = { version = "0.27", features = ["client"] }
-aecr-view = { version = "0.27", features = ["wgpu"] }
+aecr = { version = "0.28", features = ["wgpu", "store", "bcf-rest"] }
+aecr-ai = "0.28"
+aecr-arch = "0.28"
+aecr-axp = "0.28"
+aecr-civil = "0.28"
+aecr-cost = "0.28"
+aecr-draw = "0.28"
+aecr-pig = { version = "0.28", default-features = false, features = ["store"] }
+aecr-sync = { version = "0.28", features = ["client"] }
+aecr-view = { version = "0.28", features = ["wgpu"] }
 anyrender = "0.15"
 anyrender_vello_cpu = "0.19"
 anyrender_vello_gpu = "0.12"
@@ -46,7 +46,7 @@ dioxus-native = { version = "0.8.0-alpha.4", features = ["prelude"] }
 electr = { version = "0.2", default-features = false }
 ifcr = { version = "0.6", default-features = false }
 kurbo = "0.13"
-mepr = { version = "0.2", default-features = false }
+mepr = { version = "0.3", default-features = false }
 numr = { version = "1.1", default-features = false, features = ["wgpu", "wgpu-raw-interop"] }
 parley = { version = "0.13", default-features = false, features = ["std"] }
 peniko = "0.6"
@@ -62,7 +62,7 @@ vidr = { version = "0.1.2", optional = true, features = ["mp4", "cpu-av1"] }
 wgpu_context = "0.11"
 
 [dev-dependencies]
-aecr-sync = { version = "0.27", features = ["server"] }
+aecr-sync = { version = "0.28", features = ["server"] }
 
 [lints.rust]
 unsafe_code = "forbid"

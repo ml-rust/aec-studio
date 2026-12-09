@@ -865,6 +865,14 @@ pub fn Inspector() -> Element {
                             format!("{m_neg_abs:.1} / {m_rd_neg_knm:.1} kN·m ({m_neg_dc:.2})");
                         let v_summary =
                             format!("{BEAM_GOVERNING_V_ED_KN:.1} / {v_rds_kn:.1} kN ({v_dc:.2})");
+                        let mp_structural = state
+                            .read()
+                            .last_tier2_report
+                            .as_ref()
+                            .and_then(|r| r.structural_summary)
+                            .filter(|s| {
+                                s.seismic_base_shear_kn.is_some() || s.foundations_checked > 0
+                            });
                         rsx! {
                             div { class: "section-subtitle", "Eurocode 2 Design Check" }
                             div { class: "dc-ratio-banner",
@@ -915,6 +923,25 @@ pub fn Inspector() -> Element {
                                     span { class: "field-value-mono", "SLS 01" }
                                     span { class: "field-label", "δ_SLS" }
                                     span { class: "field-value-mono tabular-nums", "1.8 mm (H/2000)" }
+                                }
+                            }
+                            if let Some(s) = mp_structural {
+                                div { class: "section-subtitle", "Seismic & Foundations" }
+                                div { class: "form-grid",
+                                    if let Some(vb) = s.seismic_base_shear_kn {
+                                        span { class: "field-label", "Seismic V_b" }
+                                        span { class: "field-value-mono tabular-nums", "{vb:.1} kN" }
+                                    }
+                                    if let Some(mu) = s.pushover_ductility_demand {
+                                        span { class: "field-label", "Pushover μ" }
+                                        span { class: "field-value-mono tabular-nums", "{mu:.2}" }
+                                    }
+                                    if s.foundations_checked > 0 {
+                                        span { class: "field-label", "Foundations" }
+                                        span { class: "field-value-mono tabular-nums",
+                                            "{s.foundations_checked} · D/C {s.max_foundation_utilization.unwrap_or(0.0):.2}"
+                                        }
+                                    }
                                 }
                             }
                         }
