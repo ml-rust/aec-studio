@@ -7,6 +7,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-09
+
+### Added
+
+- `viewport`: add Cook-Torrance GGX PBR shading with per-instance material override storage buffer (`@binding(8)`) and multi-sample cavity ambient occlusion (`evaluate_ssao_cavity`) in the WGSL GPU compositor.
+- `sun-path`: add `SunPathState` solar altitude/azimuth evaluation via `mepr::thermal::solar` driving dynamic viewport directional lighting (`sun` command).
+- `materials`: add undo-safe per-element PBR material overrides (`set_node_pbr_material`, `pbr` command) backed by `Command::SetMaterialOverride`.
+- `walkthrough`: add Catmull-Rom `CameraPath` keyframe capture (`capture_walkthrough_keyframe`, `walkthrough-keyframe` command) and opt-in pure-Rust AV1/MP4 export (`--features video`, `export_walkthrough_mp4` via `vidr`).
+
+### Changed
+
+- `deps`: upgrade workspace engine dependencies to `aecr 0.27`.
+
 ## [0.26.0] - 2026-12-09
 
 ### Added
