@@ -101,7 +101,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aec-studio"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "aecr",
  "aecr-ai",
@@ -144,9 +144,9 @@ dependencies = [
 
 [[package]]
 name = "aecr"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e99c4ad5619a4a6c722985739e6ed4612399b6555ce2de5671d9a278e55ac38"
+checksum = "09a1d8a724a258a964930ea1b53df3251e51676b043c7119311235076add5270"
 dependencies = [
  "aecr-ai",
  "aecr-arch",
@@ -173,9 +173,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-ai"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bfdacdb97147c3ee5a121aaa3319a5237f6c2cfa001950c0514d6b5fd3830380"
+checksum = "86fa054fc6c3daebd11772cff8c73199261da7534d90ac9c77fd362301381e42"
 dependencies = [
  "aecr-codes",
  "aecr-cost",
@@ -188,9 +188,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-arch"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf3bacc649edb309d725021d8f99ee87faba36b58000e24047b15f180be88db8"
+checksum = "bd9282169045363ca8e571b2d21e62fa5e9d941f530b42d0f061bdc3003870ef"
 dependencies = [
  "aecr-codes",
  "aecr-cost",
@@ -203,9 +203,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-axp"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cde350dc0467f17c25974ad6a308b28515f2c80c9e6f9c56bd66489bf7e9aa23"
+checksum = "1a6a34e3a36924528796eb55287ffb5a560a6d111945012e7014cf7f7715f464"
 dependencies = [
  "aecr",
  "aecr-ai",
@@ -235,13 +235,14 @@ dependencies = [
 
 [[package]]
 name = "aecr-civil"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a987c6c5dbc3e41af64034e94db540d21d8f32c93b301dc7d56e37d63a7018e1"
+checksum = "a7e7c07331632ff7f5daa82fc344ba5c730feadd18feded37623e20a7fcecbf3"
 dependencies = [
  "aecr-cost",
  "aecr-pig",
  "hydr",
+ "laz",
  "numr",
  "rayon",
  "serde",
@@ -252,9 +253,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-codes"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77c18db0f35505961d9caee118b9aae90d3bf83aa5185fb96986331f61540277"
+checksum = "6ca823a6ae4b7d54ff55df766a886c1a379dec207d0c2323f7eb3badb1da544f"
 dependencies = [
  "aecr-pig",
  "serde",
@@ -265,9 +266,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-cost"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ae4401a174ffa21e39e6ea509b949629b0b65ac400277b517b8157c17906cb2"
+checksum = "7093d8bdedd8332165afe361419b6ae9c2a857d230d98f70e82bea7d948f3a34"
 dependencies = [
  "aecr-pig",
  "matlr",
@@ -278,9 +279,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-draw"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03040decc83a5f64ddb149e72b1dfb7b4a4c8686bb91e0110bc383888c089488"
+checksum = "832933bc599134cfb3b53c9494d0c18f25ef8deb1a1024921d6379248aea91ca"
 dependencies = [
  "aecr-arch",
  "aecr-pig",
@@ -292,9 +293,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-pig"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a090e8710a7ffd241e9dfb258fdc534ba13bff834f5c6cbadc09c2b9fcee0ff"
+checksum = "e6a402756874495a04454f7d8c1e199099332d3e8f42ce38ca858e8f1c8497b2"
 dependencies = [
  "cadr",
  "electr",
@@ -314,9 +315,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-sync"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24144f89db75c2dc600a04a4672495a6ee56f1a8a7071945eb98f2ed8c86ca7d"
+checksum = "9fa81b02245f2ba59471fda9f5d8f1ee8a3e726f37e450b06b95d6c5447263bd"
 dependencies = [
  "aecr-pig",
  "axum",
@@ -332,9 +333,9 @@ dependencies = [
 
 [[package]]
 name = "aecr-view"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cac3295f9ab4754a395a5cbf58a22e1cdb52144d299705a52848129b99db5f0a"
+checksum = "763e2acecf14e0735278f816de175f5d5e707d0f415996dac44ca7bcdfb39ca1"
 dependencies = [
  "aecr-ai",
  "aecr-pig",
@@ -3166,9 +3167,9 @@ dependencies = [
 
 [[package]]
 name = "ifcr"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0368febc6c1bbcab50e673aa75121ed1ee6657291a68493175a14511c494aca"
+checksum = "7f7e996cb4d48c2118e87e77a6f1a4b08d211349a2e809f5e33142a76c571f89"
 dependencies = [
  "flate2",
  "ifcr-geom",
@@ -3182,9 +3183,9 @@ dependencies = [
 
 [[package]]
 name = "ifcr-geom"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ea9b7ae5dc7a880361334ef2075b28b86236bd1e87024b9ac7eaada44a7dfd6"
+checksum = "01a79822e790fc34fccee6add98e98160c5731a6d79f132c890d71c32e9137a4"
 dependencies = [
  "ifcr-schema",
  "ifcr-step",
@@ -3195,9 +3196,9 @@ dependencies = [
 
 [[package]]
 name = "ifcr-ids"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e34f7784d89483051a6b6192a31411b4db0e392b48d0dd39de967750c6f43d83"
+checksum = "a3ffd994a8f13c16c3eb7353b5cebd8502815850ab26c56925a89022a31761e5"
 dependencies = [
  "ifcr-schema",
  "ifcr-step",
@@ -3206,9 +3207,9 @@ dependencies = [
 
 [[package]]
 name = "ifcr-schema"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c02225eb21c9be53bc97b13cdf9da86f48d2b350fd656adbffe15bb73964e9f"
+checksum = "dee7c80c8cc5a957872ae494ba232d584309dfc68779d46d66352f2dcbdfa56e"
 dependencies = [
  "ifcr-step",
  "thiserror 2.0.21",
@@ -3216,9 +3217,9 @@ dependencies = [
 
 [[package]]
 name = "ifcr-step"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b790ce2eb36bd87ec4d17dada49df72997a885d03cc112ce45b72863a353b294"
+checksum = "f0189d262ffb247efb90aa31b2b2b4463d014ffc108223c3e8592db2ca37ebf1"
 dependencies = [
  "rayon",
  "thiserror 2.0.21",
@@ -3507,6 +3508,16 @@ dependencies = [
  "enumflags2",
  "libc",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "laz"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0dccd63a9175618371557b3e92b61ab4e7cffb459d8d2d32ec4e39feaddc61b2"
+dependencies = [
+ "byteorder",
+ "num-traits",
 ]
 
 [[package]]

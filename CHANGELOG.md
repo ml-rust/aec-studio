@@ -7,6 +7,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-09
+
+### Added
+
+- `typography`: switch bundled UI font stack to **Geist** (`400`/`500`/`600`/`700`) + **JetBrains Mono** (`400`) at `12px / 1.35` base scale with optional `AECR_FONT_DIR` / `AECR_FONT_FAMILY` overrides (`src/fonts.rs`).
+- `point-cloud`: add `PointCloudGpuRing` fixed-VRAM slot pool, 3-frame `wgpu::Buffer` staging ring, LRU slot eviction, and circular-disc `vs_point_cloud_rte` / `fs_point_cloud` WGSL pipeline (`<0.2 mm` precision at UTM `5,000 km`, `src/gpu_compositor.rs`).
+- `input`: add `winit 0.31` OS drag-and-drop file import (`.ifc`, `.dxf`, `.stl`, `.obj`, `.glb`, `.las`, `.laz`, `.e57`, `.aecrt`) with viewport drop overlay and copyable error banner, plus continuous exponential trackpad/wheel normalization (`Pixels`/`Lines`/`Pages`, pinch `Ctrl+Wheel`, horizontal pan).
+- `screenshots`: add `studio-panel-schedule` Dark and Light captures (`48` total PNGs) covering the `DB-L02` Panel Schedule table.
+
+### Changed
+
+- `deps`: upgrade workspace engine dependencies to `aecr 0.22` and `ifcr 0.6`.
+
+### Fixed
+
+- `hidpi`: separate physical render dimensions from logical CSS pointer coordinates across `1.0x`/`1.25x`/`1.5x`/`2.0x` display scale factors in `AecrViewportWidget::paint` (`src/viewport_bridge.rs`).
+- `ui`: widen schedule filter input to prevent placeholder ellipsis clipping, replace `Units` caret with inline SVG chevron, tighten `C-204` revision cloud clearance from Grid `A` bubble, align floating AI Assistant top edge with ViewCube (`top: 10px`), and render HTML subscripts (`I″k3`, `ip`) in electrical telemetry.
+
 ## [0.21.0] - 2026-12-09
 
 ### Added
