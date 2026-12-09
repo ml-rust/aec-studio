@@ -7,6 +7,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-09
+
+### Added
+
+- `physics`: add `MultiphysicsAuditReport`, `run_multiphysics_suite()`, `summarize_from_tier2()`, and `AppState::run_multiphysics_audit()` exercising Eurocode 8 / ASCE 7 response spectrum, plastic-hinge pushover + N2 performance point, shallow/pile foundation design, ISO 52016-1 8760-hour annual energy, Perez daylight autonomy (`sDA`/`ASE`), and ISO 3382 room acoustics (`src/multiphysics_detail.rs`).
+- `commands`: add `multiphysics` (`seismic`, `energy-annual`, `daylight`, `acoustics`) command-bar aliases and `Run Multiphysics Audit` command-palette action, plus conditional telemetry in `CodeAuditView` and `InspectorTab::Results`.
+
+### Changed
+
+- `deps`: upgrade workspace engine dependencies to `aecr 0.28` and `mepr 0.3`.
+
 ## [0.27.0] - 2026-12-09
 
 ### Added
