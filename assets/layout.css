@@ -545,13 +545,36 @@ kbd {
   margin-bottom: 10px;
 }
 
+.vec3-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.vec3-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
 .vec3-row {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px;
+  gap: 6px;
   align-items: center;
   min-height: 28px;
   flex-shrink: 0;
+}
+
+.vec3-cell {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 0;
+  min-width: 0;
+  height: 28px;
 }
 
 .section-face-row {

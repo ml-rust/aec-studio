@@ -7,6 +7,7 @@ use dioxus_native::prelude::*;
 
 use crate::authoring::AuthoringTool;
 use crate::state::{AppState, BottomDrawerTab};
+use crate::units::format_length_si;
 
 fn selected_node_anchor(node: &PigNode) -> Option<[f64; 3]> {
     match &node.payload {
@@ -40,11 +41,6 @@ fn selected_node_anchor(node: &PigNode) -> Option<[f64; 3]> {
     }
 }
 
-fn format_mm_coord(meters: f64) -> i64 {
-    let mm = (meters * 1000.0).round() as i64;
-    if mm == 0 { 0 } else { mm }
-}
-
 /// Bottom `28px` studio status bar.
 #[component]
 pub fn StatusBar() -> Element {
@@ -58,7 +54,7 @@ pub fn StatusBar() -> Element {
         target,
         snaps_enabled,
         ortho_enabled,
-        units,
+        unit_sys,
         scale,
         active_tool,
     ) = {
@@ -103,14 +99,14 @@ pub fn StatusBar() -> Element {
             cursor,
             app.snaps_enabled,
             app.ortho_enabled,
-            app.display_units.clone(),
+            app.display_unit_system,
             app.view_scale.clone(),
             app.authoring.active_tool,
         )
     };
-    let x_mm = format_mm_coord(target[0]);
-    let y_mm = format_mm_coord(target[1]);
-    let z_mm = format_mm_coord(target[2]);
+    let x_lbl = format_length_si(target[0], unit_sys);
+    let y_lbl = format_length_si(target[1], unit_sys);
+    let z_lbl = format_length_si(target[2], unit_sys);
 
     let drawer_btn = |tab: BottomDrawerTab| -> &'static str {
         if active_drawer == Some(tab) {
@@ -183,7 +179,7 @@ pub fn StatusBar() -> Element {
 
             div { class: "status-group",
                 span { class: "status-coords tabular-nums",
-                    "X: {x_mm}  Y: {y_mm}  Z: {z_mm}"
+                    "X: {x_lbl}  Y: {y_lbl}  Z: {z_lbl}"
                 }
                 span { class: "status-sep", "|" }
                 button {
@@ -212,7 +208,18 @@ pub fn StatusBar() -> Element {
                     "Axis Lock"
                 }
                 span { class: "status-sep", "|" }
-                span { class: "tabular-nums", "Units: {units}" }
+                button {
+                    class: "status-toggle status-units-btn tabular-nums",
+                    r#type: "button",
+                    title: "Cycle display unit system (mm / cm / m / ft-in / dec-ft)",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        let next = app.display_unit_system.next();
+                        app.set_display_unit_system(next);
+                    },
+                    span { "Units: {unit_sys.short_label()}" }
+                    span { class: "status-units-caret", "▾" }
+                }
                 span { class: "status-sep", "|" }
                 span { class: "tabular-nums", "{scale}" }
             }

@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use aecr_axp::{ActivityBus, WindowGeometry};
 use aecr_pig::{FamilyParamValue, SnapCandidate, SnapKind};
@@ -34,7 +35,9 @@ use crate::components::status_bar::StatusBar;
 use crate::components::toolstrip::Toolstrip;
 use crate::components::viewport::Viewport;
 use crate::gpu_sentinel::{GpuFallbackBanner, dismiss_fallback_banner, fallback_banner};
-use crate::shortcuts::{KeyChord, match_shortcut_for_focus};
+use crate::shortcuts::{
+    KeyChord, ShortcutAction, match_shortcut_for_focus, resolve_two_letter_chord_step,
+};
 use crate::state::{
     AppState, BottomDrawerTab, BrowserTab, DraftRecoveryBanner, InspectorTab, NavigationMode,
     OrthoViewMode, StudioView, ThemeMode, WorkspaceRole,
@@ -394,6 +397,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         plan_pane_title,
         plan_pane_scale,
         pending_recovery,
+        status_message,
     ) = {
         let current = state.read();
         sync_bridge(&bridge.read(), &current);
@@ -444,6 +448,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             plan_title,
             plan_scale,
             current.pending_draft_recovery.clone(),
+            current.status_message.clone(),
         )
     };
 
@@ -490,6 +495,9 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                 gpu_fallback_banner.set(None);
                             },
                         }
+                    }
+                    if is_error_status_message(&status_message) {
+                        ErrorToastBannerBar { message: status_message }
                     }
                     CenterTabBar {}
                     main { class: "studio-center-main",
@@ -889,6 +897,17 @@ fn CenterTabBar() -> Element {
     }
 }
 
+/// Returns `true` when `msg` represents an actionable error toast/status message.
+#[must_use]
+pub fn is_error_status_message(msg: &str) -> bool {
+    let lower = msg.trim().to_ascii_lowercase();
+    !lower.is_empty()
+        && (lower.contains("error:")
+            || lower.contains("failed:")
+            || lower.starts_with("error ")
+            || lower.starts_with("failed "))
+}
+
 /// Non-intrusive crash-recovery startup prompt rendered when `DRAFT_WAL` contains an unrecovered draft.
 #[component]
 fn DraftRecoveryBannerBar(banner: DraftRecoveryBanner) -> Element {
@@ -899,12 +918,20 @@ fn DraftRecoveryBannerBar(banner: DraftRecoveryBanner) -> Element {
     } else {
         "STALE DRAFT"
     };
+    let summary_text = banner.summary;
 
     rsx! {
         div { class: "draft-recovery-banner",
             div { class: "draft-recovery-info",
                 span { class: "pill-badge badge-warning", "{badge_text}" }
-                span { class: "draft-recovery-text truncate", "{banner.summary}" }
+                input {
+                    class: "draft-recovery-input tabular-nums",
+                    r#type: "text",
+                    readonly: true,
+                    value: "{summary_text}",
+                    onfocusin: move |_| state.write().set_text_input_focused(true),
+                    onfocusout: move |_| state.write().set_text_input_focused(false),
+                }
             }
             div { class: "draft-recovery-actions",
                 button {
@@ -976,6 +1003,38 @@ fn GpuFallbackBannerBar(banner: GpuFallbackBanner, on_dismiss: EventHandler<()>)
     }
 }
 
+/// Dismissible error toast banner with selectable read-only copyable diagnostic details.
+#[component]
+fn ErrorToastBannerBar(message: String) -> Element {
+    let mut state = use_context::<Signal<AppState>>();
+
+    rsx! {
+        div { class: "error-toast-banner",
+            div { class: "error-toast-info",
+                span { class: "pill-badge badge-danger", "ERROR" }
+                input {
+                    class: "error-toast-input tabular-nums",
+                    r#type: "text",
+                    readonly: true,
+                    value: "{message}",
+                    onfocusin: move |_| state.write().set_text_input_focused(true),
+                    onfocusout: move |_| state.write().set_text_input_focused(false),
+                }
+            }
+            div { class: "draft-recovery-actions",
+                button {
+                    class: "btn",
+                    r#type: "button",
+                    onclick: move |_| {
+                        state.write().status_message = "Ready".to_owned();
+                    },
+                    "Dismiss"
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn GlobalShortcutsHost() -> Element {
     let mut state = use_context::<Signal<AppState>>();
@@ -983,8 +1042,14 @@ fn GlobalShortcutsHost() -> Element {
     let assistant_ctx = try_consume_context::<Signal<AssistantUiState>>();
     let window_ctx = try_consume_context::<Arc<dyn Window>>();
     let mut modifiers = use_signal(ModifiersState::empty);
+    let mut pending_chord: Signal<Option<(char, Instant)>> = use_signal(|| None);
 
     dioxus_native::use_window_event(move |event, _target| match event {
+        WindowEvent::Focused(focused) => {
+            if !focused {
+                pending_chord.set(None);
+            }
+        }
         WindowEvent::Moved(_)
         | WindowEvent::SurfaceResized(_)
         | WindowEvent::ScaleFactorChanged { .. } => {
@@ -1021,14 +1086,21 @@ fn GlobalShortcutsHost() -> Element {
                 let app = state.read();
                 (app.text_input_focused, app.navigation_mode)
             };
+            if text_focused {
+                pending_chord.set(None);
+            }
             let Some(chord) = KeyChord::from_winit(key_event, *modifiers.read()) else {
                 return;
             };
+            if chord.key == "escape" {
+                pending_chord.set(None);
+            }
             if nav_mode != NavigationMode::Orbit
                 && !text_focused
                 && !chord.primary_mod
                 && !chord.alt
             {
+                pending_chord.set(None);
                 let step = if chord.shift { 1.5 } else { 0.5 };
                 let delta = match chord.key.as_str() {
                     "w" => Some((step, 0.0, 0.0)),
@@ -1048,14 +1120,43 @@ fn GlobalShortcutsHost() -> Element {
                     return;
                 }
             }
-            if !key_event.repeat
-                && let Some(action) = match_shortcut_for_focus(&chord, text_focused)
+            if !text_focused
+                && !chord.primary_mod
+                && !chord.alt
+                && !chord.shift
+                && let Some(ch) = chord.key.chars().next()
+                && chord.key.len() == 1
+                && ch.is_ascii_alphabetic()
             {
-                let mut app = state.write();
-                if let Err(err) = app.execute_shortcut(action) {
-                    app.status_message = format!("Shortcut error: {err}");
+                if !key_event.repeat {
+                    let mut buffered = *pending_chord.peek();
+                    let action_opt =
+                        resolve_two_letter_chord_step(&mut buffered, ch, Instant::now());
+                    pending_chord.set(buffered);
+                    if let Some(action) = action_opt {
+                        let mut app = state.write();
+                        if let Err(err) = app.execute_shortcut(action) {
+                            app.status_message = format!("Shortcut error: {err}");
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                        return;
+                    }
+                    if buffered.is_some() {
+                        return;
+                    }
                 }
-                sync_bridge(&bridge.read(), &app);
+            } else {
+                pending_chord.set(None);
+            }
+            if let Some(action) = match_shortcut_for_focus(&chord, text_focused) {
+                let allow_repeat = matches!(action, ShortcutAction::NudgeSelected { .. });
+                if !key_event.repeat || allow_repeat {
+                    let mut app = state.write();
+                    if let Err(err) = app.execute_shortcut(action) {
+                        app.status_message = format!("Shortcut error: {err}");
+                    }
+                    sync_bridge(&bridge.read(), &app);
+                }
             }
         }
         _ => {}
@@ -1348,6 +1449,31 @@ mod tests {
     #[test]
     fn gpu_fallback_banner_headless_vdom_rebuilds_cleanly() {
         let mut dom = VirtualDom::new(GpuFallbackBannerHarness);
+        dom.rebuild_in_place();
+    }
+
+    #[component]
+    fn ErrorToastBannerHarness() -> Element {
+        let Ok(initial_state) = AppState::with_demo_scene() else {
+            return rsx! {};
+        };
+        let _state = use_context_provider(|| Signal::new(initial_state));
+        rsx! {
+            super::ErrorToastBannerBar {
+                message: "Edit error: invalid length 'xyz'".to_owned(),
+            }
+        }
+    }
+
+    #[test]
+    fn error_toast_banner_renders_selectable_readonly_details() {
+        assert!(super::is_error_status_message(
+            "Edit error: invalid length 'xyz'"
+        ));
+        assert!(!super::is_error_status_message(
+            "Ready — Meridian Office loaded"
+        ));
+        let mut dom = VirtualDom::new(ErrorToastBannerHarness);
         dom.rebuild_in_place();
     }
 }

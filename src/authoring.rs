@@ -3,13 +3,15 @@
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_2;
 
+use aecr_arch::{LayerFunction, WallAssembly};
 use aecr_pig::{
     ActorId, AlignAxis, Command, ContentHash, ElementGuid, FamilyParamValue, MeasureResult, NodeId,
-    NodeKind, NodePayload, PigNode, PlaceInstanceSpec, SnapCandidate, SnapEngine, SnapMask,
-    SnapQuery, align_nodes, copy_nodes, linear_array, measure_between, mirror_nodes, move_nodes,
-    offset_wall, rotate_nodes, split_wall_at, trim_extend_wall_to_line,
+    NodeKind, NodePayload, PigGraph, PigNode, PlaceInstanceSpec, SnapCandidate, SnapEngine,
+    SnapMask, SnapQuery, align_nodes, copy_nodes, linear_array, measure_between, mirror_nodes,
+    move_nodes, offset_wall, rotate_nodes, split_wall_at, trim_extend_wall_to_line,
 };
 use aecr_view::Ray3;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::error::AppError;
@@ -223,6 +225,159 @@ impl AuthoringTool {
     }
 }
 
+/// Reference datum along a wall assembly's thickness used during authoring and inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum WallLocationLine {
+    /// Centerline of the full wall assembly.
+    #[default]
+    Centerline,
+    /// Exterior face of the structural core layers.
+    CoreFaceExterior,
+    /// Interior face of the structural core layers.
+    CoreFaceInterior,
+    /// Outermost exterior finish face.
+    FinishFaceExterior,
+    /// Innermost interior finish face.
+    FinishFaceInterior,
+}
+
+impl WallLocationLine {
+    /// All supported wall location-line options in inspector selector order.
+    pub const ALL: [Self; 5] = [
+        Self::Centerline,
+        Self::CoreFaceExterior,
+        Self::CoreFaceInterior,
+        Self::FinishFaceExterior,
+        Self::FinishFaceInterior,
+    ];
+
+    /// Stable lowercase identifier serialized onto `WallSpec` `CustomJson` payloads.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Centerline => "centerline",
+            Self::CoreFaceExterior => "core-face-exterior",
+            Self::CoreFaceInterior => "core-face-interior",
+            Self::FinishFaceExterior => "finish-face-exterior",
+            Self::FinishFaceInterior => "finish-face-interior",
+        }
+    }
+
+    /// Full human-readable label for status messages and tooltips.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Centerline => "Centerline",
+            Self::CoreFaceExterior => "Core Face: Exterior",
+            Self::CoreFaceInterior => "Core Face: Interior",
+            Self::FinishFaceExterior => "Finish Face: Exterior",
+            Self::FinishFaceInterior => "Finish Face: Interior",
+        }
+    }
+
+    /// Compact pill label displayed inside the `288px` Right Inspector.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Centerline => "Center",
+            Self::CoreFaceExterior => "Core Ext",
+            Self::CoreFaceInterior => "Core Int",
+            Self::FinishFaceExterior => "Fin Ext",
+            Self::FinishFaceInterior => "Fin Int",
+        }
+    }
+
+    /// Flips exterior/interior wall orientation on Spacebar press during `DrawWall`.
+    #[must_use]
+    pub const fn flip(self) -> Self {
+        match self {
+            Self::Centerline => Self::FinishFaceExterior,
+            Self::CoreFaceExterior => Self::CoreFaceInterior,
+            Self::CoreFaceInterior => Self::CoreFaceExterior,
+            Self::FinishFaceExterior => Self::FinishFaceInterior,
+            Self::FinishFaceInterior => Self::FinishFaceExterior,
+        }
+    }
+
+    /// Parses a serialized `WallLocationLine` code string case-insensitively.
+    #[must_use]
+    pub fn from_code(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "centerline" | "center" => Some(Self::Centerline),
+            "core-face-exterior" | "core_face_exterior" | "core-ext" => {
+                Some(Self::CoreFaceExterior)
+            }
+            "core-face-interior" | "core_face_interior" | "core-int" => {
+                Some(Self::CoreFaceInterior)
+            }
+            "finish-face-exterior" | "finish_face_exterior" | "finish-ext" => {
+                Some(Self::FinishFaceExterior)
+            }
+            "finish-face-interior" | "finish_face_interior" | "finish-int" => {
+                Some(Self::FinishFaceInterior)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Computes the signed centerline offset (in meters) from `line` to the wall assembly centerline.
+///
+/// Positive offsets shift from exterior toward interior along the wall left-hand normal;
+/// [`WallLocationLine::Centerline`] returns `0.0`.
+#[must_use]
+pub fn wall_centerline_offset_m(assembly: &WallAssembly, line: WallLocationLine) -> f64 {
+    let total = assembly.total_thickness_m();
+    if assembly.layers.is_empty() || !total.is_finite() || total <= 0.0 {
+        return 0.0;
+    }
+    let half = 0.5 * total;
+    match line {
+        WallLocationLine::Centerline => 0.0,
+        WallLocationLine::FinishFaceExterior => half,
+        WallLocationLine::FinishFaceInterior => -half,
+        WallLocationLine::CoreFaceExterior => {
+            let Some(first_core) = assembly
+                .layers
+                .iter()
+                .position(|l| l.function == LayerFunction::Core)
+            else {
+                return 0.0;
+            };
+            let ext_thickness: f64 = assembly.layers[..first_core]
+                .iter()
+                .map(|l| l.thickness_m)
+                .sum();
+            half - ext_thickness
+        }
+        WallLocationLine::CoreFaceInterior => {
+            let Some(last_core) = assembly
+                .layers
+                .iter()
+                .rposition(|l| l.function == LayerFunction::Core)
+            else {
+                return 0.0;
+            };
+            let upto_core_end: f64 = assembly.layers[..=last_core]
+                .iter()
+                .map(|l| l.thickness_m)
+                .sum();
+            half - upto_core_end
+        }
+    }
+}
+
+/// Transient dashed CAD alignment ray displayed in the viewport overlay during live drafting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlignmentGuide {
+    /// World-space start point `[x, y, z]` in meters.
+    pub start_m: [f64; 3],
+    /// World-space end point `[x, y, z]` in meters.
+    pub end_m: [f64; 3],
+    /// Short inference caption (e.g. `"Ortho X (0°)"`, `"Align Y"`).
+    pub label: String,
+}
+
 /// Stateful interactive authoring session tracked on [`AppState`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuthoringSession {
@@ -238,6 +393,10 @@ pub struct AuthoringSession {
     pub last_measure: Option<MeasureResult>,
     /// Maximum Euclidean capture distance in meters for object snapping.
     pub snap_tolerance_m: f64,
+    /// Active wall reference alignment line used when drawing walls.
+    pub wall_location_line: WallLocationLine,
+    /// Active orthogonal and endpoint alignment guide rays for viewport overlay rendering.
+    pub alignment_guides: Vec<AlignmentGuide>,
 }
 
 impl Default for AuthoringSession {
@@ -249,7 +408,128 @@ impl Default for AuthoringSession {
             last_snap: None,
             last_measure: None,
             snap_tolerance_m: DEFAULT_AUTHORING_SNAP_TOLERANCE_M,
+            wall_location_line: WallLocationLine::Centerline,
+            alignment_guides: Vec::new(),
         }
+    }
+}
+
+impl AuthoringSession {
+    /// Computes orthogonal (`0°` / `90°`) and existing-endpoint alignment guides for `cursor`
+    /// within `tolerance_m`, updating and returning [`Self::alignment_guides`].
+    pub fn compute_alignment_guides(
+        &mut self,
+        graph: &PigGraph,
+        cursor: [f64; 3],
+        tolerance_m: f64,
+    ) -> &[AlignmentGuide] {
+        self.alignment_guides.clear();
+        if !cursor.iter().all(|v| v.is_finite()) || !tolerance_m.is_finite() || tolerance_m <= 0.0 {
+            return &self.alignment_guides;
+        }
+
+        if let Some(p0) = self.pending_start {
+            if (cursor[1] - p0[1]).abs() <= tolerance_m && (cursor[0] - p0[0]).abs() > 1e-4 {
+                self.alignment_guides.push(AlignmentGuide {
+                    start_m: p0,
+                    end_m: [cursor[0], p0[1], p0[2]],
+                    label: "Ortho X (0°)".to_owned(),
+                });
+            }
+            if (cursor[0] - p0[0]).abs() <= tolerance_m && (cursor[1] - p0[1]).abs() > 1e-4 {
+                self.alignment_guides.push(AlignmentGuide {
+                    start_m: p0,
+                    end_m: [p0[0], cursor[1], p0[2]],
+                    label: "Ortho Y (90°)".to_owned(),
+                });
+            }
+        }
+
+        let mut refs: Vec<[f64; 3]> = Vec::new();
+        for node in graph.nodes().values() {
+            match &node.payload {
+                NodePayload::BoxSolid { origin, size } => {
+                    refs.push([origin[0], origin[1], origin[2]]);
+                    refs.push([origin[0] + size[0], origin[1] + size[1], origin[2]]);
+                    refs.push([
+                        origin[0] + size[0] * 0.5,
+                        origin[1] + size[1] * 0.5,
+                        origin[2],
+                    ]);
+                }
+                NodePayload::CylinderSolid { origin, .. } => refs.push(*origin),
+                NodePayload::GridAxis { start, end, .. } => {
+                    refs.push([start[0], start[1], cursor[2]]);
+                    refs.push([end[0], end[1], cursor[2]]);
+                }
+                NodePayload::CustomJson(val) => {
+                    if let (Some(s), Some(e)) = (
+                        val.get("start").and_then(serde_json::Value::as_array),
+                        val.get("end").and_then(serde_json::Value::as_array),
+                    ) && s.len() >= 2
+                        && e.len() >= 2
+                        && let (Some(sx), Some(sy), Some(ex), Some(ey)) =
+                            (s[0].as_f64(), s[1].as_f64(), e[0].as_f64(), e[1].as_f64())
+                    {
+                        refs.push([sx, sy, cursor[2]]);
+                        refs.push([ex, ey, cursor[2]]);
+                    } else if let Some(arr) =
+                        val.get("origin").and_then(serde_json::Value::as_array)
+                        && arr.len() >= 3
+                        && let (Some(ox), Some(oy), Some(oz)) =
+                            (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
+                    {
+                        refs.push([ox, oy, oz]);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut best_x: Option<(f64, f64, [f64; 3])> = None;
+        let mut best_y: Option<(f64, f64, [f64; 3])> = None;
+        for pt in refs {
+            if !pt.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let dx = (cursor[0] - pt[0]).abs();
+            let dy = (cursor[1] - pt[1]).abs();
+            if dx <= tolerance_m && dy > 1e-3 {
+                let replace = match best_x {
+                    None => true,
+                    Some((bdx, bdy, _)) => dx < bdx || ((dx - bdx).abs() < 1e-9 && dy < bdy),
+                };
+                if replace {
+                    best_x = Some((dx, dy, pt));
+                }
+            }
+            if dy <= tolerance_m && dx > 1e-3 {
+                let replace = match best_y {
+                    None => true,
+                    Some((bdy, bdx, _)) => dy < bdy || ((dy - bdy).abs() < 1e-9 && dx < bdx),
+                };
+                if replace {
+                    best_y = Some((dy, dx, pt));
+                }
+            }
+        }
+
+        if let Some((_, _, pt)) = best_x {
+            self.alignment_guides.push(AlignmentGuide {
+                start_m: [pt[0], pt[1], cursor[2]],
+                end_m: [pt[0], cursor[1], cursor[2]],
+                label: "Align X".to_owned(),
+            });
+        }
+        if let Some((_, _, pt)) = best_y {
+            self.alignment_guides.push(AlignmentGuide {
+                start_m: [pt[0], pt[1], cursor[2]],
+                end_m: [cursor[0], pt[1], cursor[2]],
+                label: "Align Y".to_owned(),
+            });
+        }
+
+        &self.alignment_guides
     }
 }
 
@@ -348,6 +628,42 @@ impl AppState {
             .ok()?;
         let hit = ray_intersect_z_plane(&ray, self.placement_level_z_m())?;
         self.authoring.preview_cursor = Some(hit);
+        let tol = if self.snaps_enabled {
+            self.authoring.snap_tolerance_m
+        } else {
+            0.15
+        };
+        let _ = self
+            .authoring
+            .compute_alignment_guides(self.bus.graph(), hit, tol);
+        Some(hit)
+    }
+
+    /// Updates [`AuthoringSession::preview_cursor`] and [`AuthoringSession::alignment_guides`]
+    /// for active non-`Select` authoring tools during pointer hover.
+    pub fn update_authoring_preview_cursor(&mut self, x_px: f64, y_px: f64) -> Option<[f64; 3]> {
+        let tool = self.authoring.active_tool;
+        if tool == AuthoringTool::Select {
+            return None;
+        }
+        if tool == AuthoringTool::PlaceFamily {
+            return self.update_family_preview_cursor(x_px, y_px);
+        }
+        let (w, h) = self.viewport_size;
+        let ray = self
+            .camera
+            .screen_to_world_ray(x_px, y_px, f64::from(w.max(1)), f64::from(h.max(1)))
+            .ok()?;
+        let hit = ray_intersect_z_plane(&ray, self.active_level_z_m())?;
+        self.authoring.preview_cursor = Some(hit);
+        let tol = if self.snaps_enabled {
+            self.authoring.snap_tolerance_m
+        } else {
+            0.15
+        };
+        let _ = self
+            .authoring
+            .compute_alignment_guides(self.bus.graph(), hit, tol);
         Some(hit)
     }
 
@@ -356,6 +672,7 @@ impl AppState {
         self.authoring.active_tool = tool;
         self.authoring.pending_start = None;
         self.authoring.preview_cursor = None;
+        self.authoring.alignment_guides.clear();
         if !matches!(
             tool,
             AuthoringTool::Select
@@ -384,6 +701,7 @@ impl AppState {
     pub fn cancel_authoring_tool(&mut self) {
         self.authoring.pending_start = None;
         self.authoring.preview_cursor = None;
+        self.authoring.alignment_guides.clear();
         self.authoring.active_tool = AuthoringTool::Select;
         self.typed_dim.active = false;
         self.text_input_focused = false;
@@ -512,14 +830,17 @@ impl AppState {
         }
 
         let name = format!("Wall-{}", self.next_node_id().get());
-        let wall_id = self.create_wall(
+        let location_line = self.authoring.wall_location_line;
+        let wall_id = self.create_wall_with_location_line(
             &name,
             [start[0], start[1]],
             [snapped[0], snapped[1]],
             DEFAULT_WALL_HEIGHT_M,
             DEFAULT_WALL_THICKNESS_M,
+            location_line,
         )?;
         self.authoring.pending_start = None;
+        self.authoring.alignment_guides.clear();
         let msg = format!(
             "Created wall '{name}' (#{}) from ({:.2}, {:.2}) to ({:.2}, {:.2}) m",
             wall_id.get(),
@@ -569,6 +890,7 @@ impl AppState {
             rotation_rad,
             flipped: false,
             instance_overrides: overrides,
+            phase: None,
         };
         let (record, instance) =
             self.family_catalog
@@ -2021,6 +2343,97 @@ mod tests {
             }
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn wall_location_line_computes_exact_centerline_offsets_and_flips() {
+        use aecr_arch::{LayerFunction, WallAssembly, WallLayer};
+
+        use super::{WallLocationLine, wall_centerline_offset_m};
+
+        let assembly = WallAssembly {
+            name: "Insulated Brick Wall".to_owned(),
+            layers: vec![
+                WallLayer::new("Brick", LayerFunction::FinishExterior, 0.020, "Brick"),
+                WallLayer::new(
+                    "Insulation",
+                    LayerFunction::Insulation,
+                    0.050,
+                    "MineralWool",
+                ),
+                WallLayer::new("Core", LayerFunction::Core, 0.150, "Concrete"),
+                WallLayer::new("Plaster", LayerFunction::FinishInterior, 0.015, "Gypsum"),
+            ],
+        };
+        assert!(
+            (wall_centerline_offset_m(&assembly, WallLocationLine::Centerline) - 0.0).abs() < 1e-12
+        );
+        assert!(
+            (wall_centerline_offset_m(&assembly, WallLocationLine::FinishFaceExterior) - 0.1175)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (wall_centerline_offset_m(&assembly, WallLocationLine::FinishFaceInterior) + 0.1175)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (wall_centerline_offset_m(&assembly, WallLocationLine::CoreFaceExterior) - 0.0475)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (wall_centerline_offset_m(&assembly, WallLocationLine::CoreFaceInterior) + 0.1025)
+                .abs()
+                < 1e-12
+        );
+
+        assert_eq!(
+            WallLocationLine::FinishFaceExterior.flip(),
+            WallLocationLine::FinishFaceInterior
+        );
+        assert_eq!(
+            WallLocationLine::FinishFaceInterior.flip(),
+            WallLocationLine::FinishFaceExterior
+        );
+        assert_eq!(
+            WallLocationLine::CoreFaceExterior.flip(),
+            WallLocationLine::CoreFaceInterior
+        );
+        assert_eq!(
+            WallLocationLine::CoreFaceInterior.flip(),
+            WallLocationLine::CoreFaceExterior
+        );
+        assert_ne!(
+            WallLocationLine::Centerline.flip(),
+            WallLocationLine::Centerline
+        );
+    }
+
+    #[test]
+    fn compute_alignment_guides_detects_orthogonal_and_endpoint_rays() -> Result<(), AppError> {
+        use super::AuthoringSession;
+
+        let state = AppState::with_demo_scene()?;
+        let mut session = AuthoringSession {
+            pending_start: Some([1.0, 2.0, 0.0]),
+            ..AuthoringSession::default()
+        };
+
+        // Cursor within tolerance of pending_start Y=2.0 -> Ortho X (0°) ray.
+        let guides_x = session.compute_alignment_guides(state.bus.graph(), [5.0, 2.05, 0.0], 0.2);
+        assert!(guides_x.iter().any(|g| g.label.contains("Ortho X")));
+
+        // Cursor within tolerance of pending_start X=1.0 -> Ortho Y (90°) ray.
+        let guides_y = session.compute_alignment_guides(state.bus.graph(), [1.05, 8.0, 0.0], 0.2);
+        assert!(guides_y.iter().any(|g| g.label.contains("Ortho Y")));
+
+        // Cursor aligned to demo scene grid/column X=6.0, Y=6.0 endpoint without pending_start.
+        session.pending_start = None;
+        let guides_ep = session.compute_alignment_guides(state.bus.graph(), [6.04, 3.0, 0.0], 0.2);
+        assert!(guides_ep.iter().any(|g| g.label == "Align X"));
         Ok(())
     }
 }

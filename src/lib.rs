@@ -24,6 +24,7 @@ pub mod shortcuts;
 pub mod state;
 pub mod sync_http;
 pub mod thermal_detail;
+pub mod units;
 pub mod viewport_bridge;
 pub mod virtual_table;
 
@@ -37,7 +38,8 @@ pub use assistant_state::{
     default_session_rkyv_path, format_token_count, shared_axp_tokio_rt,
 };
 pub use authoring::{
-    AuthoringSession, AuthoringTool, DEFAULT_AUTHORING_SNAP_TOLERANCE_M, ray_intersect_z_plane,
+    AlignmentGuide, AuthoringSession, AuthoringTool, DEFAULT_AUTHORING_SNAP_TOLERANCE_M,
+    WallLocationLine, ray_intersect_z_plane, wall_centerline_offset_m,
 };
 pub use automation::{
     AutomationManifest, AutomationServerGuard, automation_run_dir, build_studio_automation_state,
@@ -69,7 +71,11 @@ pub use io::{
     pick_open_aecr_path, pick_save_aecr_path, recover_project_store, save_project_store,
     set_headless_file_dialogs,
 };
-pub use shortcuts::{KeyChord, ShortcutAction, match_shortcut, match_shortcut_for_focus};
+pub use shortcuts::{
+    KeyChord, NudgeStepKind, ShortcutAction, TWO_LETTER_CHORD_TIMEOUT_MS,
+    is_two_letter_chord_prefix, match_shortcut, match_shortcut_for_focus, match_two_letter_chord,
+    resolve_two_letter_chord_step,
+};
 pub use state::{
     AppState, AppearanceProfile, AppearanceRule, CameraSignalState, DockTab, DraftRecoveryBanner,
     MeasureResult, MeasureState, NavigationMode, SelectionSignalState, StudioView, ThemeMode,
@@ -79,9 +85,10 @@ pub use sync_http::{
     sync_health, sync_remote_borrow, sync_remote_pull, sync_remote_push, sync_remote_push_as,
     sync_remote_release,
 };
+pub use units::{DisplayUnitSystem, format_input_si, format_length_si, parse_length_to_si};
 pub use viewport_bridge::{
     AecrViewportWidget, SharedViewportBridge, ViewportBridgeState, ViewportSnapshot,
-    render_cpu_rgba8,
+    diagnostic_missing_material_rgba, render_cpu_rgba8,
 };
 pub use virtual_table::{
     ColumnarFilterCache, ColumnarTextIndex, VirtualRowBuffer, VirtualSlice, VirtualTableWindow,

@@ -782,6 +782,7 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
                 rotation_rad: 0.0,
                 flipped: false,
                 instance_overrides: BTreeMap::new(),
+                phase: None,
             };
             let (record, instance) = state.family_catalog.place_instance(
                 &mut state.bus,

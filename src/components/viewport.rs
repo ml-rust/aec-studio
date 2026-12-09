@@ -20,6 +20,7 @@ use crate::state::{
     AppState, AppearanceProfile, CameraSignalState, NavigationMode, SelectionSignalState, ThemeMode,
 };
 use crate::thermal_detail::meridian_thermal_envelope;
+use crate::units::{DisplayUnitSystem, format_length_si};
 use crate::viewport_bridge::{
     AecrViewportWidget, SharedViewportBridge, bridge_size, hit_test_section_handle,
     project_section_handles, sync_bridge,
@@ -76,6 +77,8 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
         pending_start,
         preview_cursor,
         last_snap,
+        alignment_guides,
+        display_unit_system,
         analysis_overlay,
         show_rebar_cages,
         show_mep_systems,
@@ -99,6 +102,8 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
             app.authoring.pending_start,
             app.authoring.preview_cursor,
             app.authoring.last_snap,
+            app.authoring.alignment_guides.clone(),
+            app.display_unit_system,
             app.analysis_overlay,
             app.show_rebar_cages,
             app.show_mep_systems,
@@ -140,11 +145,15 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
             .or_else(|| last_snap.map(|s| s.point))
             .unwrap_or([p0[0] + 6.0, p0[1], p0[2]]);
         let span_m = (p1[0] - p0[0]).hypot(p1[1] - p0[1]).hypot(p1[2] - p0[2]);
-        let mm = (span_m * 1000.0).round() as i64;
-        let span_str = if mm >= 1000 {
-            format!("{},{:03} mm", mm / 1000, mm % 1000)
+        let span_str = if display_unit_system == DisplayUnitSystem::Mm {
+            let mm = (span_m * 1000.0).round() as i64;
+            if mm >= 1000 {
+                format!("{},{:03} mm", mm / 1000, mm % 1000)
+            } else {
+                format!("{mm} mm")
+            }
         } else {
-            format!("{mm} mm")
+            format_length_si(span_m, display_unit_system)
         };
         let snap_str = last_snap
             .map(|s| match s.kind {
@@ -165,6 +174,20 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
     } else {
         (None, String::new(), "Endpoint")
     };
+
+    let projected_guides: Vec<(f64, f64, f64, f64, String)> =
+        if !compact && !alignment_guides.is_empty() {
+            alignment_guides
+                .iter()
+                .filter_map(|g| {
+                    let (gx0, gy0, gx1, gy1) =
+                        project_world_segment(&camera, vp_wf, vp_hf, g.start_m, g.end_m)?;
+                    Some((gx0, gy0, gx1, gy1, g.label.clone()))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
     let measure_proj = if !compact && measure.active {
         if let (Some(p0), Some(p1)) = (measure.start_m, measure.end_m) {
@@ -346,9 +369,16 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                     let coords = evt.element_coordinates();
                     if current_drag.kind == DragKind::None {
                         let cur_tool = selection_signal.peek().active_tool;
-                        if cur_tool == AuthoringTool::PlaceFamily {
+                        if cur_tool == AuthoringTool::Select {
+                            let next_hover = with_silent_app_mut(&mut state, |app| {
+                                app.hover_at(coords.x, coords.y)
+                            });
+                            if selection_signal.peek().hovered_id != next_hover {
+                                selection_signal.write().hovered_id = next_hover;
+                            }
+                        } else {
                             let next_cam = with_silent_app_mut(&mut state, |app| {
-                                if app.update_family_preview_cursor(coords.x, coords.y).is_some() {
+                                if app.update_authoring_preview_cursor(coords.x, coords.y).is_some() {
                                     sync_bridge(&bridge.read(), app);
                                     Some(app.camera_signal_state())
                                 } else {
@@ -357,13 +387,6 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                             });
                             if let Some(cam) = next_cam {
                                 camera_signal.set(cam);
-                            }
-                        } else if cur_tool == AuthoringTool::Select {
-                            let next_hover = with_silent_app_mut(&mut state, |app| {
-                                app.hover_at(coords.x, coords.y)
-                            });
-                            if selection_signal.peek().hovered_id != next_hover {
-                                selection_signal.write().hovered_id = next_hover;
                             }
                         }
                         return;
@@ -548,19 +571,11 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                     }
                 }
 
-                // Interactive ghost preview line + End XYZ snap pill + live temporary dimension
-                // projected directly from real 3D Level 02 coordinates
-                if let Some((x0, y0, x1, y1)) = ghost_proj {
+                // Interactive ghost preview line + alignment guides + End XYZ snap pill + live
+                // temporary dimension projected directly from real 3D coordinates.
+                if ghost_proj.is_some() || !projected_guides.is_empty() {
                     {
                         let vb = format!("0 0 {vp_wf:.1} {vp_hf:.1}");
-                        let snap_left = (((x1 - 24.0) / vp_wf) * 100.0).clamp(2.0, 86.0);
-                        let snap_top = (((y1 + 14.0) / vp_hf) * 100.0).clamp(4.0, 90.0);
-                        let mid_x = 0.5 * (x0 + x1);
-                        let high_y = y0.min(y1);
-                        let dim_left = (((mid_x - 104.0) / vp_wf) * 100.0).clamp(2.0, 70.0);
-                        let dim_top = (((high_y - 38.0) / vp_hf) * 100.0).clamp(4.0, 88.0);
-                        let snap_style = format!("left: {snap_left:.2}%; top: {snap_top:.2}%;");
-                        let dim_style = format!("left: {dim_left:.2}%; top: {dim_top:.2}%;");
                         rsx! {
                             div { class: "viewport-ghost-overlay",
                                 svg {
@@ -569,36 +584,65 @@ pub fn Viewport(#[props(default = false)] compact: bool) -> Element {
                                     height: "{vp_h}",
                                     view_box: "{vb}",
                                     fill: "none",
-                                    line {
-                                        x1: "{x0:.1}",
-                                        y1: "{y0:.1}",
-                                        x2: "{x1:.1}",
-                                        y2: "{y1:.1}",
-                                        stroke: "#3b82f6",
-                                        stroke_width: "2.5",
-                                        stroke_dasharray: "7 4",
+                                    for (g_idx, (gx0, gy0, gx1, gy1, _lbl)) in projected_guides.iter().enumerate() {
+                                        line {
+                                            key: "guide-{g_idx}",
+                                            x1: "{gx0:.1}",
+                                            y1: "{gy0:.1}",
+                                            x2: "{gx1:.1}",
+                                            y2: "{gy1:.1}",
+                                            stroke: "#10b981",
+                                            stroke_width: "1.4",
+                                            stroke_dasharray: "5 4",
+                                            opacity: "0.85",
+                                        }
                                     }
-                                    circle {
-                                        cx: "{x0:.1}",
-                                        cy: "{y0:.1}",
-                                        r: "5.5",
-                                        fill: "#3b82f6",
-                                        stroke: "#ffffff",
-                                        stroke_width: "1.5",
-                                    }
-                                    rect {
-                                        x: "{x1 - 6.0:.1}",
-                                        y: "{y1 - 6.0:.1}",
-                                        width: "12",
-                                        height: "12",
-                                        fill: "#10b981",
-                                        stroke: "#ffffff",
-                                        stroke_width: "1.5",
+                                    if let Some((x0, y0, x1, y1)) = ghost_proj {
+                                        line {
+                                            x1: "{x0:.1}",
+                                            y1: "{y0:.1}",
+                                            x2: "{x1:.1}",
+                                            y2: "{y1:.1}",
+                                            stroke: "#3b82f6",
+                                            stroke_width: "2.5",
+                                            stroke_dasharray: "7 4",
+                                        }
+                                        circle {
+                                            cx: "{x0:.1}",
+                                            cy: "{y0:.1}",
+                                            r: "5.5",
+                                            fill: "#3b82f6",
+                                            stroke: "#ffffff",
+                                            stroke_width: "1.5",
+                                        }
+                                        rect {
+                                            x: "{x1 - 6.0:.1}",
+                                            y: "{y1 - 6.0:.1}",
+                                            width: "12",
+                                            height: "12",
+                                            fill: "#10b981",
+                                            stroke: "#ffffff",
+                                            stroke_width: "1.5",
+                                        }
                                     }
                                 }
-                                div { class: "ghost-snap-pill", style: "{snap_style}", "{ghost_snap_label}" }
-                                div { class: "ghost-dim-pill tabular-nums", style: "{dim_style}",
-                                    "{ghost_span_label} · {ghost_label}"
+                                if let Some((x0, y0, x1, y1)) = ghost_proj {
+                                    {
+                                        let snap_left = (((x1 - 24.0) / vp_wf) * 100.0).clamp(2.0, 86.0);
+                                        let snap_top = (((y1 + 14.0) / vp_hf) * 100.0).clamp(4.0, 90.0);
+                                        let mid_x = 0.5 * (x0 + x1);
+                                        let high_y = y0.min(y1);
+                                        let dim_left = (((mid_x - 104.0) / vp_wf) * 100.0).clamp(2.0, 70.0);
+                                        let dim_top = (((high_y - 38.0) / vp_hf) * 100.0).clamp(4.0, 88.0);
+                                        let snap_style = format!("left: {snap_left:.2}%; top: {snap_top:.2}%;");
+                                        let dim_style = format!("left: {dim_left:.2}%; top: {dim_top:.2}%;");
+                                        rsx! {
+                                            div { class: "ghost-snap-pill", style: "{snap_style}", "{ghost_snap_label}" }
+                                            div { class: "ghost-dim-pill tabular-nums", style: "{dim_style}",
+                                                "{ghost_span_label} · {ghost_label}"
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

@@ -41,6 +41,13 @@ use crate::thermal_detail::{
 const DARK_CLEAR_RGBA_U8: [u8; 4] = [13, 17, 23, 255];
 const LIGHT_CLEAR_RGBA_U8: [u8; 4] = [241, 245, 249, 255];
 
+/// High-visibility diagnostic magenta RGBA (`[0.92, 0.14, 0.72, 1.0]`) rendered when an element's
+/// family or material identifier is missing instead of silently drawing blank or transparent.
+#[must_use]
+pub const fn diagnostic_missing_material_rgba() -> [f32; 4] {
+    [0.92, 0.14, 0.72, 1.0]
+}
+
 /// Active parametric family placement ghost descriptor for live 3D viewport preview.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FamilyPlacementGhost {
@@ -1163,6 +1170,9 @@ fn resolve_instance_rgba(
     // 3. AppearanceProfile presets.
     match snap.appearance_profile {
         AppearanceProfile::Default => {
+            if node_opt.is_none() {
+                return diagnostic_missing_material_rgba();
+            }
             let alpha = if default_xray_active {
                 match xray_role {
                     role if !is_role_xray_for_mode(role, snap) => 1.0,
@@ -4515,104 +4525,139 @@ fn rasterize_triangle(
     }
 }
 
+fn is_missing_material_tag(raw: Option<&str>) -> bool {
+    raw.is_some_and(|m| {
+        let trimmed = m.trim();
+        trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("missing")
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("undefined")
+    })
+}
+
 fn architectural_material_color(
     snapshot: &PigSnapshot,
     node_id: NodeId,
-    inst_idx: usize,
+    _inst_idx: usize,
     theme: ThemeMode,
 ) -> [f32; 3] {
-    if let Some(node) = snapshot.nodes.get(&node_id) {
-        if let NodePayload::CustomJson(val) = &node.payload
-            && let Some(cat) = val.get("category").and_then(serde_json::Value::as_str)
-        {
-            return match (theme, cat) {
-                (ThemeMode::Dark, "roof") => [0.680, 0.370, 0.285], // architectural standing-seam terracotta/copper
-                (ThemeMode::Light, "roof") => [0.720, 0.395, 0.305],
-                (ThemeMode::Dark, "stair" | "ramp") => [0.765, 0.715, 0.630], // warm architectural concrete stair
-                (ThemeMode::Light, "stair" | "ramp") => [0.785, 0.735, 0.650],
-                (ThemeMode::Dark, "furniture") => {
-                    let mat = val
-                        .get("parameters")
-                        .and_then(|p| p.get("material"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    if mat.to_ascii_lowercase().contains("concrete")
-                        || mat.to_ascii_lowercase().contains("stone")
-                    {
-                        [0.740, 0.760, 0.780]
-                    } else {
-                        [0.740, 0.485, 0.240]
-                    }
-                }
-                (ThemeMode::Light, "furniture") => {
-                    let mat = val
-                        .get("parameters")
-                        .and_then(|p| p.get("material"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    if mat.to_ascii_lowercase().contains("concrete")
-                        || mat.to_ascii_lowercase().contains("stone")
-                    {
-                        [0.740, 0.760, 0.780]
-                    } else {
-                        [0.720, 0.465, 0.225]
-                    }
-                }
-                (ThemeMode::Dark, "site_landscape") => [0.310, 0.580, 0.390], // landscape greenery
-                (ThemeMode::Light, "site_landscape") => [0.280, 0.545, 0.360],
-                (ThemeMode::Dark, "foundation") => [0.430, 0.485, 0.560],
-                (ThemeMode::Light, "foundation") => [0.560, 0.610, 0.675],
-                (ThemeMode::Dark, _) => [0.460, 0.610, 0.720],
-                (ThemeMode::Light, _) => [0.510, 0.640, 0.745],
-            };
-        }
-        let lower = node.name.to_ascii_lowercase();
-        if lower.contains("apron") || lower.contains("plaza") {
+    let diag = diagnostic_missing_material_rgba();
+    let diag_rgb = [diag[0], diag[1], diag[2]];
+    let Some(node) = snapshot.nodes.get(&node_id) else {
+        return diag_rgb;
+    };
+
+    if let NodePayload::CustomJson(val) = &node.payload {
+        if let Ok(wall) = WallSpec::deserialize(val) {
+            if wall.assembly.layers.is_empty()
+                || wall
+                    .assembly
+                    .layers
+                    .iter()
+                    .all(|l| l.material.trim().is_empty())
+            {
+                return diag_rgb;
+            }
             return match theme {
-                ThemeMode::Light => [0.785, 0.775, 0.755], // subtle light warm architectural concrete paving
-                ThemeMode::Dark => [0.575, 0.585, 0.600],
+                ThemeMode::Light => [0.761, 0.710, 0.624],
+                ThemeMode::Dark => [0.725, 0.675, 0.595],
             };
         }
-        match theme {
-            ThemeMode::Light => {
-                if matches!(node.payload, NodePayload::CylinderSolid { .. })
-                    || lower.contains("column")
-                {
-                    [0.640, 0.695, 0.765] // crisp light structural concrete/steel column
-                } else if lower.contains("beam") {
-                    [0.575, 0.635, 0.715] // distinct deeper concrete beam
-                } else if lower.contains("wall") {
-                    [0.761, 0.710, 0.624] // warm architectural shear core #c2b59f
-                } else if lower.contains("slab") || lower.contains("roof") {
-                    [0.839, 0.859, 0.886] // warm light architectural concrete #d6dbe2
-                } else {
-                    [0.796, 0.835, 0.882] // architectural concrete #cbd5e1
-                }
+
+        let family_id = val
+            .get("family_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let mat_opt = val
+            .get("material")
+            .or_else(|| val.get("parameters").and_then(|p| p.get("material")))
+            .and_then(serde_json::Value::as_str);
+        if is_missing_material_tag(mat_opt) {
+            return diag_rgb;
+        }
+        let cat = val
+            .get("category")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if cat.is_empty() {
+            if family_id.is_empty() && mat_opt.is_none() {
+                return diag_rgb;
             }
-            ThemeMode::Dark => {
-                if matches!(node.payload, NodePayload::CylinderSolid { .. })
-                    || lower.contains("column")
-                {
-                    [0.490, 0.565, 0.660] // crisp slate column
-                } else if lower.contains("beam") {
-                    [0.410, 0.485, 0.580] // structural slate beam
-                } else if lower.contains("wall") {
-                    [0.725, 0.675, 0.595] // subtle warm shear core concrete
-                } else if lower.contains("slab") || lower.contains("roof") {
-                    [0.545, 0.608, 0.690] // crisp slate concrete #8b9bb0
-                } else {
-                    [0.520, 0.580, 0.665]
-                }
+            if mat_opt.is_none() {
+                return diag_rgb;
             }
         }
-    } else {
-        match (theme, inst_idx % 3) {
-            (ThemeMode::Light, 0) => [0.839, 0.859, 0.886],
-            (ThemeMode::Light, 1) => [0.761, 0.710, 0.624],
-            (ThemeMode::Light, _) => [0.640, 0.695, 0.765],
-            (ThemeMode::Dark, 0) => [0.545, 0.608, 0.690],
-            (ThemeMode::Dark, 1) => [0.725, 0.675, 0.595],
-            (ThemeMode::Dark, _) => [0.490, 0.565, 0.660],
+        return match (theme, cat) {
+            (ThemeMode::Dark, "roof") => [0.680, 0.370, 0.285], // architectural standing-seam terracotta/copper
+            (ThemeMode::Light, "roof") => [0.720, 0.395, 0.305],
+            (ThemeMode::Dark, "stair" | "ramp") => [0.765, 0.715, 0.630], // warm architectural concrete stair
+            (ThemeMode::Light, "stair" | "ramp") => [0.785, 0.735, 0.650],
+            (ThemeMode::Dark, "furniture") => {
+                let mat = mat_opt.unwrap_or("");
+                if mat.to_ascii_lowercase().contains("concrete")
+                    || mat.to_ascii_lowercase().contains("stone")
+                {
+                    [0.740, 0.760, 0.780]
+                } else {
+                    [0.740, 0.485, 0.240]
+                }
+            }
+            (ThemeMode::Light, "furniture") => {
+                let mat = mat_opt.unwrap_or("");
+                if mat.to_ascii_lowercase().contains("concrete")
+                    || mat.to_ascii_lowercase().contains("stone")
+                {
+                    [0.740, 0.760, 0.780]
+                } else {
+                    [0.720, 0.465, 0.225]
+                }
+            }
+            (ThemeMode::Dark, "site_landscape") => [0.310, 0.580, 0.390], // landscape greenery
+            (ThemeMode::Light, "site_landscape") => [0.280, 0.545, 0.360],
+            (ThemeMode::Dark, "foundation") => [0.430, 0.485, 0.560],
+            (ThemeMode::Light, "foundation") => [0.560, 0.610, 0.675],
+            (ThemeMode::Dark, _) => [0.460, 0.610, 0.720],
+            (ThemeMode::Light, _) => [0.510, 0.640, 0.745],
+        };
+    }
+
+    let lower = node.name.to_ascii_lowercase();
+    if lower.contains("apron") || lower.contains("plaza") {
+        return match theme {
+            ThemeMode::Light => [0.785, 0.775, 0.755], // subtle light warm architectural concrete paving
+            ThemeMode::Dark => [0.575, 0.585, 0.600],
+        };
+    }
+    match theme {
+        ThemeMode::Light => {
+            if matches!(node.payload, NodePayload::CylinderSolid { .. }) || lower.contains("column")
+            {
+                [0.640, 0.695, 0.765] // crisp light structural concrete/steel column
+            } else if lower.contains("beam") {
+                [0.575, 0.635, 0.715] // distinct deeper concrete beam
+            } else if lower.contains("wall") {
+                [0.761, 0.710, 0.624] // warm architectural shear core #c2b59f
+            } else if lower.contains("slab") || lower.contains("roof") {
+                [0.839, 0.859, 0.886] // warm light architectural concrete #d6dbe2
+            } else {
+                [0.796, 0.835, 0.882] // architectural concrete #cbd5e1
+            }
+        }
+        ThemeMode::Dark => {
+            if matches!(node.payload, NodePayload::CylinderSolid { .. }) || lower.contains("column")
+            {
+                [0.490, 0.565, 0.660] // crisp slate column
+            } else if lower.contains("beam") {
+                [0.410, 0.485, 0.580] // structural slate beam
+            } else if lower.contains("wall") {
+                [0.725, 0.675, 0.595] // subtle warm shear core concrete
+            } else if lower.contains("slab") || lower.contains("roof") {
+                [0.545, 0.608, 0.690] // crisp slate concrete #8b9bb0
+            } else {
+                [0.520, 0.580, 0.665]
+            }
         }
     }
 }
@@ -9727,6 +9772,57 @@ mod tests {
             hidden_non_bg < iso_non_bg,
             "expected hidden scene pixels ({hidden_non_bg}) < isolated ({iso_non_bg})"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_material_or_family_uses_diagnostic_magenta_fallback() -> Result<(), AppError> {
+        use aecr_pig::{
+            ActorId, Command, ContentHash, ElementGuid, NodeId, NodeKind, NodePayload, PigNode,
+        };
+
+        let expected = super::diagnostic_missing_material_rgba();
+        assert_eq!(expected, [0.92, 0.14, 0.72, 1.0]);
+
+        let mut state = AppState::new_blank_project()?;
+        let missing_id = NodeId(999);
+        let node = PigNode {
+            id: missing_id,
+            guid: ElementGuid::from_seed(b"missing-mat-node"),
+            name: "Orphan Family".to_owned(),
+            kind: NodeKind::SolidFeature,
+            inputs: Vec::new(),
+            anchors: Vec::new(),
+            payload: NodePayload::CustomJson(serde_json::json!({
+                "origin": [1.0, 1.0, 0.0],
+                "dimensions_m": [1.0, 1.0, 1.0],
+                "parameters": { "material": "" }
+            })),
+            content_hash: ContentHash::ZERO,
+        };
+        let _ = state
+            .bus
+            .apply(ActorId::new("test"), 1, Command::UpsertNode { node })?;
+
+        let snap = ViewportSnapshot::from_state(&state);
+        let scene = super::CachedCpuScene::build(&snap)
+            .ok_or_else(|| AppError::InvalidInput("scene build failed".to_owned()))?;
+        let unified = scene.pack_unified_gpu_mesh(&snap);
+        let idx = unified
+            .instance_nodes
+            .iter()
+            .position(|&nid| nid == missing_id)
+            .ok_or_else(|| AppError::InvalidInput("missing node not tessellated".to_owned()))?;
+        assert_eq!(unified.instance_colors[idx], expected);
+
+        // Missing NodeId in snapshot also falls back to diagnostic magenta.
+        let ghost_color = super::architectural_material_color(
+            &snap.snapshot,
+            NodeId(123_456),
+            0,
+            ThemeMode::Dark,
+        );
+        assert_eq!(ghost_color, [expected[0], expected[1], expected[2]]);
         Ok(())
     }
 }

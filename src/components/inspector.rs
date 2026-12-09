@@ -5,17 +5,22 @@
 //! - When `active_tool == AuthoringTool::Select`, displays selected element header and
 //!   `Properties | Results | Meta` tabs.
 
+use std::collections::BTreeMap;
+
+use aecr_arch::WallSpec;
 use aecr_pig::{FamilyParamValue, NodeId, NodePayload, PigNode, SnapKind};
 use aecr_view::SectionBox;
 use dioxus_native::prelude::*;
+use serde::Deserialize as _;
 
-use crate::authoring::AuthoringTool;
+use crate::authoring::{AuthoringTool, WallLocationLine};
 use crate::civil_detail::{
     CivilSewerageSummary, PAD_ELEVATION_M, ROAD_WIDTH_M, SewerCodePreset,
     compute_meridian_sewerage_summary, meridian_civil_site,
 };
 use crate::components::icons::IconTrash;
 use crate::electrical_detail::{ElectricalElementKind, meridian_electrical_system};
+use crate::error::AppError;
 use crate::io::{export_member_rebar_ifc43, export_with_dialog_status};
 use crate::mep_detail::{MepElementKind, meridian_mep_system};
 use crate::rebar_detail::{
@@ -24,6 +29,7 @@ use crate::rebar_detail::{
 };
 use crate::state::{AppState, InspectorTab};
 use crate::thermal_detail::{ThermalOrientation, meridian_thermal_envelope};
+use crate::units::{DisplayUnitSystem, format_input_si, parse_length_to_si};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// Canonical `288px` right-docked Property & Tool Placement Inspector.
@@ -2030,88 +2036,162 @@ fn short_level_pill_label(name: &str) -> String {
     }
 }
 
-fn apply_payload_edit(
-    mut state: Signal<AppState>,
-    bridge: CopyValue<SharedViewportBridge>,
-    node_id: NodeId,
-    payload: NodePayload,
-) {
-    let mut app = state.write();
-    if let Err(err) = app.set_payload(node_id, payload) {
-        app.status_message = format!("Edit error: {err}");
-    }
-    sync_bridge(&bridge.read(), &app);
+/// Buffered text draft for a single SI (`f64` meter) numeric field in [`PayloadEditor`].
+///
+/// Untouched fields (`dirty == false`) retain their exact canonical [`Self::source_si`] value on
+/// commit, preventing rounded display formatting (such as `0.00 m` for a `3 mm` layer) from
+/// silently corrupting geometry when another field is edited.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldDraft {
+    /// Current formatted or user-edited input text.
+    pub text: String,
+    /// Whether the user edited this field since the last sync/commit.
+    pub dirty: bool,
+    /// Canonical SI meter value from the PIG payload.
+    pub source_si: f64,
 }
 
-#[component]
-fn PayloadEditor(node_id: NodeId, payload: NodePayload) -> Element {
-    let mut state = use_context::<Signal<AppState>>();
-    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
-
+fn payload_si_entries(payload: &NodePayload) -> Vec<(String, f64)> {
     match payload {
+        NodePayload::BoxSolid { origin, size } => vec![
+            ("origin.0".to_owned(), origin[0]),
+            ("origin.1".to_owned(), origin[1]),
+            ("origin.2".to_owned(), origin[2]),
+            ("size.0".to_owned(), size[0]),
+            ("size.1".to_owned(), size[1]),
+            ("size.2".to_owned(), size[2]),
+        ],
+        NodePayload::CylinderSolid { radius, height, .. } => vec![
+            ("cyl.radius".to_owned(), *radius),
+            ("cyl.height".to_owned(), *height),
+        ],
+        NodePayload::CustomJson(val) => {
+            let Ok(wall) = WallSpec::deserialize(val) else {
+                return Vec::new();
+            };
+            let mut entries = Vec::with_capacity(1 + wall.assembly.layers.len());
+            entries.push(("wall.height_m".to_owned(), wall.height_m));
+            for (idx, layer) in wall.assembly.layers.iter().enumerate() {
+                entries.push((format!("wall.layer.{idx}.thickness_m"), layer.thickness_m));
+            }
+            entries
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Synchronizes `drafts` with `payload` in `unit_sys`, resetting untouched fields or on node/unit changes.
+pub fn sync_payload_drafts(
+    drafts: &mut BTreeMap<String, FieldDraft>,
+    unit_sys: DisplayUnitSystem,
+    payload: &NodePayload,
+    force_reset: bool,
+) {
+    let entries = payload_si_entries(payload);
+    if force_reset {
+        drafts.clear();
+    }
+    for (key, canonical_si) in entries {
+        let should_update = match drafts.get(&key) {
+            None => true,
+            Some(existing) => !existing.dirty && (existing.source_si - canonical_si).abs() > 1e-12,
+        };
+        if should_update {
+            drafts.insert(
+                key,
+                FieldDraft {
+                    text: format_input_si(canonical_si, unit_sys),
+                    dirty: false,
+                    source_si: canonical_si,
+                },
+            );
+        }
+    }
+}
+
+/// Marks `key` as dirty with user-entered `text`.
+pub fn set_field_draft_text(drafts: &mut BTreeMap<String, FieldDraft>, key: &str, text: String) {
+    if let Some(draft) = drafts.get_mut(key) {
+        draft.text = text;
+        draft.dirty = true;
+    } else {
+        drafts.insert(
+            key.to_owned(),
+            FieldDraft {
+                text,
+                dirty: true,
+                source_si: 0.0,
+            },
+        );
+    }
+}
+
+/// Restores `key` back to its canonical `source_si` formatted in `unit_sys`.
+pub fn reset_field_draft(
+    drafts: &mut BTreeMap<String, FieldDraft>,
+    key: &str,
+    unit_sys: DisplayUnitSystem,
+) {
+    if let Some(draft) = drafts.get_mut(key) {
+        draft.text = format_input_si(draft.source_si, unit_sys);
+        draft.dirty = false;
+    }
+}
+
+fn resolve_draft_value(
+    drafts: &BTreeMap<String, FieldDraft>,
+    key: &str,
+    fallback_si: f64,
+    unit_sys: DisplayUnitSystem,
+    positive_only: bool,
+) -> Result<(bool, f64), AppError> {
+    let Some(draft) = drafts.get(key) else {
+        return Ok((false, fallback_si));
+    };
+    if !draft.dirty {
+        return Ok((false, draft.source_si));
+    }
+    let parsed = parse_length_to_si(&draft.text, unit_sys)?;
+    if !parsed.is_finite() || (positive_only && parsed <= 0.0) {
+        return Err(AppError::InvalidInput(format!(
+            "field '{key}' must be finite{}",
+            if positive_only { " and > 0" } else { "" }
+        )));
+    }
+    Ok((true, parsed))
+}
+
+/// Commits only `dirty == true` fields from `drafts` into an updated [`NodePayload`], preserving
+/// every untouched field at its exact canonical `f64` [`FieldDraft::source_si`].
+pub fn commit_payload_drafts(
+    payload: &NodePayload,
+    drafts: &mut BTreeMap<String, FieldDraft>,
+    unit_sys: DisplayUnitSystem,
+) -> Result<Option<NodePayload>, AppError> {
+    let next_payload = match payload {
         NodePayload::BoxSolid { origin, size } => {
-            rsx! {
-                div { class: "section-subtitle", "Geometry (m)" }
-                div { class: "form-grid",
-                    span { class: "field-label", "Origin" }
-                    div { class: "vec3-row",
-                        for axis in 0..3 {
-                            input {
-                                key: "box-o-{axis}",
-                                class: "num-input tabular-nums",
-                                r#type: "number",
-                                step: "0.1",
-                                value: "{origin[axis]:.2}",
-                                onfocusin: move |_| state.write().set_text_input_focused(true),
-                                onfocusout: move |_| state.write().set_text_input_focused(false),
-                                onchange: move |evt| {
-                                    if let Ok(v) = evt.value().trim().parse::<f64>() {
-                                        let mut next = origin;
-                                        next[axis] = v;
-                                        apply_payload_edit(
-                                            state,
-                                            bridge,
-                                            node_id,
-                                            NodePayload::BoxSolid {
-                                                origin: next,
-                                                size,
-                                            },
-                                        );
-                                    }
-                                },
-                            }
-                        }
-                    }
-                    span { class: "field-label", "Size" }
-                    div { class: "vec3-row",
-                        for axis in 0..3 {
-                            input {
-                                key: "box-s-{axis}",
-                                class: "num-input tabular-nums",
-                                r#type: "number",
-                                step: "0.1",
-                                value: "{size[axis]:.2}",
-                                onfocusin: move |_| state.write().set_text_input_focused(true),
-                                onfocusout: move |_| state.write().set_text_input_focused(false),
-                                onchange: move |evt| {
-                                    if let Ok(v) = evt.value().trim().parse::<f64>() {
-                                        let mut next = size;
-                                        next[axis] = v;
-                                        apply_payload_edit(
-                                            state,
-                                            bridge,
-                                            node_id,
-                                            NodePayload::BoxSolid {
-                                                origin,
-                                                size: next,
-                                            },
-                                        );
-                                    }
-                                },
-                            }
-                        }
-                    }
-                }
+            let mut any_dirty = false;
+            let mut next_origin = *origin;
+            let mut next_size = *size;
+            for axis in 0..3 {
+                let o_key = format!("origin.{axis}");
+                let (o_dirty, o_val) =
+                    resolve_draft_value(drafts, &o_key, origin[axis], unit_sys, false)?;
+                any_dirty |= o_dirty;
+                next_origin[axis] = o_val;
+
+                let s_key = format!("size.{axis}");
+                let (s_dirty, s_val) =
+                    resolve_draft_value(drafts, &s_key, size[axis], unit_sys, true)?;
+                any_dirty |= s_dirty;
+                next_size[axis] = s_val;
+            }
+            if !any_dirty {
+                return Ok(None);
+            }
+            NodePayload::BoxSolid {
+                origin: next_origin,
+                size: next_size,
             }
         }
         NodePayload::CylinderSolid {
@@ -2120,56 +2200,318 @@ fn PayloadEditor(node_id: NodeId, payload: NodePayload) -> Element {
             radius,
             height,
         } => {
+            let (r_dirty, next_r) =
+                resolve_draft_value(drafts, "cyl.radius", *radius, unit_sys, true)?;
+            let (h_dirty, next_h) =
+                resolve_draft_value(drafts, "cyl.height", *height, unit_sys, true)?;
+            if !r_dirty && !h_dirty {
+                return Ok(None);
+            }
+            NodePayload::CylinderSolid {
+                origin: *origin,
+                axis: *axis,
+                radius: next_r,
+                height: next_h,
+            }
+        }
+        NodePayload::CustomJson(val) => {
+            let Ok(mut wall) = WallSpec::deserialize(val) else {
+                return Ok(None);
+            };
+            let mut any_dirty = false;
+            let (h_dirty, next_h) =
+                resolve_draft_value(drafts, "wall.height_m", wall.height_m, unit_sys, true)?;
+            any_dirty |= h_dirty;
+            wall.height_m = next_h;
+
+            for (idx, layer) in wall.assembly.layers.iter_mut().enumerate() {
+                let key = format!("wall.layer.{idx}.thickness_m");
+                let (l_dirty, next_t) =
+                    resolve_draft_value(drafts, &key, layer.thickness_m, unit_sys, true)?;
+                any_dirty |= l_dirty;
+                layer.thickness_m = next_t;
+            }
+            if !any_dirty {
+                return Ok(None);
+            }
+            let mut next_val = serde_json::to_value(&wall).map_err(|err| {
+                AppError::InvalidInput(format!("failed to serialize wall spec: {err}"))
+            })?;
+            if let Some(loc_line) = val.get("location_line")
+                && let Some(obj) = next_val.as_object_mut()
+            {
+                obj.insert("location_line".to_owned(), loc_line.clone());
+            }
+            NodePayload::CustomJson(next_val)
+        }
+        _ => return Ok(None),
+    };
+
+    sync_payload_drafts(drafts, unit_sys, &next_payload, true);
+    Ok(Some(next_payload))
+}
+
+/// Extracts [`WallLocationLine`] from a `WallSpec` `CustomJson` object, defaulting to `Centerline`.
+#[must_use]
+pub fn wall_location_line_from_json(val: &serde_json::Value) -> WallLocationLine {
+    val.get("location_line")
+        .and_then(serde_json::Value::as_str)
+        .and_then(WallLocationLine::from_code)
+        .unwrap_or(WallLocationLine::Centerline)
+}
+
+/// Returns a cloned `WallSpec` JSON payload with `"location_line"` updated without mutating
+/// layer thicknesses or wall dimensions.
+#[must_use]
+pub fn with_wall_location_line(
+    val: &serde_json::Value,
+    line: WallLocationLine,
+) -> serde_json::Value {
+    let mut next = val.clone();
+    if let Some(obj) = next.as_object_mut() {
+        obj.insert(
+            "location_line".to_owned(),
+            serde_json::Value::String(line.code().to_owned()),
+        );
+    }
+    next
+}
+
+fn commit_inspector_drafts(
+    mut state: Signal<AppState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    mut drafts: Signal<BTreeMap<String, FieldDraft>>,
+    node_id: NodeId,
+    payload: &NodePayload,
+) {
+    let mut app = state.write();
+    let unit_sys = app.display_unit_system;
+    let mut map = drafts.peek().clone();
+    match commit_payload_drafts(payload, &mut map, unit_sys) {
+        Ok(Some(next_payload)) => {
+            if let Err(err) = app.set_payload(node_id, next_payload) {
+                app.status_message = format!("Edit error: {err}");
+            } else {
+                drafts.set(map);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            app.status_message = format!("Edit error: {err}");
+        }
+    }
+    sync_bridge(&bridge.read(), &app);
+}
+
+fn draft_value_for(drafts: &BTreeMap<String, FieldDraft>, key: &str) -> String {
+    drafts.get(key).map(|d| d.text.clone()).unwrap_or_default()
+}
+
+fn render_scalar_draft_input(
+    mut state: Signal<AppState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    mut drafts: Signal<BTreeMap<String, FieldDraft>>,
+    node_id: NodeId,
+    payload: &NodePayload,
+    field_key: String,
+    val_str: String,
+) -> Element {
+    let key_input = field_key.clone();
+    let key_esc = field_key;
+    let payload_change = payload.clone();
+    let payload_enter = payload.clone();
+    rsx! {
+        input {
+            class: "num-input tabular-nums",
+            r#type: "text",
+            value: "{val_str}",
+            onfocusin: move |_| state.write().set_text_input_focused(true),
+            onfocusout: move |_| state.write().set_text_input_focused(false),
+            oninput: move |evt| {
+                let mut map = drafts.peek().clone();
+                set_field_draft_text(&mut map, &key_input, evt.value());
+                drafts.set(map);
+            },
+            onchange: move |_| {
+                commit_inspector_drafts(state, bridge, drafts, node_id, &payload_change);
+            },
+            onkeydown: move |evt| {
+                match evt.key() {
+                    Key::Named(NamedKey::Enter) => {
+                        commit_inspector_drafts(state, bridge, drafts, node_id, &payload_enter);
+                    }
+                    Key::Named(NamedKey::Escape) => {
+                        let unit_sys = state.read().display_unit_system;
+                        let mut map = drafts.peek().clone();
+                        reset_field_draft(&mut map, &key_esc, unit_sys);
+                        drafts.set(map);
+                    }
+                    _ => {}
+                }
+            },
+        }
+    }
+}
+
+fn render_vec3_draft_row(
+    state: Signal<AppState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    drafts: Signal<BTreeMap<String, FieldDraft>>,
+    draft_snapshot: &BTreeMap<String, FieldDraft>,
+    node_id: NodeId,
+    payload: &NodePayload,
+    key_prefix: &str,
+) -> Element {
+    const AXIS_LABELS: [&str; 3] = ["X", "Y", "Z"];
+    const AXIS_CLASSES: [&str; 3] = [
+        "vec3-axis vec3-axis-x",
+        "vec3-axis vec3-axis-y",
+        "vec3-axis vec3-axis-z",
+    ];
+    rsx! {
+        div { class: "vec3-row",
+            for axis in 0..3 {
+                {
+                    let key = format!("{key_prefix}.{axis}");
+                    let val_str = draft_value_for(draft_snapshot, &key);
+                    let axis_lbl = AXIS_LABELS[axis];
+                    let axis_cls = AXIS_CLASSES[axis];
+                    rsx! {
+                        div { key: "{key_prefix}-{axis}", class: "vec3-cell",
+                            span { class: "{axis_cls}", "{axis_lbl}" }
+                            {render_scalar_draft_input(state, bridge, drafts, node_id, payload, key, val_str)}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn PayloadEditor(node_id: NodeId, payload: NodePayload) -> Element {
+    let mut state = use_context::<Signal<AppState>>();
+    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let mut drafts = use_signal(BTreeMap::<String, FieldDraft>::new);
+    let mut sync_key = use_signal(|| (NodeId(0), DisplayUnitSystem::Mm, 0_u64));
+
+    let (unit_sys, graph_rev) = {
+        let app = state.read();
+        (app.display_unit_system, app.bus.graph().revision().get())
+    };
+    let desired_sync = (node_id, unit_sys, graph_rev);
+    let prev_sync = *sync_key.peek();
+    if prev_sync != desired_sync {
+        let force_reset = prev_sync.0 != node_id || prev_sync.2 != graph_rev;
+        let unit_changed = prev_sync.1 != unit_sys;
+        let mut map = drafts.peek().clone();
+        if force_reset {
+            sync_payload_drafts(&mut map, unit_sys, &payload, true);
+        } else if unit_changed {
+            for draft in map.values_mut() {
+                if !draft.dirty {
+                    draft.text = format_input_si(draft.source_si, unit_sys);
+                }
+            }
+            sync_payload_drafts(&mut map, unit_sys, &payload, false);
+        }
+        drafts.set(map);
+        sync_key.set(desired_sync);
+    }
+
+    let draft_snapshot = drafts.read().clone();
+    let unit_label = unit_sys.short_label();
+
+    match &payload {
+        NodePayload::BoxSolid { .. } => {
             rsx! {
-                div { class: "section-subtitle", "Cylinder Geometry (m)" }
+                div { class: "section-subtitle", "Geometry ({unit_label})" }
+                div { class: "vec3-stack",
+                    div { class: "vec3-field",
+                        span { class: "field-label vec3-field-label", "Origin" }
+                        {render_vec3_draft_row(state, bridge, drafts, &draft_snapshot, node_id, &payload, "origin")}
+                    }
+                    div { class: "vec3-field",
+                        span { class: "field-label vec3-field-label", "Size" }
+                        {render_vec3_draft_row(state, bridge, drafts, &draft_snapshot, node_id, &payload, "size")}
+                    }
+                }
+            }
+        }
+        NodePayload::CylinderSolid { .. } => {
+            let rad_val = draft_value_for(&draft_snapshot, "cyl.radius");
+            let ht_val = draft_value_for(&draft_snapshot, "cyl.height");
+            rsx! {
+                div { class: "section-subtitle", "Cylinder Geometry ({unit_label})" }
                 div { class: "form-grid",
                     span { class: "field-label", "Radius" }
-                    input {
-                        class: "num-input tabular-nums",
-                        r#type: "number",
-                        step: "0.05",
-                        value: "{radius:.3}",
-                        onfocusin: move |_| state.write().set_text_input_focused(true),
-                        onfocusout: move |_| state.write().set_text_input_focused(false),
-                        onchange: move |evt| {
-                            if let Ok(v) = evt.value().trim().parse::<f64>() {
-                                apply_payload_edit(
-                                    state,
-                                    bridge,
-                                    node_id,
-                                    NodePayload::CylinderSolid {
-                                        origin,
-                                        axis,
-                                        radius: v,
-                                        height,
-                                    },
-                                );
-                            }
-                        },
-                    }
+                    {render_scalar_draft_input(state, bridge, drafts, node_id, &payload, "cyl.radius".to_owned(), rad_val)}
                     span { class: "field-label", "Height" }
-                    input {
-                        class: "num-input tabular-nums",
-                        r#type: "number",
-                        step: "0.1",
-                        value: "{height:.3}",
-                        onfocusin: move |_| state.write().set_text_input_focused(true),
-                        onfocusout: move |_| state.write().set_text_input_focused(false),
-                        onchange: move |evt| {
-                            if let Ok(v) = evt.value().trim().parse::<f64>() {
-                                apply_payload_edit(
-                                    state,
-                                    bridge,
-                                    node_id,
-                                    NodePayload::CylinderSolid {
-                                        origin,
-                                        axis,
-                                        radius,
-                                        height: v,
-                                    },
-                                );
+                    {render_scalar_draft_input(state, bridge, drafts, node_id, &payload, "cyl.height".to_owned(), ht_val)}
+                }
+            }
+        }
+        NodePayload::CustomJson(val) => {
+            let Ok(wall) = WallSpec::deserialize(val) else {
+                return rsx! {};
+            };
+            let active_line = wall_location_line_from_json(val);
+            let height_val = draft_value_for(&draft_snapshot, "wall.height_m");
+            let val_for_lines = val.clone();
+            rsx! {
+                div { class: "section-subtitle", "Wall Geometry ({unit_label})" }
+                div { class: "form-grid",
+                    span { class: "field-label", "Height" }
+                    {render_scalar_draft_input(state, bridge, drafts, node_id, &payload, "wall.height_m".to_owned(), height_val)}
+                    span { class: "field-label", "Loc. Line" }
+                    div { class: "inspector-type-pills",
+                        for line in WallLocationLine::ALL {
+                            {
+                                let pill_cls = if line == active_line {
+                                    "lib-type-pill lib-type-pill-active"
+                                } else {
+                                    "lib-type-pill"
+                                };
+                                let json_src = val_for_lines.clone();
+                                rsx! {
+                                    button {
+                                        key: "wll-{line.code()}",
+                                        class: "{pill_cls}",
+                                        r#type: "button",
+                                        title: "{line.label()}",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            let next_json = with_wall_location_line(&json_src, line);
+                                            if let Err(err) = app.set_payload(
+                                                node_id,
+                                                NodePayload::CustomJson(next_json),
+                                            ) {
+                                                app.status_message = format!("Edit error: {err}");
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "{line.short_label()}"
+                                    }
+                                }
                             }
-                        },
+                        }
+                    }
+                    for (idx, layer) in wall.assembly.layers.iter().enumerate() {
+                        {
+                            let key = format!("wall.layer.{idx}.thickness_m");
+                            let val_str = draft_value_for(&draft_snapshot, &key);
+                            let layer_lbl = if layer.name.is_empty() {
+                                format!("Layer {}", idx + 1)
+                            } else {
+                                layer.name.clone()
+                            };
+                            rsx! {
+                                span { key: "wl-lbl-{idx}", class: "field-label truncate", "{layer_lbl}" }
+                                div { class: "wall-layer-row",
+                                    {render_scalar_draft_input(state, bridge, drafts, node_id, &payload, key, val_str)}
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2237,4 +2579,113 @@ fn summarize_multi_selection(nodes: &[PigNode]) -> (String, String) {
         format!("Multiple ({} levels)", levels.len())
     };
     (cat_summary, level_summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use aecr_arch::{LayerFunction, WallAssembly, WallLayer, WallSpec};
+    use aecr_cost::WorkSection;
+    use aecr_pig::{DatumAnchor, ElementGuid, NodeId, NodePayload};
+    use serde::Deserialize as _;
+
+    use super::{
+        FieldDraft, commit_payload_drafts, set_field_draft_text, sync_payload_drafts,
+        wall_location_line_from_json, with_wall_location_line,
+    };
+    use crate::authoring::WallLocationLine;
+    use crate::error::AppError;
+    use crate::units::DisplayUnitSystem;
+
+    #[test]
+    fn dirty_field_guard_preserves_3mm_wall_layer_when_editing_in_meters() -> Result<(), AppError> {
+        let spec = WallSpec {
+            id: "W-3MM".to_owned(),
+            guid: ElementGuid::from_seed(b"w-3mm-test"),
+            start: [0.0, 0.0],
+            end: [5.0, 0.0],
+            base_anchor: DatumAnchor::LevelDatum {
+                level_id: NodeId(1),
+                elevation_offset_m: 0.0,
+            },
+            top_anchor: None,
+            start_grid: None,
+            end_grid: None,
+            base_elevation_m: 0.0,
+            height_m: 3.2,
+            assembly: WallAssembly {
+                name: "Compound Wall".to_owned(),
+                layers: vec![
+                    WallLayer::new("Skim Coat", LayerFunction::FinishExterior, 0.003, "Plaster"),
+                    WallLayer::new("Core", LayerFunction::Core, 0.200, "Masonry"),
+                ],
+            },
+            openings: Vec::new(),
+            work_section: WorkSection::BrickworkAndBlockwork,
+            rate_code: "ISO-BRK-115".to_owned(),
+            phase: None,
+        };
+        let json_val = serde_json::to_value(&spec)
+            .map_err(|err| AppError::InvalidInput(format!("serialize wall failed: {err}")))?;
+        let payload = NodePayload::CustomJson(json_val);
+
+        // Sync drafts in Meters: 0.003 m displays rounded as "0.00"!
+        let mut drafts: BTreeMap<String, FieldDraft> = BTreeMap::new();
+        sync_payload_drafts(&mut drafts, DisplayUnitSystem::M, &payload, true);
+        let layer0 = drafts
+            .get("wall.layer.0.thickness_m")
+            .ok_or_else(|| AppError::InvalidInput("missing wall.layer.0 draft".to_owned()))?;
+        assert_eq!(layer0.text, "0.00");
+        assert!(!layer0.dirty);
+        assert!((layer0.source_si - 0.003).abs() < 1e-12);
+
+        // Edit ONLY wall.height_m to "4 m" (or "4000 mm") and commit.
+        set_field_draft_text(&mut drafts, "wall.height_m", "4.0".to_owned());
+        let updated = commit_payload_drafts(&payload, &mut drafts, DisplayUnitSystem::M)?
+            .ok_or_else(|| AppError::InvalidInput("expected updated wall payload".to_owned()))?;
+        let NodePayload::CustomJson(updated_json) = updated else {
+            return Err(AppError::InvalidInput("expected CustomJson".to_owned()));
+        };
+        let committed_wall = WallSpec::deserialize(&updated_json)
+            .map_err(|err| AppError::InvalidInput(format!("deserialize failed: {err}")))?;
+
+        // Height updated to 4.0 m while untouched 3 mm (0.003 m) layer survived exact!
+        assert!((committed_wall.height_m - 4.0).abs() < 1e-12);
+        assert!((committed_wall.assembly.layers[0].thickness_m - 0.003).abs() < 1e-12);
+        assert!((committed_wall.assembly.layers[1].thickness_m - 0.200).abs() < 1e-12);
+
+        // Location line updates preserve canonical thicknesses.
+        let with_loc = with_wall_location_line(&updated_json, WallLocationLine::CoreFaceExterior);
+        assert_eq!(
+            wall_location_line_from_json(&with_loc),
+            WallLocationLine::CoreFaceExterior
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_field_guard_preserves_untouched_box_axes_in_meters() -> Result<(), AppError> {
+        let payload = NodePayload::BoxSolid {
+            origin: [0.003, 1.5, 0.0],
+            size: [0.4, 0.4, 3.6],
+        };
+        let mut drafts = BTreeMap::new();
+        sync_payload_drafts(&mut drafts, DisplayUnitSystem::M, &payload, true);
+        assert_eq!(
+            drafts.get("origin.0").map(|d| d.text.as_str()),
+            Some("0.00")
+        );
+
+        set_field_draft_text(&mut drafts, "size.2", "4200 mm".to_owned());
+        let updated = commit_payload_drafts(&payload, &mut drafts, DisplayUnitSystem::M)?
+            .ok_or_else(|| AppError::InvalidInput("expected updated box payload".to_owned()))?;
+        let NodePayload::BoxSolid { origin, size } = updated else {
+            return Err(AppError::InvalidInput("expected BoxSolid".to_owned()));
+        };
+        assert!((origin[0] - 0.003).abs() < 1e-12);
+        assert!((origin[1] - 1.5).abs() < 1e-12);
+        assert!((size[2] - 4.2).abs() < 1e-12);
+        Ok(())
+    }
 }

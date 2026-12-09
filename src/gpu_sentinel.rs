@@ -164,12 +164,12 @@ fn append_crash_log(
 ///
 /// Behavior:
 /// - Clean launch (no sentinel present): writes `current_backend` (default `"vulkan"`) to
-///   `gpu_startup.sentinel` and returns [`SentinelAction::Continue(None)`].
+///   `gpu_startup.sentinel` and returns [`SentinelAction::Continue`] with `None`.
 /// - Stale sentinel with `already_reexeced == false`: appends an entry to `gpu_startup.log` and
 ///   returns [`SentinelAction::ReexecWithBackend`] stepping down `vulkan -> dx12 -> gl` (Windows)
 ///   or `vulkan -> gl` (Linux/Unix). If the chain is exhausted, continues with a diagnostic banner.
 /// - Re-executed child (`already_reexeced == true`): re-arms `gpu_startup.sentinel` with
-///   `current_backend` and returns [`SentinelAction::Continue(Some(banner))`].
+///   `current_backend` and returns [`SentinelAction::Continue`] with `Some(banner)`.
 pub fn prepare_startup_sentinel_in(
     dir: &Path,
     current_backend: Option<&str>,

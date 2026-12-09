@@ -990,6 +990,79 @@
   border-color: var(--accent);
 }
 
+.vec3-field-label {
+  font-size: 11.5px;
+  line-height: 1.2;
+}
+
+.vec3-cell {
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-input);
+  overflow: hidden;
+}
+
+.vec3-cell:focus-within {
+  border-color: var(--accent);
+}
+
+.vec3-axis {
+  width: 14px;
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding-left: 3px;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.vec3-axis-x {
+  color: var(--danger);
+}
+
+.vec3-axis-y {
+  color: var(--success);
+}
+
+.vec3-axis-z {
+  color: var(--accent);
+}
+
+.vec3-cell .num-input {
+  flex: 1 1 0%;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  padding: 0 5px;
+  line-height: 26px;
+}
+
+.vec3-cell .num-input:focus {
+  border-color: transparent;
+}
+
+.wall-layer-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wall-layer-row .num-input {
+  flex: 1;
+  min-width: 0;
+}
+
 /* Pill Badges (including legacy badge-* aliases used by AiPanel & CdePanel) */
 .pill-badge,
 .badge {
@@ -2522,6 +2595,28 @@
   color: var(--accent);
 }
 
+.status-units-btn {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  border-color: var(--border-subtle);
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.status-units-btn:hover {
+  border-color: var(--border-strong);
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.status-units-caret {
+  font-size: 9px;
+  line-height: 1;
+  color: var(--text-muted);
+}
+
 .status-coords {
   font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
@@ -3500,6 +3595,60 @@
   font-size: 11px;
   font-weight: 400;
   color: var(--text-secondary);
+  user-select: text;
+}
+
+.error-toast-banner {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 12px;
+  background-color: var(--danger-soft);
+  border-bottom: 1px solid var(--danger);
+  flex-shrink: 0;
+}
+
+.error-toast-info {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.error-toast-input {
+  flex: 1 1 280px;
+  min-width: 160px;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  font-weight: 400;
+  outline: none;
+  user-select: text;
+}
+
+.draft-recovery-input {
+  flex: 1 1 240px;
+  min-width: 140px;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  font-weight: 400;
+  outline: none;
+  user-select: text;
 }
 
 /* Viewport Navigation, Appearance Profiler & Measure HUD */

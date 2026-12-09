@@ -37,7 +37,7 @@ use aecr_pig::{
     Diagnostic, DiagnosticSeverity, ElementGuid, FamilyCatalog, FamilyCategory, FamilyParamValue,
     NodeId, NodeKind, NodePayload, PigGraph, PigNode, PinRegistry, PlaceInstanceSpec, RevisionId,
     SharedCoordinates, VerificationPipeline, VerificationState, VerificationTier, copy_nodes,
-    move_nodes,
+    move_nodes, rotate_nodes,
 };
 use aecr_sync::{
     CdeState, ConflictEntry, SyncApplyOutcome, WorksetRegistry, apply_delta, export_delta,
@@ -49,9 +49,12 @@ use aecr_view::{
 };
 use cadr::hlr::Aabb3;
 use numr::runtime::cpu::{CpuDevice, CpuRuntime};
+use serde::Deserialize as _;
 
 use crate::ai_bridge::AiLogEntry;
-use crate::authoring::{AuthoringSession, AuthoringTool};
+use crate::authoring::{
+    AuthoringSession, AuthoringTool, WallLocationLine, wall_centerline_offset_m,
+};
 use crate::cde::{CdeSession, PromotionDecision};
 use crate::civil_detail::{
     CivilSewerageSummary, CivilSiteSummary, SewerCodePreset, compute_meridian_sewerage_summary,
@@ -59,7 +62,8 @@ use crate::civil_detail::{
 };
 use crate::dxf_underlay::DxfUnderlay;
 use crate::error::AppError;
-use crate::shortcuts::ShortcutAction;
+use crate::shortcuts::{NudgeStepKind, ShortcutAction};
+use crate::units::{DisplayUnitSystem, format_length_si};
 
 const DEFAULT_RATE_PACK: &str = "iso/generic";
 const DEFAULT_CONCRETE_RATE: &str = "ISO-CONC-C25";
@@ -958,6 +962,8 @@ pub struct AppState {
     pub ortho_enabled: bool,
     /// Whether CAD object snapping (`Snaps`) is enabled in the status bar.
     pub snaps_enabled: bool,
+    /// Active global CAD display-unit system governing readouts and inspector inputs.
+    pub display_unit_system: DisplayUnitSystem,
     /// Active engineering display units string (default `"mm"`).
     pub display_units: String,
     /// Active drawing/viewport reference scale label (default `"1:100"`).
@@ -1623,6 +1629,7 @@ impl AppState {
             bottom_drawer_tab: None,
             ortho_enabled: true,
             snaps_enabled: true,
+            display_unit_system: DisplayUnitSystem::Mm,
             display_units: "mm".to_owned(),
             view_scale: "1:100".to_owned(),
             multiview_split: false,
@@ -3556,6 +3563,15 @@ impl AppState {
         Ok(id)
     }
 
+    /// Switches the global [`DisplayUnitSystem`] for status-bar and inspector readouts without
+    /// mutating any canonical SI (`f64` meter) coordinates in the PIG graph.
+    pub fn set_display_unit_system(&mut self, sys: DisplayUnitSystem) {
+        self.display_unit_system = sys;
+        self.display_units = sys.code().to_owned();
+        self.status_message = format!("Display units: {}", sys.short_label());
+        self.sync_active_view_to_engine();
+    }
+
     /// Creates a parametric [`WallSpec`] node anchored to the lowest existing `Level` datum (or
     /// creates a default `Level 01` at `0.0 m` atomically in the same transaction when none exists).
     pub fn create_wall(
@@ -3565,6 +3581,27 @@ impl AppState {
         end: [f64; 2],
         height_m: f64,
         thickness_m: f64,
+    ) -> Result<NodeId, AppError> {
+        self.create_wall_with_location_line(
+            name,
+            start,
+            end,
+            height_m,
+            thickness_m,
+            WallLocationLine::Centerline,
+        )
+    }
+
+    /// Creates a parametric [`WallSpec`] node whose centerline is offset according to
+    /// `location_line` relative to the picked `[start, end]` reference line.
+    pub fn create_wall_with_location_line(
+        &mut self,
+        name: &str,
+        start: [f64; 2],
+        end: [f64; 2],
+        height_m: f64,
+        thickness_m: f64,
+        location_line: WallLocationLine,
     ) -> Result<NodeId, AppError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -3583,6 +3620,30 @@ impl AppState {
                 "wall coordinates must be finite and height/thickness must be > 0".to_owned(),
             ));
         }
+
+        let assembly = WallAssembly {
+            name: format!("Wall {thickness_m:.2}m"),
+            layers: vec![WallLayer::new(
+                "Core",
+                LayerFunction::Core,
+                thickness_m,
+                "Masonry",
+            )],
+        };
+        let offset_m = wall_centerline_offset_m(&assembly, location_line);
+        let dx = end[0] - start[0];
+        let dy = end[1] - start[1];
+        let len = dx.hypot(dy);
+        let (cl_start, cl_end) = if len > 1e-6 && offset_m.abs() > 1e-9 {
+            let nx = -dy / len;
+            let ny = dx / len;
+            (
+                [start[0] + nx * offset_m, start[1] + ny * offset_m],
+                [end[0] + nx * offset_m, end[1] + ny * offset_m],
+            )
+        } else {
+            (start, end)
+        };
 
         let mut commands = Vec::new();
         let mut next_id = self.next_node_id();
@@ -3617,8 +3678,8 @@ impl AppState {
         let spec = WallSpec {
             id: trimmed.to_owned(),
             guid: ElementGuid::from_seed(guid_seed.as_bytes()),
-            start,
-            end,
+            start: cl_start,
+            end: cl_end,
             base_anchor: DatumAnchor::LevelDatum {
                 level_id,
                 elevation_offset_m: 0.0,
@@ -3628,20 +3689,19 @@ impl AppState {
             end_grid: None,
             base_elevation_m,
             height_m,
-            assembly: WallAssembly {
-                name: format!("Wall {thickness_m:.2}m"),
-                layers: vec![WallLayer::new(
-                    "Core",
-                    LayerFunction::Core,
-                    thickness_m,
-                    "Masonry",
-                )],
-            },
+            assembly,
             openings: Vec::new(),
             work_section: WorkSection::BrickworkAndBlockwork,
             rate_code: DEFAULT_WALL_RATE.to_owned(),
+            phase: None,
         };
-        let wall_node = spec.to_pig_node(wall_id, vec![level_id])?;
+        let mut wall_node = spec.to_pig_node(wall_id, vec![level_id])?;
+        if let NodePayload::CustomJson(serde_json::Value::Object(ref mut obj)) = wall_node.payload {
+            obj.insert(
+                "location_line".to_owned(),
+                serde_json::Value::String(location_line.code().to_owned()),
+            );
+        }
         commands.push(Command::UpsertNode { node: wall_node });
 
         let ts = self.next_timestamp();
@@ -3868,6 +3928,7 @@ impl AppState {
                     rotation_rad: rad,
                     flipped: false,
                     instance_overrides: overrides,
+                    phase: None,
                 };
                 let (record, instance) = self.family_catalog.place_instance(
                     &mut self.bus,
@@ -5007,6 +5068,270 @@ impl AppState {
         Ok(())
     }
 
+    /// Context-sensitive Spacebar rotate/flip: rotates `90°` in `PlaceFamily`, flips
+    /// [`WallLocationLine`] in `DrawWall`, or rotates selected elements `90°` in XY.
+    pub fn space_rotate_or_flip(&mut self) -> Result<(), AppError> {
+        match self.authoring.active_tool {
+            AuthoringTool::PlaceFamily => {
+                let next = (self.placement_rotation_deg + 90) % 360;
+                self.set_placement_rotation_deg(next);
+                Ok(())
+            }
+            AuthoringTool::DrawWall => {
+                let next = self.authoring.wall_location_line.flip();
+                self.authoring.wall_location_line = next;
+                self.status_message = format!("Wall location line: {}", next.label());
+                self.bump_overlay_revision();
+                Ok(())
+            }
+            _ => {
+                let nodes = self.active_selection_vec();
+                if nodes.is_empty() {
+                    self.status_message =
+                        "Spacebar: select element or activate Wall / Family tool to rotate/flip"
+                            .to_owned();
+                    return Ok(());
+                }
+
+                // Compute centroid pivot of selected elements.
+                let mut sum_x = 0.0_f64;
+                let mut sum_y = 0.0_f64;
+                let mut count = 0_usize;
+                for &id in &nodes {
+                    if let Some(node) = self.bus.graph().get(id) {
+                        match &node.payload {
+                            NodePayload::BoxSolid { origin, size } => {
+                                sum_x += origin[0] + size[0] * 0.5;
+                                sum_y += origin[1] + size[1] * 0.5;
+                                count += 1;
+                            }
+                            NodePayload::CylinderSolid { origin, .. } => {
+                                sum_x += origin[0];
+                                sum_y += origin[1];
+                                count += 1;
+                            }
+                            NodePayload::CustomJson(val) => {
+                                if let Ok(wall) = WallSpec::deserialize(val) {
+                                    sum_x += (wall.start[0] + wall.end[0]) * 0.5;
+                                    sum_y += (wall.start[1] + wall.end[1]) * 0.5;
+                                    count += 1;
+                                } else if let Some(arr) =
+                                    val.get("origin").and_then(serde_json::Value::as_array)
+                                    && arr.len() >= 2
+                                    && let (Some(ox), Some(oy)) = (arr[0].as_f64(), arr[1].as_f64())
+                                {
+                                    sum_x += ox;
+                                    sum_y += oy;
+                                    count += 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let pivot = if count > 0 {
+                    [sum_x / count as f64, sum_y / count as f64]
+                } else {
+                    [0.0, 0.0]
+                };
+
+                // Separate family CustomJson nodes with `rotation_rad` from solids/walls handled by `rotate_nodes`.
+                let mut solid_or_wall_nodes = Vec::new();
+                let mut family_rot_updates: Vec<(NodeId, NodePayload)> = Vec::new();
+                for &id in &nodes {
+                    let Some(node) = self.bus.graph().get(id) else {
+                        continue;
+                    };
+                    if let NodePayload::CustomJson(val) = &node.payload
+                        && WallSpec::deserialize(val).is_err()
+                        && val.get("family_id").is_some()
+                    {
+                        if self.pin_registry.is_pinned(id) {
+                            return Err(AppError::InvalidInput(format!(
+                                "element #{} is pinned",
+                                id.get()
+                            )));
+                        }
+                        let mut next_val = val.clone();
+                        if let Some(obj) = next_val.as_object_mut() {
+                            let prev_rad = obj
+                                .get("rotation_rad")
+                                .and_then(serde_json::Value::as_f64)
+                                .unwrap_or(0.0);
+                            obj.insert(
+                                "rotation_rad".to_owned(),
+                                serde_json::json!(prev_rad + FRAC_PI_2),
+                            );
+                        }
+                        family_rot_updates.push((id, NodePayload::CustomJson(next_val)));
+                    } else {
+                        solid_or_wall_nodes.push(id);
+                    }
+                }
+
+                let mut affected = Vec::new();
+                if !solid_or_wall_nodes.is_empty() {
+                    let ts = self.next_timestamp();
+                    let record = rotate_nodes(
+                        &mut self.bus,
+                        &self.pin_registry,
+                        &solid_or_wall_nodes,
+                        pivot,
+                        FRAC_PI_2,
+                        ActorId::new("author"),
+                        ts,
+                    )?;
+                    affected.extend(record.affected_nodes);
+                    self.record_bus_commit(1);
+                }
+                if !family_rot_updates.is_empty() {
+                    let ts = self.next_timestamp();
+                    let commands: Vec<Command> = family_rot_updates
+                        .into_iter()
+                        .map(|(id, payload)| Command::SetPayload { id, payload })
+                        .collect();
+                    let record = self.bus.apply_batch(ActorId::new("author"), ts, commands)?;
+                    affected.extend(record.affected_nodes);
+                    self.record_bus_commit(1);
+                }
+                if !affected.is_empty() {
+                    self.after_graph_mutation(&affected)?;
+                }
+                self.status_message = format!("Rotated {} selected element(s) 90°", nodes.len());
+                Ok(())
+            }
+        }
+    }
+
+    /// Nudges all selected PIG elements in plan `(dx_sign, dy_sign)` by [`NudgeStepKind`].
+    pub fn nudge_selected(
+        &mut self,
+        dx_sign: i8,
+        dy_sign: i8,
+        step_kind: NudgeStepKind,
+    ) -> Result<(), AppError> {
+        let nodes = self.active_selection_vec();
+        if nodes.is_empty() {
+            return Err(AppError::NoSelection);
+        }
+        if dx_sign == 0 && dy_sign == 0 {
+            return Ok(());
+        }
+        let step_m = step_kind.step_m();
+        let delta = [
+            f64::from(dx_sign) * step_m,
+            f64::from(dy_sign) * step_m,
+            0.0,
+        ];
+        let ts = self.next_timestamp();
+        let record = move_nodes(
+            &mut self.bus,
+            &self.pin_registry,
+            &nodes,
+            delta,
+            ActorId::new("author"),
+            ts,
+        )?;
+        let step_label = format_length_si(step_m, self.display_unit_system);
+        let msg = format!("Nudged {} element(s) by {step_label}", nodes.len());
+        self.finish_external_mutation(&record.affected_nodes, msg)
+    }
+
+    /// Activates the authoring tool matching the currently selected element's kind (`CS`).
+    pub fn create_similar_from_selection(&mut self) -> Result<(), AppError> {
+        let Some(primary_id) = self.primary_selected() else {
+            return Err(AppError::NoSelection);
+        };
+        let Some(node) = self.bus.graph().get(primary_id).cloned() else {
+            return Err(AppError::NoSelection);
+        };
+
+        let lower = node.name.to_ascii_lowercase();
+        let mut custom_family: Option<(String, String)> = None;
+        let mut restored_wall_line: Option<WallLocationLine> = None;
+
+        let tool = match &node.payload {
+            NodePayload::GridAxis { .. } => AuthoringTool::PlaceGrid,
+            NodePayload::Level { .. } => AuthoringTool::PlaceLevel,
+            NodePayload::CustomJson(val) => {
+                if WallSpec::deserialize(val).is_ok() {
+                    restored_wall_line = val
+                        .get("location_line")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(WallLocationLine::from_code);
+                    AuthoringTool::DrawWall
+                } else if let Some(fid) = val.get("family_id").and_then(serde_json::Value::as_str) {
+                    let tid = val
+                        .get("type_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if fid.starts_with("door-") {
+                        AuthoringTool::PlaceDoor
+                    } else if fid.starts_with("window-") {
+                        AuthoringTool::PlaceWindow
+                    } else if fid == "col-rc-rect" {
+                        AuthoringTool::PlaceColumn
+                    } else if fid == "beam-rc-rect" {
+                        AuthoringTool::PlaceBeam
+                    } else if self.family_catalog.family(fid).is_some() {
+                        custom_family = Some((fid.to_owned(), tid));
+                        AuthoringTool::PlaceFamily
+                    } else {
+                        AuthoringTool::PlaceFamily
+                    }
+                } else {
+                    match val.get("kind").and_then(serde_json::Value::as_str) {
+                        Some("rebar_cage") => AuthoringTool::PlaceRebar,
+                        Some("opening") => AuthoringTool::PlaceOpening,
+                        Some("structural_support") => AuthoringTool::AssignSupports,
+                        Some("structural_load") => AuthoringTool::AssignLoads,
+                        _ if lower.contains("wall") => AuthoringTool::DrawWall,
+                        _ => AuthoringTool::PlaceFamily,
+                    }
+                }
+            }
+            NodePayload::BoxSolid { .. } | NodePayload::CylinderSolid { .. } => {
+                if lower.contains("wall") {
+                    AuthoringTool::DrawWall
+                } else if lower.contains("col") {
+                    AuthoringTool::PlaceColumn
+                } else if lower.contains("beam") {
+                    AuthoringTool::PlaceBeam
+                } else if lower.contains("slab")
+                    || lower.contains("floor")
+                    || lower.contains("roof")
+                {
+                    AuthoringTool::PlaceSlab
+                } else if lower.contains("footing") || lower.contains("pad") {
+                    AuthoringTool::PlaceFooting
+                } else if lower.contains("brace") {
+                    AuthoringTool::PlaceBrace
+                } else if lower.contains("door") {
+                    AuthoringTool::PlaceDoor
+                } else if lower.contains("window") {
+                    AuthoringTool::PlaceWindow
+                } else if lower.contains("opening") {
+                    AuthoringTool::PlaceOpening
+                } else {
+                    AuthoringTool::PlaceFamily
+                }
+            }
+            _ => AuthoringTool::Select,
+        };
+
+        if let Some((fid, tid)) = custom_family {
+            self.select_library_family(&fid, &tid);
+        } else {
+            self.set_authoring_tool(tool);
+        }
+        if let Some(line) = restored_wall_line {
+            self.authoring.wall_location_line = line;
+        }
+        self.status_message = format!("Create Similar ({}): {}", node.name, tool.label());
+        Ok(())
+    }
+
     /// Dispatches a matched [`ShortcutAction`] against the workbench state.
     pub fn execute_shortcut(&mut self, action: ShortcutAction) -> Result<(), AppError> {
         if self.text_input_focused && !action.allows_when_text_focused() {
@@ -5056,11 +5381,30 @@ impl AppState {
                     let _ = self.copy_selected_to_clipboard()?;
                 }
             }
+            ShortcutAction::CutSelected => {
+                if !self.selected.is_empty() {
+                    let count = self.copy_selected_to_clipboard()?;
+                    let _ = self.delete_selected()?;
+                    self.status_message = format!("Cut {count} element(s) to clipboard");
+                }
+            }
             ShortcutAction::PasteSelected => {
                 if !self.clipboard.is_empty() {
                     let _ = self.paste_clipboard_offset(1.0, 0.0, 0.0)?;
                 }
             }
+            ShortcutAction::NudgeSelected {
+                dx_sign,
+                dy_sign,
+                step_kind,
+            } => {
+                if !self.selected.is_empty() {
+                    self.nudge_selected(dx_sign, dy_sign, step_kind)?;
+                }
+            }
+            ShortcutAction::SpaceRotateOrFlip => self.space_rotate_or_flip()?,
+            ShortcutAction::CreateSimilar => self.create_similar_from_selection()?,
+            ShortcutAction::SetAuthoringTool(tool) => self.set_authoring_tool(tool),
             ShortcutAction::OpenProject => {
                 let _ = self.open_project_with_dialog()?;
             }
@@ -7847,6 +8191,72 @@ mod tests {
         assert_eq!(state.geometry_revision, geo_before);
         assert_eq!(state.visibility, VisibilityMode::All);
         assert_eq!(state.pick_at(cx, cy)?, Some(first_hit));
+        Ok(())
+    }
+
+    #[test]
+    fn spacebar_nudge_and_create_similar_shortcuts_mutate_cleanly() -> Result<(), AppError> {
+        use crate::authoring::WallLocationLine;
+        use crate::shortcuts::NudgeStepKind;
+
+        let mut state = AppState::with_demo_scene()?;
+        let col_id = NodeId(14);
+        state.select_node(Some(col_id));
+
+        let orig_origin = match state.bus.graph().get(col_id).map(|n| &n.payload) {
+            Some(NodePayload::BoxSolid { origin, .. }) => *origin,
+            _ => return Err(AppError::InvalidInput("expected BoxSolid".to_owned())),
+        };
+
+        // 1. Nudge by 1 mm, 10 mm, 100 mm.
+        state.execute_shortcut(ShortcutAction::NudgeSelected {
+            dx_sign: 1,
+            dy_sign: 0,
+            step_kind: NudgeStepKind::Fine1mm,
+        })?;
+        state.execute_shortcut(ShortcutAction::NudgeSelected {
+            dx_sign: 0,
+            dy_sign: 1,
+            step_kind: NudgeStepKind::Default10mm,
+        })?;
+        state.execute_shortcut(ShortcutAction::NudgeSelected {
+            dx_sign: 1,
+            dy_sign: 0,
+            step_kind: NudgeStepKind::Coarse100mm,
+        })?;
+        let nudged_origin = match state.bus.graph().get(col_id).map(|n| &n.payload) {
+            Some(NodePayload::BoxSolid { origin, .. }) => *origin,
+            _ => return Err(AppError::InvalidInput("expected BoxSolid".to_owned())),
+        };
+        assert!((nudged_origin[0] - (orig_origin[0] + 0.101)).abs() < 1e-9);
+        assert!((nudged_origin[1] - (orig_origin[1] + 0.010)).abs() < 1e-9);
+
+        // 2. Create Similar on selected column activates PlaceColumn.
+        state.execute_shortcut(ShortcutAction::CreateSimilar)?;
+        assert_eq!(state.authoring.active_tool, AuthoringTool::PlaceColumn);
+
+        // 3. Spacebar in PlaceFamily rotates 90 degrees.
+        state.select_library_family("furn-plaza-bench", "2200-backless");
+        assert_eq!(state.placement_rotation_deg, 0);
+        state.execute_shortcut(ShortcutAction::SpaceRotateOrFlip)?;
+        assert_eq!(state.placement_rotation_deg, 90);
+
+        // 4. Spacebar in DrawWall flips WallLocationLine.
+        state.set_authoring_tool(AuthoringTool::DrawWall);
+        assert_eq!(
+            state.authoring.wall_location_line,
+            WallLocationLine::Centerline
+        );
+        state.execute_shortcut(ShortcutAction::SpaceRotateOrFlip)?;
+        assert_eq!(
+            state.authoring.wall_location_line,
+            WallLocationLine::FinishFaceExterior
+        );
+        state.execute_shortcut(ShortcutAction::SpaceRotateOrFlip)?;
+        assert_eq!(
+            state.authoring.wall_location_line,
+            WallLocationLine::FinishFaceInterior
+        );
         Ok(())
     }
 }
