@@ -27,6 +27,7 @@ pub mod thermal_detail;
 pub mod units;
 pub mod viewport_bridge;
 pub mod virtual_table;
+pub mod walkthrough;
 
 pub use ai_bridge::{
     AiLogEntry, list_mcp_tools, run_ai_boq_summary, run_ai_tool_call, run_ai_tool_json,
@@ -85,8 +86,8 @@ pub use shortcuts::{
 pub use state::{
     AppState, AppearanceProfile, AppearanceRule, CameraSignalState, CurtainWallEditAction, DockTab,
     DraftRecoveryBanner, FamilyStudioState, FormulaMatrixRow, MeasureResult, MeasureState,
-    NavigationMode, PointCloudDeviationVm, SelectionSignalState, StudioView, ThemeMode,
-    WorkspaceRole,
+    NavigationMode, PointCloudDeviationVm, SelectionSignalState, StudioView, SunPathState,
+    ThemeMode, WorkspaceRole,
 };
 pub use sync_http::{
     sync_health, sync_remote_borrow, sync_remote_pull, sync_remote_push, sync_remote_push_as,
@@ -101,4 +102,9 @@ pub use viewport_bridge::{
 pub use virtual_table::{
     ColumnarFilterCache, ColumnarTextIndex, VirtualRowBuffer, VirtualSlice, VirtualTableWindow,
     compute_virtual_slice,
+};
+#[cfg(feature = "video")]
+pub use walkthrough::export_walkthrough_mp4;
+pub use walkthrough::{
+    WalkthroughExportConfig, WalkthroughExportReport, default_pavilion_camera_path,
 };

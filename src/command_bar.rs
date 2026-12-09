@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use aecr_ai::AiToolCall;
 use aecr_axp::{AEC_CAPABILITY_NAMES, LlmProviderPreset, validate_base_url};
 use aecr_pig::{
-    ActorId, NodeId, NodePayload, PlaceInstanceSpec, SnapEngine, SnapMask, SnapQuery, copy_nodes,
-    linear_array, measure_between, move_nodes, rotate_nodes,
+    ActorId, NodeId, NodePayload, PbrMaterialSpec, PlaceInstanceSpec, SnapEngine, SnapMask,
+    SnapQuery, copy_nodes, linear_array, measure_between, move_nodes, rotate_nodes,
 };
 use aecr_sync::CdeState;
 
@@ -41,7 +41,8 @@ export-svg <path> | export-pdf <path> | export-dxf <path> | export-boq <path> | 
 export-xlsx <path> | export-dossier <path> | export-bbs <path> | export-saf <path> | \
 export-sld <path> | clash-run | export-bcf <path> | \
 crs <epsg> [survey_x,y,z] [true_north_deg] | cloud-deviation | scan-to-bim | \
-family-studio | grade-pad <w> <l> | skylight <w> <l> | curtain-split <col> <ratio>";
+family-studio | grade-pad <w> <l> | skylight <w> <l> | curtain-split <col> <ratio> | \
+sun <day> <hour> | pbr <roughness> <metallic> | walkthrough-keyframe";
 
 /// Parsed workbench command emitted by [`parse_command_line`].
 #[derive(Debug, Clone, PartialEq)]
@@ -272,6 +273,22 @@ pub enum ParsedCommand {
         /// Fractional split ratio in `(0.05..0.95)`.
         ratio: f64,
     },
+    /// Configure astronomical sun-path shading for `day_of_year` (`1..=365`) and `local_hour` (`0..=24`).
+    Sun {
+        /// Day of the year (`1..=365`).
+        day_of_year: u16,
+        /// Local standard clock hour (`0.0..=24.0`).
+        local_hour: f64,
+    },
+    /// Apply a per-node PBR material roughness and metallic override to the selected node.
+    Pbr {
+        /// Microfacet surface roughness in `[0.0, 1.0]`.
+        roughness: f32,
+        /// Metallic reflectance factor in `[0.0, 1.0]`.
+        metallic: f32,
+    },
+    /// Capture the current 3D orbit camera pose as a new Catmull-Rom walkthrough keyframe.
+    WalkthroughKeyframe,
 }
 
 /// Parses a single Rhino-style command bar string into a [`ParsedCommand`].
@@ -675,6 +692,30 @@ pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
             })?;
             let ratio = parse_f64(raw_ratio, "ratio")?;
             Ok(ParsedCommand::CurtainSplit { col, ratio })
+        }
+        "sun" => {
+            let [raw_day, raw_hour] = expect_args(verb, args)?;
+            let day_of_year: u16 = raw_day.parse().map_err(|_| {
+                AppError::InvalidInput(format!("invalid day_of_year '{raw_day}' for sun"))
+            })?;
+            let local_hour = parse_f64(raw_hour, "local_hour")?;
+            Ok(ParsedCommand::Sun {
+                day_of_year,
+                local_hour,
+            })
+        }
+        "pbr" => {
+            let [raw_rough, raw_metal] = expect_args(verb, args)?;
+            let roughness = parse_f64(raw_rough, "roughness")? as f32;
+            let metallic = parse_f64(raw_metal, "metallic")? as f32;
+            Ok(ParsedCommand::Pbr {
+                roughness,
+                metallic,
+            })
+        }
+        "walkthrough-keyframe" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::WalkthroughKeyframe)
         }
         other => Err(AppError::InvalidInput(format!(
             "unknown command '{other}'; type 'help' for available commands"
@@ -1130,6 +1171,41 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
                 ratio,
             })?
         }
+        ParsedCommand::Sun {
+            day_of_year,
+            local_hour,
+        } => state.set_sun_path(
+            state.sun_path.latitude_deg,
+            state.sun_path.longitude_deg,
+            day_of_year,
+            local_hour,
+        )?,
+        ParsedCommand::Pbr {
+            roughness,
+            metallic,
+        } => {
+            let node_id = state
+                .selected_ids
+                .last()
+                .copied()
+                .or_else(|| state.selected.iter().next().copied())
+                .ok_or(AppError::NoSelection)?;
+            let existing = state
+                .bus
+                .graph()
+                .bim_context()
+                .material_overrides
+                .get(&node_id)
+                .cloned()
+                .unwrap_or_default();
+            let spec = PbrMaterialSpec {
+                roughness,
+                metallic,
+                ..existing
+            };
+            state.set_node_pbr_material(node_id, Some(spec))?
+        }
+        ParsedCommand::WalkthroughKeyframe => state.capture_walkthrough_keyframe()?,
     };
     state.status_message = msg.clone();
     Ok(msg)
@@ -1879,6 +1955,46 @@ mod tests {
 
         let cw_msg = execute_command_line(&mut state, "curtain-split 1 0.5")?;
         assert!(cw_msg.contains("Split curtain wall vertical bay 1"));
+
+        assert_eq!(
+            parse_command_line("sun 172 14.5")?,
+            ParsedCommand::Sun {
+                day_of_year: 172,
+                local_hour: 14.5,
+            }
+        );
+        assert_eq!(
+            parse_command_line("pbr 0.30 0.85")?,
+            ParsedCommand::Pbr {
+                roughness: 0.30,
+                metallic: 0.85,
+            }
+        );
+        assert_eq!(
+            parse_command_line("walkthrough-keyframe")?,
+            ParsedCommand::WalkthroughKeyframe
+        );
+
+        let sun_msg = execute_command_line(&mut state, "sun 172 14.5")?;
+        assert!(sun_msg.contains("Sun path: day 172"));
+        assert!(state.sun_path.enabled);
+
+        let first_solid = state
+            .bus
+            .graph()
+            .nodes()
+            .values()
+            .find(|n| n.kind == aecr_pig::NodeKind::SolidFeature)
+            .map(|n| n.id)
+            .ok_or(AppError::NoSelection)?;
+        state.select_node(Some(first_solid));
+        let pbr_msg = execute_command_line(&mut state, "pbr 0.30 0.85")?;
+        assert!(pbr_msg.contains("roughness=0.30"));
+
+        let prev_kfs = state.walkthrough_path.keyframes.len();
+        let kf_msg = execute_command_line(&mut state, "walkthrough-keyframe")?;
+        assert!(kf_msg.contains("Captured walkthrough keyframe"));
+        assert_eq!(state.walkthrough_path.keyframes.len(), prev_kfs + 1);
         Ok(())
     }
 }

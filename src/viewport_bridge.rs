@@ -145,6 +145,8 @@ pub struct UnifiedSceneMesh {
     pub instance_nodes: Vec<NodeId>,
     /// Per-instance base RGBA color (`rgb` tint and `alpha` opacity).
     pub instance_colors: Vec<[f32; 4]>,
+    /// Per-instance PBR material parameters `[roughness, metallic, normal_strength, 1.0]`.
+    pub instance_pbr: Vec<[f32; 4]>,
     /// Contiguous `u32` triangle indices consumed by hardware instanced draws.
     pub instanced_indices: Vec<u32>,
     /// Prototype index slices inside [`Self::instanced_indices`].
@@ -186,6 +188,8 @@ pub struct ViewportSnapshot {
     pub render_mode: RenderMode,
     /// Active architectural lighting preset (`Daylight`, `Overcast`, or `GoldenHour`).
     pub lighting_preset: LightingPreset,
+    /// Optional astronomical Z-up ENU sun direction override replacing `LightingConfig::sun_direction`.
+    pub sun_dir_override: Option<[f32; 3]>,
     /// Six-plane axis-aligned section box.
     pub section_box: SectionBox,
     /// Whether `section_box` clipping is enabled.
@@ -284,6 +288,7 @@ impl ViewportSnapshot {
             camera: state.camera,
             render_mode: state.render_mode,
             lighting_preset: state.lighting_preset,
+            sun_dir_override: state.sun_path.enabled.then_some(state.sun_path.sun_dir),
             section_box: state.section_box,
             section_enabled: state.section_enabled,
             analysis_overlay: state.analysis_overlay,
@@ -744,6 +749,8 @@ impl CachedCpuScene {
         let mut instance_transforms = self.instance_transforms.clone();
         let mut instance_nodes = self.instance_nodes.clone();
 
+        const DEFAULT_INSTANCE_PBR: [f32; 4] = [0.45, 0.0, 1.0, 1.0];
+
         let default_xray_active =
             snap.show_rebar_cages || snap.show_mep_systems || snap.show_electrical;
         let mut instance_colors: Vec<[f32; 4]> = self
@@ -765,6 +772,24 @@ impl CachedCpuScene {
                     .copied()
                     .unwrap_or(RebarXrayRole::Opaque);
                 resolve_instance_rgba(snap, *node_id, base_rgb, xray_role, default_xray_active)
+            })
+            .collect();
+        let mut instance_pbr: Vec<[f32; 4]> = self
+            .instance_nodes
+            .iter()
+            .map(|node_id| {
+                snap.snapshot
+                    .bim_context
+                    .material_overrides
+                    .get(node_id)
+                    .map_or(DEFAULT_INSTANCE_PBR, |spec| {
+                        [
+                            spec.roughness.clamp(0.04, 1.0),
+                            spec.metallic.clamp(0.0, 1.0),
+                            spec.normal_strength.clamp(0.0, 2.0),
+                            1.0,
+                        ]
+                    })
             })
             .collect();
 
@@ -870,6 +895,8 @@ impl CachedCpuScene {
             );
         }
 
+        instance_pbr.resize(instance_nodes.len(), DEFAULT_INSTANCE_PBR);
+
         pack_instanced_unified_scene(
             positions,
             normals,
@@ -879,6 +906,7 @@ impl CachedCpuScene {
             instance_transforms,
             instance_nodes,
             instance_colors,
+            instance_pbr,
             self.origin_shift_m,
         )
     }
@@ -894,6 +922,7 @@ fn pack_instanced_unified_scene(
     instance_transforms: Vec<f32>,
     instance_nodes: Vec<NodeId>,
     instance_colors: Vec<[f32; 4]>,
+    instance_pbr: Vec<[f32; 4]>,
     origin_shift_m: [f64; 3],
 ) -> UnifiedSceneMesh {
     let inst_count = instance_nodes.len();
@@ -928,7 +957,8 @@ fn pack_instanced_unified_scene(
     struct ProtoGroup {
         is_alpha: bool,
         verts: Vec<([f32; 3], [f32; 3])>,
-        instances: Vec<(NodeId, [f32; 16], [f32; 4])>,
+        #[allow(clippy::type_complexity)]
+        instances: Vec<(NodeId, [f32; 16], [f32; 4], [f32; 4])>,
     }
 
     #[derive(Hash, PartialEq, Eq)]
@@ -946,6 +976,10 @@ fn pack_instanced_unified_scene(
             .get(inst_idx)
             .copied()
             .unwrap_or([0.7, 0.7, 0.7, 1.0]);
+        let pbr = instance_pbr
+            .get(inst_idx)
+            .copied()
+            .unwrap_or([0.45, 0.0, 1.0, 1.0]);
         let mat_off = inst_idx * 16;
         let mut raw_mat = [
             1.0_f32, 0.0, 0.0, 0.0, //
@@ -1018,14 +1052,16 @@ fn pack_instanced_unified_scene(
             };
 
             if let Some(&g_idx) = group_map.get(&key) {
-                groups[g_idx].instances.push((node_id, inst_mat, color));
+                groups[g_idx]
+                    .instances
+                    .push((node_id, inst_mat, color, pbr));
             } else {
                 let g_idx = groups.len();
                 group_map.insert(key, g_idx);
                 groups.push(ProtoGroup {
                     is_alpha,
                     verts,
-                    instances: vec![(node_id, inst_mat, color)],
+                    instances: vec![(node_id, inst_mat, color, pbr)],
                 });
             }
         }
@@ -1043,6 +1079,7 @@ fn pack_instanced_unified_scene(
     let mut out_transforms = Vec::new();
     let mut out_nodes = Vec::new();
     let mut out_colors = Vec::new();
+    let mut out_pbr = Vec::new();
     let mut mesh_slices = Vec::with_capacity(groups.len());
     let mut instance_batches = Vec::with_capacity(groups.len());
 
@@ -1079,10 +1116,11 @@ fn pack_instanced_unified_scene(
             instance_count,
         });
 
-        for (node_id, mat, color) in group.instances {
+        for (node_id, mat, color, pbr) in group.instances {
             out_nodes.push(node_id);
             out_transforms.extend_from_slice(&mat);
             out_colors.push(color);
+            out_pbr.push(pbr);
         }
     }
 
@@ -1098,6 +1136,7 @@ fn pack_instanced_unified_scene(
         instance_transforms: out_transforms,
         instance_nodes: out_nodes,
         instance_colors: out_colors,
+        instance_pbr: out_pbr,
         instanced_indices: out_instanced_indices,
         mesh_slices,
         instance_batches,
@@ -1266,7 +1305,7 @@ fn resolve_instance_rgba(
             if node_opt.is_none() {
                 return diagnostic_missing_material_rgba();
             }
-            let alpha = if default_xray_active {
+            let xray_alpha = if default_xray_active {
                 match xray_role {
                     role if !is_role_xray_for_mode(role, snap) => 1.0,
                     RebarXrayRole::SuspendedSlab => 0.12,
@@ -1276,7 +1315,15 @@ fn resolve_instance_rgba(
             } else {
                 1.0
             };
-            [base_rgb[0], base_rgb[1], base_rgb[2], alpha]
+            if let Some(pbr) = snap.snapshot.bim_context.material_overrides.get(&node_id) {
+                return [
+                    pbr.base_color_rgba[0].clamp(0.0, 1.0),
+                    pbr.base_color_rgba[1].clamp(0.0, 1.0),
+                    pbr.base_color_rgba[2].clamp(0.0, 1.0),
+                    pbr.base_color_rgba[3].clamp(0.0, 1.0).min(xray_alpha),
+                ];
+            }
+            [base_rgb[0], base_rgb[1], base_rgb[2], xray_alpha]
         }
         AppearanceProfile::ByDiscipline => {
             let cat = node_opt.map_or("element", node_category_tag);
@@ -3468,7 +3515,10 @@ fn rasterize_cpu_scene(
         (eye_f64[1] - shift[1]) as f32,
         (eye_f64[2] - shift[2]) as f32,
     ];
-    let lighting = snap.lighting_preset.to_config();
+    let mut lighting = snap.lighting_preset.to_config();
+    if let Some(sun_dir) = snap.sun_dir_override {
+        lighting.sun_direction = sun_dir;
+    }
     let light_dir = normalize3_f32(lighting.sun_direction);
     let fill_dir = normalize3_f32([-lighting.sun_direction[0], -lighting.sun_direction[1], 0.42]);
 

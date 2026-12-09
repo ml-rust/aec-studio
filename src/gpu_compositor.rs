@@ -169,6 +169,7 @@ struct FrameUniforms {
 @group(0) @binding(5) var<storage, read> instance_transforms: array<mat4x4<f32>>;
 @group(0) @binding(6) var<storage, read> instance_states: array<i32>;
 @group(0) @binding(7) var<storage, read> instance_colors: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read> instance_pbr: array<vec4<f32>>;
 
 struct VertexOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -177,12 +178,14 @@ struct VertexOut {
     @location(2) bary: vec3<f32>,
     @location(3) @interpolate(flat) state: u32,
     @location(4) @interpolate(flat) inst_color: vec4<f32>,
+    @location(5) @interpolate(flat) inst_pbr: vec4<f32>,
 };
 
 fn build_vertex_out(vert_idx: u32, inst_idx: u32, corner: u32) -> VertexOut {
     let raw_state = bitcast<u32>(instance_states[inst_idx]);
     let state = raw_state & 0x7FFFFFFFu;
     let inst_color = instance_colors[inst_idx];
+    let inst_pbr = instance_pbr[inst_idx];
 
     var bary = vec3<f32>(0.0, 0.0, 1.0);
     if (corner == 0u) {
@@ -199,6 +202,7 @@ fn build_vertex_out(vert_idx: u32, inst_idx: u32, corner: u32) -> VertexOut {
         hidden_out.bary = bary;
         hidden_out.state = state;
         hidden_out.inst_color = inst_color;
+        hidden_out.inst_pbr = inst_pbr;
         return hidden_out;
     }
 
@@ -236,6 +240,7 @@ fn build_vertex_out(vert_idx: u32, inst_idx: u32, corner: u32) -> VertexOut {
     out.bary = bary;
     out.state = state;
     out.inst_color = inst_color;
+    out.inst_pbr = inst_pbr;
     return out;
 }
 
@@ -287,10 +292,25 @@ fn aces_tonemap(hdr: vec3<f32>) -> vec3<f32> {
     return clamp(num / den, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn evaluate_ssao_cavity(
+    world_pos: vec3<f32>,
+    nrm: vec3<f32>,
+    radius_m: f32,
+    bias: f32,
+    intensity: f32,
+) -> f32 {
+    let radius = max(radius_m, 1e-4);
+    let hemi_t = clamp(0.5 * nrm.z + 0.5, 0.0, 1.0);
+    let ground_contact = smoothstep(0.0, radius, max(world_pos.z - max(bias, 0.0), 0.0));
+    let cavity = (1.0 - ground_contact) * (1.0 - 0.35 * hemi_t);
+    return clamp(1.0 - cavity * clamp(intensity, 0.0, 1.0), 0.0, 1.0);
+}
+
 fn evaluate_architectural_shading(
     normal: vec3<f32>,
     world_pos: vec3<f32>,
     base_rgb: vec3<f32>,
+    inst_pbr: vec4<f32>,
 ) -> vec3<f32> {
     let l_raw = frame.sun_dir_intensity.xyz;
     let l_len = length(l_raw);
@@ -300,30 +320,51 @@ fn evaluate_architectural_shading(
     let h_len = length(h_raw);
     let h_dir = select(v_dir, h_raw / h_len, h_len > 1e-6);
 
+    let albedo = max(base_rgb, vec3<f32>(0.0));
+    let roughness = clamp(inst_pbr.x, 0.04, 1.0);
+    let metallic = clamp(inst_pbr.y, 0.0, 1.0);
+
     let hemi_t = clamp(0.5 * normal.z + 0.5, 0.0, 1.0);
-    let hemi_ibl = mix(frame.ground_color_pad.xyz, frame.sky_color_exposure.xyz, hemi_t);
+    let hemi_ibl = max(
+        mix(frame.ground_color_pad.xyz, frame.sky_color_exposure.xyz, hemi_t),
+        vec3<f32>(0.0),
+    );
 
     let ao_strength = clamp(frame.sun_color_ao.w, 0.0, 1.0);
     let ground_contact = smoothstep(0.0, 1.5, max(world_pos.z, 0.0));
     let sky_openness = clamp(0.35 + 0.65 * hemi_t, 0.0, 1.0);
     let contact_factor = mix(0.45, 1.0, ground_contact) * mix(0.65, 1.0, sky_openness);
-    let ao = mix(1.0, contact_factor, ao_strength);
+    let ssao = evaluate_ssao_cavity(world_pos, normal, 0.75, 0.025, 0.35 * ao_strength);
+    let ao = mix(1.0, contact_factor, ao_strength) * ssao;
 
     let ndotl = max(dot(normal, l_dir), 0.0);
+    let ndotv = max(dot(normal, v_dir), 1e-4);
     let ndoth = max(dot(normal, h_dir), 0.0);
-    let vdoth = max(dot(v_dir, h_dir), 0.0);
+    let vdoth = clamp(dot(v_dir, h_dir), 0.0, 1.0);
 
     let sun_rad = max(frame.sun_color_ao.xyz, vec3<f32>(0.0)) * max(frame.sun_dir_intensity.w, 0.0);
-    let alpha = 0.45 * 0.45;
+    let alpha = roughness * roughness;
     let alpha2 = alpha * alpha;
     let denom = ndoth * ndoth * (alpha2 - 1.0) + 1.0;
     let d_ggx = alpha2 / max(3.14159265 * denom * denom, 1e-6);
-    let f_schlick = 0.04 + 0.96 * pow(clamp(1.0 - vdoth, 0.0, 1.0), 5.0);
-    let spec_weight = d_ggx * f_schlick * 0.25 * ndotl;
+
+    let k_direct = (roughness + 1.0) * (roughness + 1.0) * 0.125;
+    let g_v = ndotv / max(ndotv * (1.0 - k_direct) + k_direct, 1e-6);
+    let g_l = ndotl / max(ndotl * (1.0 - k_direct) + k_direct, 1e-6);
+    let g_smith = g_v * g_l;
+
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let f_schlick = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vdoth, 5.0);
+    let spec_denom = max(4.0 * ndotv * ndotl, 1e-4);
+    let spec_direct = sun_rad * f_schlick * ((d_ggx * g_smith) / spec_denom) * ndotl;
+
+    let k_d = (vec3<f32>(1.0) - f_schlick) * (1.0 - metallic);
+    let diffuse_direct = k_d * albedo * sun_rad * ndotl;
+    let ibl_tint = mix(albedo, albedo * (1.0 - 0.35 * roughness) + f0 * 0.35, metallic);
+    let ambient = ibl_tint * hemi_ibl * ao;
 
     let exposure = max(frame.sky_color_exposure.w, 0.0);
-    let hdr = (max(base_rgb, vec3<f32>(0.0)) * (max(hemi_ibl, vec3<f32>(0.0)) * ao + sun_rad * ndotl)
-        + sun_rad * spec_weight) * exposure;
+    let hdr = (ambient + diffuse_direct + spec_direct) * exposure;
     return aces_tonemap(hdr);
 }
 
@@ -370,7 +411,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
 
     if (frame.render_mode == 3u) {
         let state_rgb = overlay_state_color(in.state, inst_rgb);
-        let shaded = evaluate_architectural_shading(nrm, in.world_pos, state_rgb);
+        let shaded = evaluate_architectural_shading(nrm, in.world_pos, state_rgb, in.inst_pbr);
         let outlined = mix(shaded, frame.wire_color.rgb, edge_factor * 0.25);
         return vec4<f32>(outlined, alpha);
     }
@@ -381,7 +422,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
             overlay_state_color(in.state, inst_rgb),
             in.state == 4u || in.state == 5u,
         );
-        let lit = evaluate_architectural_shading(nrm, in.world_pos, surface_rgb);
+        let lit = evaluate_architectural_shading(nrm, in.world_pos, surface_rgb, in.inst_pbr);
         let pbr_rgb = mix(lit, frame.wire_color.rgb, edge_factor * 0.12);
         return vec4<f32>(pbr_rgb, alpha);
     }
@@ -392,7 +433,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
         overlay_state_color(in.state, frame.base_color.rgb),
         in.state == 4u,
     );
-    let clay_rgb = evaluate_architectural_shading(nrm, in.world_pos, clay_base);
+    let clay_rgb = evaluate_architectural_shading(
+        nrm,
+        in.world_pos,
+        clay_base,
+        vec4<f32>(0.45, 0.0, 1.0, 1.0),
+    );
     return vec4<f32>(clay_rgb, alpha);
 }
 ";
@@ -1090,7 +1136,10 @@ impl FrameUniforms {
             ThemeMode::Dark => (DARK_BASE_COLOR, DARK_WIRE_COLOR),
             ThemeMode::Light => (LIGHT_BASE_COLOR, LIGHT_WIRE_COLOR),
         };
-        let lighting = snap.lighting_preset.to_config();
+        let mut lighting = snap.lighting_preset.to_config();
+        if let Some(sun_dir) = snap.sun_dir_override {
+            lighting.sun_direction = sun_dir;
+        }
         Some(Self {
             view_proj,
             section_planes,
@@ -1157,6 +1206,7 @@ struct GpuSceneBuffers {
     _instance_transforms: wgpu::Buffer,
     instance_states: wgpu::Buffer,
     _instance_colors: wgpu::Buffer,
+    _instance_pbr: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     opaque_index_count: u32,
     total_index_count: u32,
@@ -1254,6 +1304,7 @@ impl GpuCompositor {
                 storage_read_entry(5, wgpu::ShaderStages::VERTEX),
                 storage_read_entry(6, wgpu::ShaderStages::VERTEX),
                 storage_read_entry(7, wgpu::ShaderStages::VERTEX),
+                storage_read_entry(8, wgpu::ShaderStages::VERTEX),
             ],
         });
 
@@ -1661,6 +1712,12 @@ impl GpuCompositor {
             "aec-studio instance_colors",
             &mesh.instance_colors,
         );
+        let instance_pbr_buf = create_storage_buffer(
+            &self.handle.device,
+            &self.handle.queue,
+            "aec-studio instance_pbr",
+            &mesh.instance_pbr,
+        );
 
         let bind_group = self
             .handle
@@ -1701,6 +1758,10 @@ impl GpuCompositor {
                         binding: 7,
                         resource: instance_colors_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: instance_pbr_buf.as_entire_binding(),
+                    },
                 ],
             });
 
@@ -1713,6 +1774,7 @@ impl GpuCompositor {
             _instance_transforms: instance_transforms_buf,
             instance_states: instance_states_buf,
             _instance_colors: instance_colors_buf,
+            _instance_pbr: instance_pbr_buf,
             bind_group,
             opaque_index_count,
             total_index_count,

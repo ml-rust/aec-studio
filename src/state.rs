@@ -48,18 +48,19 @@ use aecr_pig::{
     ActorId, AecrfPackage, CURRENT_AECRF_SCHEMA_VERSION, CadrGeometryCache, CheckKind, Command,
     CommandBus, ConstraintSketch2D, ContentHash, DatumAnchor, Diagnostic, DiagnosticSeverity,
     ElementGuid, FamilyCatalog, FamilyCategory, FamilyParamValue, NodeId, NodeKind, NodePayload,
-    PigGraph, PigNode, PinRegistry, PlaceInstanceSpec, RevisionId, SharedCoordinates,
-    SketchConstraint, SketchDofReport, SketchFormOp, SnapMask, VerificationPipeline,
-    VerificationState, VerificationTier, copy_nodes, move_nodes, rotate_nodes,
+    PbrMaterialSpec, PigGraph, PigNode, PinRegistry, PlaceInstanceSpec, RevisionId,
+    SharedCoordinates, SketchConstraint, SketchDofReport, SketchFormOp, SnapMask,
+    VerificationPipeline, VerificationState, VerificationTier, copy_nodes, move_nodes,
+    rotate_nodes,
 };
 use aecr_sync::{
     CdeState, ConflictEntry, ConflictKind, PresenceFrame, SyncApplyOutcome, SyncEvent,
     WorksetRegistry, apply_delta, export_delta, merge_three_way,
 };
 use aecr_view::{
-    LightingConfig, LocalTriangle, MeshProto, MeshProtoId, OrbitCamera, OverlayState, PickHit,
-    ProjectionMode, RenderMode, SceneBuilder, SceneBvh, SceneMesh, SectionBox, TlasInstance,
-    TwoLevelBvh, VisibilityMode,
+    CameraKeyframe, CameraPath, LightingConfig, LocalTriangle, MeshProto, MeshProtoId, OrbitCamera,
+    OverlayState, PickHit, ProjectionMode, RenderMode, SceneBuilder, SceneBvh, SceneMesh,
+    SectionBox, TlasInstance, TwoLevelBvh, VisibilityMode,
 };
 use cadr::hlr::Aabb3;
 use ifcr::ids::{FacetKind, IdsStatus};
@@ -246,6 +247,72 @@ impl LightingPreset {
             Self::Daylight => LightingConfig::daylight_architectural(),
             Self::Overcast => LightingConfig::overcast_studio(),
             Self::GoldenHour => LightingConfig::golden_hour(),
+        }
+    }
+}
+
+/// Astronomical solar-path state computed via `mepr::thermal::solar` for directional sun shading.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SunPathState {
+    /// Whether the astronomical sun vector overrides the active [`LightingPreset`] sun direction.
+    pub enabled: bool,
+    /// Site geographic latitude in decimal degrees (`-90.0..=90.0`, positive North).
+    pub latitude_deg: f64,
+    /// Site geographic longitude in decimal degrees (`-180.0..=180.0`, positive East).
+    pub longitude_deg: f64,
+    /// Time-zone standard meridian in decimal degrees (`15 * UTC_offset`, positive East).
+    pub standard_meridian_deg: f64,
+    /// Day of the year (`1..=365`).
+    pub day_of_year: u16,
+    /// Local standard clock time in decimal hours (`0.0..=24.0`).
+    pub local_hour: f64,
+    /// Computed solar altitude above the horizon in degrees.
+    pub altitude_deg: f64,
+    /// Computed solar compass azimuth in degrees clockwise from North (`0` = N, `90` = E).
+    pub azimuth_deg: f64,
+    /// Computed Z-up ENU unit sun direction vector `[east, north, up]`.
+    pub sun_dir: [f32; 3],
+}
+
+impl Default for SunPathState {
+    fn default() -> Self {
+        let latitude_deg = 3.139;
+        let longitude_deg = 101.687;
+        let standard_meridian_deg = 120.0;
+        let day_of_year = 172;
+        let local_hour = 10.0;
+        let (altitude_deg, azimuth_deg, sun_dir) = mepr::thermal::solar::apparent_solar_hour(
+            local_hour,
+            longitude_deg,
+            standard_meridian_deg,
+            day_of_year,
+        )
+        .and_then(|solar_hr| {
+            mepr::thermal::solar::solar_position(latitude_deg, longitude_deg, day_of_year, solar_hr)
+        })
+        .map_or((0.0, 0.0, [0.42, 0.56, 0.71]), |pos| {
+            let alt = pos.altitude_deg.to_radians();
+            let az = pos.azimuth_deg.to_radians();
+            (
+                pos.altitude_deg,
+                pos.azimuth_deg,
+                [
+                    (alt.cos() * az.sin()) as f32,
+                    (alt.cos() * az.cos()) as f32,
+                    alt.sin() as f32,
+                ],
+            )
+        });
+        Self {
+            enabled: false,
+            latitude_deg,
+            longitude_deg,
+            standard_meridian_deg,
+            day_of_year,
+            local_hour,
+            altitude_deg,
+            azimuth_deg,
+            sun_dir,
         }
     }
 }
@@ -1537,6 +1604,10 @@ pub struct AppState {
     pub script_eval: Option<ScriptEvalResult>,
     /// Active architectural lighting preset (`Daylight`, `Overcast`, or `GoldenHour`).
     pub lighting_preset: LightingPreset,
+    /// Astronomical sun-path configuration and computed ENU sun direction vector.
+    pub sun_path: SunPathState,
+    /// Active Catmull-Rom walkthrough camera spline path for timeline preview and MP4 export.
+    pub walkthrough_path: CameraPath,
     /// Chronological log of Sovereign AI MCP tool invocations and results.
     pub ai_log: Vec<AiLogEntry>,
     /// Active Sovereign AI (`blazr` / OpenAI-compatible) LLM configuration.
@@ -2303,6 +2374,8 @@ impl AppState {
             script_graph,
             script_eval,
             lighting_preset: LightingPreset::Daylight,
+            sun_path: SunPathState::default(),
+            walkthrough_path: crate::walkthrough::default_pavilion_camera_path(),
             ai_log: Vec::new(),
             llm_config: LlmConfig::from_env(),
             rate_book,
@@ -4657,6 +4730,145 @@ impl AppState {
             self.status_message = format!("Lighting: {}", preset.label());
             self.bump_overlay_revision();
         }
+    }
+
+    /// Evaluates ASHRAE clear-sky astronomical solar position via `mepr::thermal::solar` and
+    /// activates directional sun-path shading in the 3D viewport.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Mepr`] if latitude, longitude, day of year, or local clock hour is
+    /// outside valid astronomical bounds.
+    pub fn set_sun_path(
+        &mut self,
+        lat_deg: f64,
+        lon_deg: f64,
+        day_of_year: u16,
+        local_hour: f64,
+    ) -> Result<String, AppError> {
+        let std_meridian = self.sun_path.standard_meridian_deg;
+        let solar_hour = mepr::thermal::solar::apparent_solar_hour(
+            local_hour,
+            lon_deg,
+            std_meridian,
+            day_of_year,
+        )?;
+        let pos = mepr::thermal::solar::solar_position(lat_deg, lon_deg, day_of_year, solar_hour)?;
+        let alt = pos.altitude_deg.to_radians();
+        let az = pos.azimuth_deg.to_radians();
+        let sun_dir = [
+            (alt.cos() * az.sin()) as f32,
+            (alt.cos() * az.cos()) as f32,
+            alt.sin() as f32,
+        ];
+        self.sun_path = SunPathState {
+            enabled: true,
+            latitude_deg: lat_deg,
+            longitude_deg: lon_deg,
+            standard_meridian_deg: std_meridian,
+            day_of_year,
+            local_hour,
+            altitude_deg: pos.altitude_deg,
+            azimuth_deg: pos.azimuth_deg,
+            sun_dir,
+        };
+        let msg = format!(
+            "Sun path: day {day_of_year} · {local_hour:.2}h (alt {:.1}°, az {:.1}°)",
+            pos.altitude_deg, pos.azimuth_deg
+        );
+        self.status_message = msg.clone();
+        self.bump_overlay_revision();
+        Ok(msg)
+    }
+
+    /// Sets or clears a per-node physically based rendering (`PbrMaterialSpec`) override on
+    /// `node_id` via `Command::SetMaterialOverride` with full undo/redo root-hash parity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Pig`] if `node_id` does not exist or `spec` fails validation.
+    pub fn set_node_pbr_material(
+        &mut self,
+        node_id: NodeId,
+        spec: Option<PbrMaterialSpec>,
+    ) -> Result<String, AppError> {
+        if let Some(ref mat) = spec {
+            mat.validate()?;
+        }
+        let summary = match &spec {
+            Some(mat) => format!(
+                "PBR override on node #{}: roughness={:.2}, metallic={:.2}",
+                node_id.get(),
+                mat.roughness,
+                mat.metallic
+            ),
+            None => format!("Cleared PBR override on node #{}", node_id.get()),
+        };
+        self.apply_command(
+            "material-editor",
+            Command::SetMaterialOverride { id: node_id, spec },
+        )?;
+        self.status_message = summary.clone();
+        Ok(summary)
+    }
+
+    /// Renders a clean `RGBA8` snapshot frame of the active 3D viewport at `width` x `height`
+    /// pixels for headless inspection or walkthrough video export.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::InvalidInput`] if `width` or `height` is zero, or
+    /// [`AppError::Screenshot`] if the rasterizer cannot produce the frame.
+    pub fn render_viewport_frame_rgba8(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, AppError> {
+        if width == 0 || height == 0 {
+            return Err(AppError::InvalidInput(format!(
+                "viewport frame dimensions must be > 0, got {width}x{height}"
+            )));
+        }
+        let snap = crate::viewport_bridge::ViewportSnapshot::from_state(self);
+        crate::viewport_bridge::render_cpu_rgba8(&snap, width, height).ok_or_else(|| {
+            AppError::Screenshot(format!(
+                "failed to render viewport RGBA8 frame at {width}x{height}"
+            ))
+        })
+    }
+
+    /// Appends the current [`Self::camera`] pose as a new keyframe on [`Self::walkthrough_path`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::View`] if the resulting camera path fails validation.
+    pub fn capture_walkthrough_keyframe(&mut self) -> Result<String, AppError> {
+        let next_time = self
+            .walkthrough_path
+            .keyframes
+            .last()
+            .map_or(0.0, |kf| kf.time_sec + 1.0);
+        let fov_y_rad = match self.camera.projection {
+            ProjectionMode::Perspective { fov_y_rad } => fov_y_rad,
+            ProjectionMode::Orthographic { .. } => FRAC_PI_4,
+        };
+        let keyframe = CameraKeyframe {
+            time_sec: next_time,
+            eye: self.camera.eye(),
+            target: self.camera.target,
+            fov_y_rad,
+        };
+        self.walkthrough_path.keyframes.push(keyframe);
+        if self.walkthrough_path.keyframes.len() >= 2 {
+            self.walkthrough_path.validate()?;
+        }
+        let msg = format!(
+            "Captured walkthrough keyframe #{} at t={next_time:.1}s",
+            self.walkthrough_path.keyframes.len()
+        );
+        self.status_message = msg.clone();
+        self.bump_overlay_revision();
+        Ok(msg)
     }
 
     /// Evaluates [`Self::script_graph`] deterministically via [`ScriptEngine::evaluate`], caches
@@ -9211,7 +9423,7 @@ mod tests {
 
     use aecr_pig::{
         ActorId, Command, ContentHash, DatumAnchor, ElementGuid, NodeId, NodeKind, NodePayload,
-        PigNode,
+        PbrMaterialSpec, PigNode,
     };
     use aecr_sync::ConflictKind;
     use aecr_view::{
@@ -11160,6 +11372,146 @@ mod tests {
         let dxf_msg = state.import_dxf_contours_tin(sample_dxf)?;
         assert!(dxf_msg.contains("Imported DXF TIN: 2 contours"));
         assert!(state.last_dxf_tin_summary.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn set_sun_path_matches_solar_angles_and_sweeps_east_to_west() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        assert!(!state.sun_path.enabled);
+
+        let lat = 3.139;
+        let lon = 101.687;
+        let day = 172;
+        let std_meridian = state.sun_path.standard_meridian_deg;
+
+        let msg_morning = state.set_sun_path(lat, lon, day, 8.0)?;
+        assert!(msg_morning.contains("Sun path: day 172"));
+        assert!(state.sun_path.enabled);
+
+        let expected_hr_8 = mepr::thermal::solar::apparent_solar_hour(8.0, lon, std_meridian, day)?;
+        let expected_pos_8 = mepr::thermal::solar::solar_position(lat, lon, day, expected_hr_8)?;
+        assert!((state.sun_path.altitude_deg - expected_pos_8.altitude_deg).abs() < 1e-9);
+        assert!((state.sun_path.azimuth_deg - expected_pos_8.azimuth_deg).abs() < 1e-9);
+        let morning_dir = state.sun_path.sun_dir;
+        assert!(
+            morning_dir[0] > 0.0,
+            "morning sun should be in the East (+X)"
+        );
+        assert!(
+            morning_dir[2] > 0.0,
+            "morning sun should be above horizon (+Z)"
+        );
+
+        let _ = state.set_sun_path(lat, lon, day, 17.0)?;
+        let expected_hr_17 =
+            mepr::thermal::solar::apparent_solar_hour(17.0, lon, std_meridian, day)?;
+        let expected_pos_17 = mepr::thermal::solar::solar_position(lat, lon, day, expected_hr_17)?;
+        assert!((state.sun_path.altitude_deg - expected_pos_17.altitude_deg).abs() < 1e-9);
+        assert!((state.sun_path.azimuth_deg - expected_pos_17.azimuth_deg).abs() < 1e-9);
+        let afternoon_dir = state.sun_path.sun_dir;
+        assert!(
+            afternoon_dir[0] < 0.0,
+            "afternoon sun should sweep to the West (-X)"
+        );
+        assert!((morning_dir[0] - afternoon_dir[0]).abs() > 0.5);
+
+        let snap = crate::viewport_bridge::ViewportSnapshot::from_state(&state);
+        assert_eq!(snap.sun_dir_override, Some(afternoon_dir));
+        Ok(())
+    }
+
+    #[test]
+    fn set_node_pbr_material_preserves_undo_redo_hash_and_distinct_overrides()
+    -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let solid_ids: Vec<NodeId> = state
+            .bus
+            .graph()
+            .nodes()
+            .values()
+            .filter(|n| n.kind == NodeKind::SolidFeature)
+            .map(|n| n.id)
+            .take(2)
+            .collect();
+        assert!(solid_ids.len() >= 2);
+        let node_a = solid_ids[0];
+        let node_b = solid_ids[1];
+
+        let baseline_hash = state.bus.graph().root_hash();
+        let concrete = PbrMaterialSpec {
+            base_color_rgba: [0.64, 0.63, 0.60, 1.0],
+            roughness: 0.85,
+            metallic: 0.0,
+            normal_strength: 1.1,
+            texture_atlas_tag: Some("concrete".to_owned()),
+        };
+        let steel = PbrMaterialSpec {
+            base_color_rgba: [0.56, 0.59, 0.63, 1.0],
+            roughness: 0.25,
+            metallic: 0.92,
+            normal_strength: 0.8,
+            texture_atlas_tag: Some("steel".to_owned()),
+        };
+
+        let msg_a = state.set_node_pbr_material(node_a, Some(concrete.clone()))?;
+        assert!(msg_a.contains("roughness=0.85"));
+        let hash_after_a = state.bus.graph().root_hash();
+        assert_ne!(hash_after_a, baseline_hash);
+
+        let msg_b = state.set_node_pbr_material(node_b, Some(steel.clone()))?;
+        assert!(msg_b.contains("metallic=0.92"));
+        let hash_after_b = state.bus.graph().root_hash();
+        assert_ne!(hash_after_b, hash_after_a);
+
+        let overrides = &state.bus.graph().bim_context().material_overrides;
+        assert_eq!(overrides.get(&node_a), Some(&concrete));
+        assert_eq!(overrides.get(&node_b), Some(&steel));
+
+        let snap = crate::viewport_bridge::ViewportSnapshot::from_state(&state);
+        let unified = crate::viewport_bridge::build_unified_gpu_mesh(&snap).ok_or_else(|| {
+            AppError::InvalidInput("build_unified_gpu_mesh returned None".to_owned())
+        })?;
+        assert_eq!(unified.instance_pbr.len(), unified.instance_nodes.len());
+        let pbr_a = unified
+            .instance_nodes
+            .iter()
+            .position(|&id| id == node_a)
+            .and_then(|idx| unified.instance_pbr.get(idx).copied());
+        let pbr_b = unified
+            .instance_nodes
+            .iter()
+            .position(|&id| id == node_b)
+            .and_then(|idx| unified.instance_pbr.get(idx).copied());
+        assert_eq!(pbr_a, Some([0.85, 0.0, 1.1, 1.0]));
+        assert_eq!(pbr_b, Some([0.25, 0.92, 0.8, 1.0]));
+
+        state.undo()?;
+        assert_eq!(state.bus.graph().root_hash(), hash_after_a);
+        assert!(
+            !state
+                .bus
+                .graph()
+                .bim_context()
+                .material_overrides
+                .contains_key(&node_b)
+        );
+
+        state.undo()?;
+        assert_eq!(state.bus.graph().root_hash(), baseline_hash);
+        assert!(
+            state
+                .bus
+                .graph()
+                .bim_context()
+                .material_overrides
+                .is_empty()
+        );
+
+        state.redo()?;
+        assert_eq!(state.bus.graph().root_hash(), hash_after_a);
+        state.redo()?;
+        assert_eq!(state.bus.graph().root_hash(), hash_after_b);
         Ok(())
     }
 }

@@ -16,17 +16,21 @@ path = "src/main.rs"
 name = "aec-studio-screenshots"
 path = "src/bin/aec-studio-screenshots.rs"
 
+[features]
+default = []
+video = ["dep:vidr"]
+
 [dependencies]
-aecr = { version = "0.26", features = ["wgpu", "store", "bcf-rest"] }
-aecr-ai = "0.26"
-aecr-arch = "0.26"
-aecr-axp = "0.26"
-aecr-civil = "0.26"
-aecr-cost = "0.26"
-aecr-draw = "0.26"
-aecr-pig = { version = "0.26", default-features = false, features = ["store"] }
-aecr-sync = { version = "0.26", features = ["client"] }
-aecr-view = { version = "0.26", features = ["wgpu"] }
+aecr = { version = "0.27", features = ["wgpu", "store", "bcf-rest"] }
+aecr-ai = "0.27"
+aecr-arch = "0.27"
+aecr-axp = "0.27"
+aecr-civil = "0.27"
+aecr-cost = "0.27"
+aecr-draw = "0.27"
+aecr-pig = { version = "0.27", default-features = false, features = ["store"] }
+aecr-sync = { version = "0.27", features = ["client"] }
+aecr-view = { version = "0.27", features = ["wgpu"] }
 anyrender = "0.15"
 anyrender_vello_cpu = "0.19"
 anyrender_vello_gpu = "0.12"
@@ -54,10 +58,11 @@ serde_json = "1"
 sonic-rs = "0.5"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+vidr = { version = "0.1.2", optional = true, features = ["mp4", "cpu-av1"] }
 wgpu_context = "0.11"
 
 [dev-dependencies]
-aecr-sync = { version = "0.26", features = ["server"] }
+aecr-sync = { version = "0.27", features = ["server"] }
 
 [lints.rust]
 unsafe_code = "forbid"
