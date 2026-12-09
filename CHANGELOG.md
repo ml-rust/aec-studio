@@ -7,6 +7,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-09
+
+### Added
+
+- `collaboration`: add live 3D borrow ownership tinting (`OverlayState::BorrowedBySelf` and `OverlayState::BorrowedByPeer` in CPU/WGSL viewports), projected peer presence cursor pins/badges (`PeerCursorPin`), and `apply_sync_event` state synchronization (`src/state.rs`, `src/viewport_bridge.rs`, `src/gpu_compositor.rs`).
+- `sync-cde`: add `Branch: <name>` header pill, `Deny` borrow request action, named branch creation/switching/3-way merge (`create_named_branch`, `switch_branch`, `merge_branch_three_way`) surfacing `ConflictKind::ReferentialIntegrity` badges in `SyncCdeView`, and `branch-create`/`branch-switch`/`branch-merge`/`bcf-url` command-bar commands.
+
+### Changed
+
+- `deps`: upgrade workspace engine dependencies to `aecr 0.25` (enabling `aecr/bcf-rest` and `aecr-sync/client`).
+
 ## [0.24.0] - 2026-12-09
 
 ### Added
