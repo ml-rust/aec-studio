@@ -7,6 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- `structural`: Beam force diagrams, inspector results, and RC beam checks read solved `Tier2Report::member_forces` for the active load case instead of synthetic formulas, showing an uncalculated state until Tier 2 analysis runs. Run Tier 2 verification before inspecting beam forces or utilization.
+- `viewport`: FEA displacement contours and deflected shapes interpolate real `femr` nodal displacements from `Tier2Report::nodal_displacements` with cubic Hermite member sag and dynamic max-displacement scaling, rendering neutral undeformed geometry when unanalysed. Run Tier 2 verification to populate live deflection contours.
+
 ## [0.29.0] - 2026-12-10
 
 ### Changed

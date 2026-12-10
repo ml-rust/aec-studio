@@ -8,7 +8,8 @@ use aecr::timeliner::ElementTimelineState;
 use aecr_ai::SpatialDiffSession;
 use aecr_arch::WallSpec;
 use aecr_pig::{
-    ActorId, CadrGeometryCache, ElementGuid, NodeId, NodePayload, PigSnapshot, VerificationPipeline,
+    ActorId, CadrGeometryCache, ElementGuid, NodalDisplacementRecord, NodeId, NodePayload,
+    PigSnapshot, VerificationPipeline,
 };
 use aecr_sync::PresenceFrame;
 use aecr_view::{
@@ -196,6 +197,10 @@ pub struct ViewportSnapshot {
     pub section_enabled: bool,
     /// Whether FEA displacement/utilization color overlay is active.
     pub analysis_overlay: bool,
+    /// Active structural load-case label used to select FEA nodal displacements.
+    pub active_load_case: String,
+    /// Solved structural nodal displacements from the latest [`aecr_pig::Tier2Report`].
+    pub nodal_displacements: Vec<NodalDisplacementRecord>,
     /// Whether live 3D rebar cages and X-ray concrete shells are active.
     pub show_rebar_cages: bool,
     /// Whether live 3D MEP ductwork, chilled water piping, and fire risers are active.
@@ -292,6 +297,12 @@ impl ViewportSnapshot {
             section_box: state.section_box,
             section_enabled: state.section_enabled,
             analysis_overlay: state.analysis_overlay,
+            active_load_case: state.active_load_case.clone(),
+            nodal_displacements: state
+                .last_tier2_report
+                .as_ref()
+                .map(|report| report.nodal_displacements.clone())
+                .unwrap_or_default(),
             show_rebar_cages: state.show_rebar_cages,
             show_mep_systems: state.show_mep_systems,
             show_civil_site: state.show_civil_site,
@@ -572,6 +583,12 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &AppState) {
             || guard.latest.section_enabled != state.section_enabled
             || guard.latest.section_box != state.section_box
             || guard.latest.analysis_overlay != state.analysis_overlay
+            || guard.latest.active_load_case != state.active_load_case
+            || guard.latest.nodal_displacements.len()
+                != state
+                    .last_tier2_report
+                    .as_ref()
+                    .map_or(0, |report| report.nodal_displacements.len())
             || guard.latest.active_tool != state.authoring.active_tool
             || guard.latest.pending_start != state.authoring.pending_start
             || guard.latest.preview_cursor != state.authoring.preview_cursor
@@ -600,23 +617,6 @@ pub fn bridge_painted_size(bridge: &SharedViewportBridge) -> Option<(u32, u32)> 
         .and_then(|guard| guard.has_painted.then_some(guard.last_size))
 }
 
-/// Structural element category for physically faithful FEA displacement contours.
-#[derive(Clone, Copy)]
-enum FeaElementProfile {
-    Column,
-    ShearWall,
-    GroundSlab,
-    Beam {
-        span_x: bool,
-        is_b201: bool,
-        target_midspan_mm: f32,
-    },
-    SuspendedSlab {
-        peak_mm: f32,
-    },
-    Other,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RebarXrayRole {
     Opaque,
@@ -638,8 +638,6 @@ struct CachedCpuScene {
     instance_nodes: Vec<NodeId>,
     /// Optional per-instance base RGB override for multi-material parametric families.
     instance_color_overrides: Vec<Option<[f32; 3]>>,
-    /// Per-instance structural role used by FEA displacement contours.
-    instance_fea_profiles: Vec<FeaElementProfile>,
     /// Per-instance concrete X-ray translucency role in Rebar Cage mode.
     instance_xray_roles: Vec<RebarXrayRole>,
     /// Cached 3D BS 8666 reinforcement cages for Level 01/02 RC frame members.
@@ -698,11 +696,6 @@ impl CachedCpuScene {
             &mut instance_color_overrides,
         );
 
-        let instance_fea_profiles = instance_nodes
-            .iter()
-            .map(|&nid| classify_fea_profile(&snap.snapshot, nid))
-            .collect();
-
         let instance_xray_roles = instance_nodes
             .iter()
             .map(|&nid| classify_rebar_xray_role(&snap.snapshot, nid))
@@ -731,7 +724,6 @@ impl CachedCpuScene {
             instance_transforms,
             instance_nodes,
             instance_color_overrides,
-            instance_fea_profiles,
             instance_xray_roles,
             rebar_cages,
             feature_edges,
@@ -3527,6 +3519,18 @@ fn rasterize_cpu_scene(
         draw_ground_contact_shadow(&mut color_buf, w_usize, h_usize, &vp, snap.theme);
     }
 
+    let fea_field = if snap.analysis_overlay {
+        FeaDisplacementField::from_records(
+            &snap.nodal_displacements,
+            &snap.active_load_case,
+            &snap.snapshot,
+            &scene.instance_nodes,
+            shift,
+        )
+    } else {
+        FeaDisplacementField::empty(0)
+    };
+
     let ctx = RasterContext {
         width: w_usize,
         height: h_usize,
@@ -3541,7 +3545,7 @@ fn rasterize_cpu_scene(
         render_mode: snap.render_mode,
         theme: snap.theme,
         instance_colors: &instance_colors,
-        instance_fea_profiles: &scene.instance_fea_profiles,
+        fea_field: &fea_field,
     };
 
     if snap.show_civil_site {
@@ -3567,7 +3571,7 @@ fn rasterize_cpu_scene(
             &scene.vertex_instance,
             &scene.instance_transforms,
             &instance_states,
-            &scene.instance_fea_profiles,
+            &fea_field,
             &ctx.vp,
             ctx.analysis_overlay,
         ) else {
@@ -3586,7 +3590,7 @@ fn rasterize_cpu_scene(
             &scene.vertex_instance,
             &scene.instance_transforms,
             &instance_states,
-            &scene.instance_fea_profiles,
+            &fea_field,
             &ctx.vp,
             ctx.analysis_overlay,
         ) else {
@@ -3599,7 +3603,7 @@ fn rasterize_cpu_scene(
             &scene.vertex_instance,
             &scene.instance_transforms,
             &instance_states,
-            &scene.instance_fea_profiles,
+            &fea_field,
             &ctx.vp,
             ctx.analysis_overlay,
         ) else {
@@ -3729,14 +3733,11 @@ fn rasterize_cpu_scene(
                 continue;
             }
             let (pa, pb) = if snap.analysis_overlay {
-                let profile = scene
-                    .instance_fea_profiles
-                    .get(inst_idx)
-                    .copied()
-                    .unwrap_or(FeaElementProfile::Other);
+                let da = fea_field.deformed_offset_m(a, inst_idx);
+                let db = fea_field.deformed_offset_m(b, inst_idx);
                 (
-                    [a[0], a[1], a[2] - continuous_midspan_sag_m(a, profile)],
-                    [b[0], b[1], b[2] - continuous_midspan_sag_m(b, profile)],
+                    [a[0] + da[0], a[1] + da[1], a[2] + da[2]],
+                    [b[0] + db[0], b[1] + db[1], b[2] + db[2]],
                 )
             } else {
                 (a, b)
@@ -4166,7 +4167,7 @@ fn rasterize_translucent_instances(
             &scene.vertex_instance,
             &scene.instance_transforms,
             instance_states,
-            &scene.instance_fea_profiles,
+            ctx.fea_field,
             &ctx.vp,
             false,
         ) else {
@@ -4190,7 +4191,7 @@ fn rasterize_translucent_instances(
                 &scene.vertex_instance,
                 &scene.instance_transforms,
                 instance_states,
-                &scene.instance_fea_profiles,
+                ctx.fea_field,
                 &ctx.vp,
                 false,
             ),
@@ -4201,7 +4202,7 @@ fn rasterize_translucent_instances(
                 &scene.vertex_instance,
                 &scene.instance_transforms,
                 instance_states,
-                &scene.instance_fea_profiles,
+                ctx.fea_field,
                 &ctx.vp,
                 false,
             ),
@@ -4245,7 +4246,7 @@ struct RasterContext<'a> {
     render_mode: RenderMode,
     theme: ThemeMode,
     instance_colors: &'a [[f32; 3]],
-    instance_fea_profiles: &'a [FeaElementProfile],
+    fea_field: &'a FeaDisplacementField,
 }
 
 #[derive(Clone, Copy)]
@@ -4265,7 +4266,7 @@ fn load_vertex(
     vertex_instance: &[i32],
     instance_transforms: &[f32],
     instance_states: &[i32],
-    instance_fea_profiles: &[FeaElementProfile],
+    fea_field: &FeaDisplacementField,
     vp: &[[f32; 4]; 4],
     analysis_overlay: bool,
 ) -> Option<ClipVertex> {
@@ -4294,12 +4295,10 @@ fn load_vertex(
     let inv_w = if ww.abs() > 1e-6 { 1.0 / ww } else { 1.0 };
     let mut world_pos = [wx * inv_w, wy * inv_w, wz * inv_w];
     if analysis_overlay {
-        let profile = instance_fea_profiles
-            .get(inst_idx)
-            .copied()
-            .unwrap_or(FeaElementProfile::Other);
-        let sag_m = continuous_midspan_sag_m(world_pos, profile);
-        world_pos[2] -= sag_m;
+        let deform = fea_field.deformed_offset_m(world_pos, inst_idx);
+        world_pos[0] += deform[0];
+        world_pos[1] += deform[1];
+        world_pos[2] += deform[2];
     }
 
     // Cofactor normal transform matching aecr.wgsl.
@@ -4463,11 +4462,6 @@ fn rasterize_triangle(
         .get(v0.inst_idx)
         .copied()
         .unwrap_or([0.604, 0.643, 0.698]);
-    let fea_profile = ctx
-        .instance_fea_profiles
-        .get(v0.inst_idx)
-        .copied()
-        .unwrap_or(FeaElementProfile::Other);
     let state_rgb = overlay_state_color(v0.state, base_rgb);
     let mut slice_mask = 0_u8;
     if ctx.section_enabled {
@@ -4637,7 +4631,7 @@ fn rasterize_triangle(
                 }
                 RenderMode::PbrLite => {
                     if ctx.analysis_overlay {
-                        let contour_rgb = continuous_displacement_color(world_pos, fea_profile);
+                        let contour_rgb = ctx.fea_field.color_at(world_pos, v0.inst_idx);
                         let contour_light =
                             (0.85 + 0.10 * ndotl + 0.07 * fill_ndotl + 0.04 * sky_factor)
                                 .clamp(0.85, 1.03);
@@ -4832,134 +4826,497 @@ fn mix_rgb3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-/// Classifies a structural PIG node into an FEA displacement profile so columns carry axial
-/// shortening (`0.1–0.8 mm`) while beams and slabs exhibit realistic mid-span bending (`2.5–4.8 mm`).
-fn classify_fea_profile(snapshot: &PigSnapshot, node_id: NodeId) -> FeaElementProfile {
-    let Some(node) = snapshot.nodes.get(&node_id) else {
-        return FeaElementProfile::Other;
-    };
-    let lower = node.name.to_ascii_lowercase();
-    if matches!(node.payload, NodePayload::CylinderSolid { .. }) || lower.contains("col") {
-        return FeaElementProfile::Column;
+/// Neutral architectural slate-grey color rendered in FEA overlay mode when no solved
+/// `Tier2Report::nodal_displacements` are available.
+const NEUTRAL_UNANALYSED_FEA_COLOR: [f32; 3] = [0.45, 0.50, 0.58];
+
+/// Minimum denominator (in mm) used to normalize displacement contours so zero-displacement
+/// solutions never divide by zero.
+const FEA_MAX_DISP_FLOOR_MM: f32 = 1.0e-3;
+
+/// Target peak visual deflection (in meters) used to scale the deflected-shape overlay.
+const FEA_TARGET_VISUAL_DEFLECTION_M: f32 = 0.08;
+
+/// Solved structural node in render-space coordinates (`coords_m - origin_shift_m`).
+#[derive(Debug, Clone, Copy)]
+struct SolvedFeaNode {
+    pos: [f32; 3],
+    disp_m: [f32; 3],
+    rot_rad: [f32; 3],
+}
+
+/// Ordered chain of solved structural nodes along a 1D beam or column axis.
+#[derive(Debug, Clone)]
+struct FeaMemberChain {
+    origin: [f32; 3],
+    axis: [f32; 3],
+    /// `(projection_along_axis_m, node_index)` sorted ascending by projection.
+    stations: Vec<(f32, usize)>,
+}
+
+/// Real `femr` nodal displacement field evaluated from [`NodalDisplacementRecord`] entries for
+/// the active load case.
+#[derive(Debug, Clone)]
+struct FeaDisplacementField {
+    nodes: Vec<SolvedFeaNode>,
+    instance_chains: Vec<Option<FeaMemberChain>>,
+    max_disp_mm: f32,
+    visual_scale: f32,
+}
+
+impl FeaDisplacementField {
+    fn empty(instance_count: usize) -> Self {
+        Self {
+            nodes: Vec::new(),
+            instance_chains: vec![None; instance_count],
+            max_disp_mm: FEA_MAX_DISP_FLOOR_MM,
+            visual_scale: 0.0,
+        }
     }
-    if lower.contains("wall") {
-        return FeaElementProfile::ShearWall;
-    }
-    if lower.contains("beam") {
-        let span_x = match &node.payload {
-            NodePayload::BoxSolid { size, .. } => size[0] >= size[1],
-            _ => true,
-        };
-        let is_b201 = lower.contains("b-201");
-        let target_midspan_mm = if is_b201 {
-            4.20
-        } else if lower.contains("b-2") {
-            3.10
-        } else if lower.contains("b-3") {
-            3.40
+
+    fn from_records(
+        records: &[NodalDisplacementRecord],
+        active_load_case: &str,
+        snapshot: &PigSnapshot,
+        instance_nodes: &[NodeId],
+        origin_shift_m: [f64; 3],
+    ) -> Self {
+        if records.is_empty() {
+            return Self::empty(instance_nodes.len());
+        }
+        let selected_load_case = if records.iter().any(|rec| rec.load_case == active_load_case) {
+            active_load_case
         } else {
-            3.70
+            records[0].load_case.as_str()
         };
-        return FeaElementProfile::Beam {
-            span_x,
-            is_b201,
-            target_midspan_mm,
-        };
-    }
-    if lower.contains("level 01") || lower.contains("apron") || lower.contains("plaza") {
-        return FeaElementProfile::GroundSlab;
-    }
-    if lower.contains("level 02") {
-        return FeaElementProfile::SuspendedSlab { peak_mm: 3.60 };
-    }
-    if lower.contains("level 03") {
-        return FeaElementProfile::SuspendedSlab { peak_mm: 3.80 };
-    }
-    if lower.contains("slab") || lower.contains("roof") {
-        return FeaElementProfile::SuspendedSlab { peak_mm: 3.90 };
-    }
-    FeaElementProfile::Other
-}
 
-/// Computes subtle exaggerated vertical mid-span sag (in meters) for FEA deflected shape rendering.
-fn continuous_midspan_sag_m(world_pos: [f32; 3], profile: FeaElementProfile) -> f32 {
-    match profile {
-        FeaElementProfile::Column
-        | FeaElementProfile::ShearWall
-        | FeaElementProfile::GroundSlab => 0.0,
-        FeaElementProfile::Beam { span_x, .. } => {
-            let on_shear_wall = (span_x && world_pos[1] >= 11.7 && world_pos[0] <= 6.0)
-                || (!span_x && world_pos[0] <= 0.3 && world_pos[1] >= 6.0);
-            if on_shear_wall {
-                return 0.0;
+        let mut nodes = Vec::new();
+        let mut node_index_by_pig: HashMap<NodeId, usize> = HashMap::new();
+        let mut max_disp_mm = 0.0_f32;
+        for rec in records {
+            if rec.load_case != selected_load_case {
+                continue;
             }
-            let max_span = if span_x { 18.0 } else { 12.0 };
-            let coord = if span_x { world_pos[0] } else { world_pos[1] };
-            let u = (coord.clamp(0.0, max_span).rem_euclid(6.0)) / 6.0;
-            (std::f32::consts::PI * u).sin().max(0.0).powf(1.2) * 0.08
+            let pos = [
+                (rec.coords_m[0] - origin_shift_m[0]) as f32,
+                (rec.coords_m[1] - origin_shift_m[1]) as f32,
+                (rec.coords_m[2] - origin_shift_m[2]) as f32,
+            ];
+            let disp_m = [
+                rec.translation_m[0] as f32,
+                rec.translation_m[1] as f32,
+                rec.translation_m[2] as f32,
+            ];
+            let rot_rad = [
+                rec.rotation_rad[0] as f32,
+                rec.rotation_rad[1] as f32,
+                rec.rotation_rad[2] as f32,
+            ];
+            let mag_mm = (disp_m[0] * disp_m[0] + disp_m[1] * disp_m[1] + disp_m[2] * disp_m[2])
+                .sqrt()
+                * 1000.0;
+            if mag_mm.is_finite() {
+                max_disp_mm = max_disp_mm.max(mag_mm);
+            }
+            let idx = nodes.len();
+            nodes.push(SolvedFeaNode {
+                pos,
+                disp_m,
+                rot_rad,
+            });
+            node_index_by_pig.insert(rec.pig_id, idx);
         }
-        FeaElementProfile::SuspendedSlab { .. } => {
-            let u_x = (world_pos[0].clamp(0.0, 18.0).rem_euclid(6.0)) / 6.0;
-            let u_y = (world_pos[1].clamp(0.0, 12.0).rem_euclid(6.0)) / 6.0;
-            let sx = (std::f32::consts::PI * u_x).sin().max(0.0);
-            let sy = (std::f32::consts::PI * u_y).sin().max(0.0);
-            sx * sy * 0.08
+        if nodes.is_empty() {
+            return Self::empty(instance_nodes.len());
         }
-        FeaElementProfile::Other => 0.0,
+
+        let instance_chains: Vec<Option<FeaMemberChain>> = instance_nodes
+            .iter()
+            .map(|&nid| {
+                build_member_chain_for_instance(
+                    snapshot,
+                    nid,
+                    origin_shift_m,
+                    &nodes,
+                    &node_index_by_pig,
+                )
+            })
+            .collect();
+
+        // Include Hermite interior peaks along matched beams/columns so clamped/pinned spans
+        // with zero end translation still normalize dynamically against real midspan sag.
+        for chain in instance_chains.iter().flatten() {
+            for seg in chain.stations.windows(2) {
+                let n0 = &nodes[seg[0].1];
+                let n1 = &nodes[seg[1].1];
+                let d = [
+                    n1.pos[0] - n0.pos[0],
+                    n1.pos[1] - n0.pos[1],
+                    n1.pos[2] - n0.pos[2],
+                ];
+                let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                if len <= 1.0e-6 {
+                    continue;
+                }
+                let ex = [d[0] / len, d[1] / len, d[2] / len];
+                for xi in [0.25_f32, 0.5_f32, 0.75_f32] {
+                    let u = hermite_segment_displacement_at_xi(n0, n1, ex, len, xi);
+                    let mag_mm = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() * 1000.0;
+                    if mag_mm.is_finite() {
+                        max_disp_mm = max_disp_mm.max(mag_mm);
+                    }
+                }
+            }
+        }
+
+        let visual_scale = if max_disp_mm > FEA_MAX_DISP_FLOOR_MM {
+            (FEA_TARGET_VISUAL_DEFLECTION_M / (max_disp_mm * 0.001)).clamp(1.0, 50.0)
+        } else {
+            0.0
+        };
+
+        Self {
+            nodes,
+            instance_chains,
+            max_disp_mm: max_disp_mm.max(FEA_MAX_DISP_FLOOR_MM),
+            visual_scale,
+        }
+    }
+
+    #[inline]
+    fn has_data(&self) -> bool {
+        !self.nodes.is_empty()
+    }
+
+    fn evaluate_displacement_m(&self, world_pos: [f32; 3], inst_idx: usize) -> [f32; 3] {
+        if self.nodes.is_empty() {
+            return [0.0; 3];
+        }
+        if let Some(Some(chain)) = self.instance_chains.get(inst_idx) {
+            return self.evaluate_chain_m(chain, world_pos);
+        }
+        self.evaluate_idw_m(world_pos)
+    }
+
+    fn evaluate_chain_m(&self, chain: &FeaMemberChain, world_pos: [f32; 3]) -> [f32; 3] {
+        let rel = [
+            world_pos[0] - chain.origin[0],
+            world_pos[1] - chain.origin[1],
+            world_pos[2] - chain.origin[2],
+        ];
+        let s = dot3_f32(rel, chain.axis);
+        let stations = &chain.stations;
+        if stations.len() < 2 {
+            return stations
+                .first()
+                .map_or([0.0; 3], |&(_, idx)| self.nodes[idx].disp_m);
+        }
+        let mut seg = 0_usize;
+        while seg + 1 < stations.len() - 1 && s > stations[seg + 1].0 {
+            seg += 1;
+        }
+        let n0 = &self.nodes[stations[seg].1];
+        let n1 = &self.nodes[stations[seg + 1].1];
+        hermite_segment_displacement(n0, n1, world_pos)
+    }
+
+    fn evaluate_idw_m(&self, world_pos: [f32; 3]) -> [f32; 3] {
+        if self.nodes.is_empty() {
+            return [0.0; 3];
+        }
+        const K: usize = 4;
+        let mut best: [(f32, usize); K] = [(f32::INFINITY, usize::MAX); K];
+        for (idx, node) in self.nodes.iter().enumerate() {
+            let dx = world_pos[0] - node.pos[0];
+            let dy = world_pos[1] - node.pos[1];
+            let dz = world_pos[2] - node.pos[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 <= 1.0e-10 {
+                return node.disp_m;
+            }
+            if d2 < best[K - 1].0 {
+                best[K - 1] = (d2, idx);
+                let mut j = K - 1;
+                while j > 0 && best[j].0 < best[j - 1].0 {
+                    best.swap(j, j - 1);
+                    j -= 1;
+                }
+            }
+        }
+        let mut w_sum = 0.0_f32;
+        let mut out = [0.0_f32; 3];
+        for &(d2, idx) in &best {
+            if idx == usize::MAX || !d2.is_finite() {
+                break;
+            }
+            let w = 1.0 / d2;
+            let u = self.nodes[idx].disp_m;
+            out[0] += w * u[0];
+            out[1] += w * u[1];
+            out[2] += w * u[2];
+            w_sum += w;
+        }
+        if w_sum > 0.0 {
+            [out[0] / w_sum, out[1] / w_sum, out[2] / w_sum]
+        } else {
+            [0.0; 3]
+        }
+    }
+
+    fn deformed_offset_m(&self, world_pos: [f32; 3], inst_idx: usize) -> [f32; 3] {
+        if !self.has_data() || self.visual_scale <= 0.0 {
+            return [0.0; 3];
+        }
+        let u = self.evaluate_displacement_m(world_pos, inst_idx);
+        [
+            u[0] * self.visual_scale,
+            u[1] * self.visual_scale,
+            u[2] * self.visual_scale,
+        ]
+    }
+
+    fn displacement_mm(&self, world_pos: [f32; 3], inst_idx: usize) -> f32 {
+        if !self.has_data() {
+            return 0.0;
+        }
+        let u = self.evaluate_displacement_m(world_pos, inst_idx);
+        (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() * 1000.0
+    }
+
+    fn color_at(&self, world_pos: [f32; 3], inst_idx: usize) -> [f32; 3] {
+        if !self.has_data() {
+            return NEUTRAL_UNANALYSED_FEA_COLOR;
+        }
+        displacement_color(self.displacement_mm(world_pos, inst_idx), self.max_disp_mm)
     }
 }
 
-/// Evaluates physically consistent FEA displacement magnitude (`0.0..5.0 mm`) at `world_pos`.
-fn continuous_displacement_mm(world_pos: [f32; 3], profile: FeaElementProfile) -> f32 {
-    let h_frac = (world_pos[2] / 10.8).clamp(0.0, 1.0);
-    match profile {
-        FeaElementProfile::Column => (0.15 + 0.35 * h_frac).clamp(0.15, 0.50),
-        FeaElementProfile::ShearWall => (0.10 + 0.30 * h_frac).clamp(0.10, 0.40),
-        FeaElementProfile::GroundSlab => 0.10,
-        FeaElementProfile::Beam {
-            span_x,
-            is_b201,
-            target_midspan_mm,
+fn build_member_chain_for_instance(
+    snapshot: &PigSnapshot,
+    node_id: NodeId,
+    origin_shift_m: [f64; 3],
+    nodes: &[SolvedFeaNode],
+    node_index_by_pig: &HashMap<NodeId, usize>,
+) -> Option<FeaMemberChain> {
+    let node = snapshot.nodes.get(&node_id)?;
+
+    // 1. Explicit structural member specification linking two solved PIG structural nodes.
+    if let NodePayload::CustomJson(val) = &node.payload
+        && let (Some(start_raw), Some(end_raw)) = (
+            val.get("start_node").and_then(serde_json::Value::as_u64),
+            val.get("end_node").and_then(serde_json::Value::as_u64),
+        )
+        && let (Some(&idx0), Some(&idx1)) = (
+            node_index_by_pig.get(&NodeId(start_raw)),
+            node_index_by_pig.get(&NodeId(end_raw)),
+        )
+        && idx0 != idx1
+    {
+        return make_member_chain(nodes, vec![idx0, idx1]);
+    }
+
+    // 2. Geometric beam/column solid matched to solved structural nodes along its centerline.
+    let lower = node.name.to_ascii_lowercase();
+    let is_beam_or_col_name = lower.contains("beam")
+        || lower.contains("girder")
+        || lower.contains("col")
+        || lower.contains("brace");
+    let (p_start, p_end, perp_tol) = match &node.payload {
+        NodePayload::CylinderSolid {
+            origin,
+            radius,
+            height,
+            ..
         } => {
-            let max_span = if span_x { 18.0 } else { 12.0 };
-            let coord = if span_x { world_pos[0] } else { world_pos[1] };
-            let u = (coord.clamp(0.0, max_span).rem_euclid(6.0)) / 6.0;
-            let s = (std::f32::consts::PI * u).sin().max(0.0).powf(1.2);
-            // Continuous core shear walls stiffen the bay directly above them (`X <= 6, Y >= 6`).
-            let on_shear_wall = (span_x && world_pos[1] >= 11.7 && world_pos[0] <= 6.0)
-                || (!span_x && world_pos[0] <= 0.3 && world_pos[1] >= 6.0);
-            let peak = if is_b201 && (6.0..=12.0).contains(&world_pos[0]) {
-                target_midspan_mm
-            } else if on_shear_wall {
-                0.25
-            } else if is_b201 {
-                3.10
-            } else {
-                target_midspan_mm
-            };
-            (peak * s).clamp(0.0, 5.0)
+            let cx = (origin[0] - origin_shift_m[0]) as f32;
+            let cy = (origin[1] - origin_shift_m[1]) as f32;
+            let z0 = (origin[2] - origin_shift_m[2]) as f32;
+            let z1 = (origin[2] + height - origin_shift_m[2]) as f32;
+            (
+                [cx, cy, z0],
+                [cx, cy, z1],
+                (*radius as f32 + 0.65).max(0.75),
+            )
         }
-        FeaElementProfile::SuspendedSlab { peak_mm } => {
-            let u_x = (world_pos[0].clamp(0.0, 18.0).rem_euclid(6.0)) / 6.0;
-            let u_y = (world_pos[1].clamp(0.0, 12.0).rem_euclid(6.0)) / 6.0;
-            let sx = (std::f32::consts::PI * u_x).sin().max(0.0);
-            let sy = (std::f32::consts::PI * u_y).sin().max(0.0);
-            // Core shear wall bay (`X <= 6.05, Y >= 5.95`) remains stiffer than open bays.
-            let core_scale = if world_pos[0] <= 6.05 && world_pos[1] >= 5.95 {
-                0.28_f32
+        NodePayload::BoxSolid { origin, size } if is_beam_or_col_name => {
+            let cx = (origin[0] + 0.5 * size[0] - origin_shift_m[0]) as f32;
+            let cy = (origin[1] + 0.5 * size[1] - origin_shift_m[1]) as f32;
+            let cz = (origin[2] + 0.5 * size[2] - origin_shift_m[2]) as f32;
+            if size[0] >= size[1] && size[0] >= size[2] {
+                let x0 = (origin[0] - origin_shift_m[0]) as f32;
+                let x1 = (origin[0] + size[0] - origin_shift_m[0]) as f32;
+                let cross = size[1].max(size[2]) as f32;
+                ([x0, cy, cz], [x1, cy, cz], (0.5 * cross + 0.65).max(0.75))
+            } else if size[1] >= size[0] && size[1] >= size[2] {
+                let y0 = (origin[1] - origin_shift_m[1]) as f32;
+                let y1 = (origin[1] + size[1] - origin_shift_m[1]) as f32;
+                let cross = size[0].max(size[2]) as f32;
+                ([cx, y0, cz], [cx, y1, cz], (0.5 * cross + 0.65).max(0.75))
             } else {
-                1.0_f32
-            };
-            (peak_mm * sx * sy * core_scale).clamp(0.0, 5.0)
+                let z0 = (origin[2] - origin_shift_m[2]) as f32;
+                let z1 = (origin[2] + size[2] - origin_shift_m[2]) as f32;
+                let cross = size[0].max(size[1]) as f32;
+                ([cx, cy, z0], [cx, cy, z1], (0.5 * cross + 0.65).max(0.75))
+            }
         }
-        FeaElementProfile::Other => 0.15,
+        _ => return None,
+    };
+
+    let d = [
+        p_end[0] - p_start[0],
+        p_end[1] - p_start[1],
+        p_end[2] - p_start[2],
+    ];
+    let span_len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if span_len <= 1.0e-4 {
+        return None;
     }
+    let axis = [d[0] / span_len, d[1] / span_len, d[2] / span_len];
+    let end_tol = 0.65_f32;
+    let perp_tol_sq = perp_tol * perp_tol;
+
+    let mut matched: Vec<(f32, usize)> = Vec::new();
+    for (idx, solved) in nodes.iter().enumerate() {
+        let rel = [
+            solved.pos[0] - p_start[0],
+            solved.pos[1] - p_start[1],
+            solved.pos[2] - p_start[2],
+        ];
+        let proj = dot3_f32(rel, axis);
+        if proj < -end_tol || proj > span_len + end_tol {
+            continue;
+        }
+        let px = rel[0] - proj * axis[0];
+        let py = rel[1] - proj * axis[1];
+        let pz = rel[2] - proj * axis[2];
+        let perp_sq = px * px + py * py + pz * pz;
+        if perp_sq <= perp_tol_sq {
+            matched.push((proj, idx));
+        }
+    }
+    if matched.len() < 2 {
+        return None;
+    }
+    matched.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut ordered_indices: Vec<usize> = Vec::with_capacity(matched.len());
+    let mut prev_s = f32::NEG_INFINITY;
+    for (s, idx) in matched {
+        if s - prev_s > 1.0e-3 {
+            ordered_indices.push(idx);
+            prev_s = s;
+        }
+    }
+    make_member_chain(nodes, ordered_indices)
 }
 
-/// Evaluates a smooth continuous per-pixel FEA displacement contour color (`0.0..5.0 mm`).
-fn continuous_displacement_color(world_pos: [f32; 3], profile: FeaElementProfile) -> [f32; 3] {
-    let disp_mm = continuous_displacement_mm(world_pos, profile);
-    let t = (disp_mm / 5.0).clamp(0.0, 1.0);
+fn make_member_chain(
+    nodes: &[SolvedFeaNode],
+    ordered_indices: Vec<usize>,
+) -> Option<FeaMemberChain> {
+    if ordered_indices.len() < 2 {
+        return None;
+    }
+    let origin = nodes[*ordered_indices.first()?].pos;
+    let end_pos = nodes[*ordered_indices.last()?].pos;
+    let d = [
+        end_pos[0] - origin[0],
+        end_pos[1] - origin[1],
+        end_pos[2] - origin[2],
+    ];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if len <= 1.0e-6 {
+        return None;
+    }
+    let axis = [d[0] / len, d[1] / len, d[2] / len];
+    let stations: Vec<(f32, usize)> = ordered_indices
+        .into_iter()
+        .map(|idx| {
+            let p = nodes[idx].pos;
+            let s = dot3_f32([p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]], axis);
+            (s, idx)
+        })
+        .collect();
+    Some(FeaMemberChain {
+        origin,
+        axis,
+        stations,
+    })
+}
+
+fn hermite_segment_displacement(
+    n0: &SolvedFeaNode,
+    n1: &SolvedFeaNode,
+    world_pos: [f32; 3],
+) -> [f32; 3] {
+    let d = [
+        n1.pos[0] - n0.pos[0],
+        n1.pos[1] - n0.pos[1],
+        n1.pos[2] - n0.pos[2],
+    ];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if len <= 1.0e-6 {
+        return n0.disp_m;
+    }
+    let ex = [d[0] / len, d[1] / len, d[2] / len];
+    let rel = [
+        world_pos[0] - n0.pos[0],
+        world_pos[1] - n0.pos[1],
+        world_pos[2] - n0.pos[2],
+    ];
+    let xi = (dot3_f32(rel, ex) / len).clamp(0.0, 1.0);
+    hermite_segment_displacement_at_xi(n0, n1, ex, len, xi)
+}
+
+fn hermite_segment_displacement_at_xi(
+    n0: &SolvedFeaNode,
+    n1: &SolvedFeaNode,
+    ex: [f32; 3],
+    len: f32,
+    xi: f32,
+) -> [f32; 3] {
+    let xi2 = xi * xi;
+    let xi3 = xi2 * xi;
+    let h00 = 2.0 * xi3 - 3.0 * xi2 + 1.0;
+    let h10 = xi3 - 2.0 * xi2 + xi;
+    let h01 = -2.0 * xi3 + 3.0 * xi2;
+    let h11 = xi3 - xi2;
+
+    let u0_ax = dot3_f32(n0.disp_m, ex);
+    let u1_ax = dot3_f32(n1.disp_m, ex);
+    let u_ax = (1.0 - xi) * u0_ax + xi * u1_ax;
+
+    let u0_perp = [
+        n0.disp_m[0] - u0_ax * ex[0],
+        n0.disp_m[1] - u0_ax * ex[1],
+        n0.disp_m[2] - u0_ax * ex[2],
+    ];
+    let u1_perp = [
+        n1.disp_m[0] - u1_ax * ex[0],
+        n1.disp_m[1] - u1_ax * ex[1],
+        n1.disp_m[2] - u1_ax * ex[2],
+    ];
+    let t0 = cross3_f32(n0.rot_rad, ex);
+    let t1 = cross3_f32(n1.rot_rad, ex);
+
+    [
+        u_ax * ex[0] + h00 * u0_perp[0] + h10 * len * t0[0] + h01 * u1_perp[0] + h11 * len * t1[0],
+        u_ax * ex[1] + h00 * u0_perp[1] + h10 * len * t0[1] + h01 * u1_perp[1] + h11 * len * t1[1],
+        u_ax * ex[2] + h00 * u0_perp[2] + h10 * len * t0[2] + h01 * u1_perp[2] + h11 * len * t1[2],
+    ]
+}
+
+/// Evaluates a smooth continuous FEA displacement contour color normalized dynamically against
+/// `max_disp_mm` (clamped to [`FEA_MAX_DISP_FLOOR_MM`] to avoid divide-by-zero).
+fn displacement_color(disp_mm: f32, max_disp_mm: f32) -> [f32; 3] {
+    if !disp_mm.is_finite() || disp_mm <= 0.0 {
+        return [0.145, 0.388, 0.922];
+    }
+    let denom = if max_disp_mm.is_finite() {
+        max_disp_mm.max(FEA_MAX_DISP_FLOOR_MM)
+    } else {
+        FEA_MAX_DISP_FLOOR_MM
+    };
+    let t = (disp_mm / denom).clamp(0.0, 1.0);
     if t < 0.30 {
         let k = t / 0.30;
         mix3([0.145, 0.388, 0.922], [0.024, 0.714, 0.831], k)
@@ -5898,7 +6255,7 @@ fn rasterize_xray_concrete_shells(
             &scene.vertex_instance,
             &scene.instance_transforms,
             instance_states,
-            &scene.instance_fea_profiles,
+            ctx.fea_field,
             &ctx.vp,
             false,
         ) else {
@@ -5923,7 +6280,7 @@ fn rasterize_xray_concrete_shells(
                 &scene.vertex_instance,
                 &scene.instance_transforms,
                 instance_states,
-                &scene.instance_fea_profiles,
+                ctx.fea_field,
                 &ctx.vp,
                 false,
             ),
@@ -5934,7 +6291,7 @@ fn rasterize_xray_concrete_shells(
                 &scene.vertex_instance,
                 &scene.instance_transforms,
                 instance_states,
-                &scene.instance_fea_profiles,
+                ctx.fea_field,
                 &ctx.vp,
                 false,
             ),
@@ -7956,7 +8313,7 @@ fn load_world_vertex_pos(
     positions: &[f32],
     vertex_instance: &[i32],
     instance_transforms: &[f32],
-    instance_fea_profiles: &[FeaElementProfile],
+    fea_field: &FeaDisplacementField,
     analysis_overlay: bool,
 ) -> Option<([f32; 3], usize)> {
     let p_off = vert_idx.checked_mul(3)?;
@@ -7975,11 +8332,10 @@ fn load_world_vertex_pos(
     let inv_w = if ww.abs() > 1e-6 { 1.0 / ww } else { 1.0 };
     let mut world_pos = [wx * inv_w, wy * inv_w, wz * inv_w];
     if analysis_overlay {
-        let profile = instance_fea_profiles
-            .get(inst_idx)
-            .copied()
-            .unwrap_or(FeaElementProfile::Other);
-        world_pos[2] -= continuous_midspan_sag_m(world_pos, profile);
+        let deform = fea_field.deformed_offset_m(world_pos, inst_idx);
+        world_pos[0] += deform[0];
+        world_pos[1] += deform[1];
+        world_pos[2] += deform[2];
     }
     Some((world_pos, inst_idx))
 }
@@ -8109,7 +8465,7 @@ fn draw_section_cut_caps_and_edges(
                 &scene.positions,
                 &scene.vertex_instance,
                 &scene.instance_transforms,
-                &scene.instance_fea_profiles,
+                ctx.fea_field,
                 ctx.analysis_overlay,
             ) else {
                 continue;
@@ -8129,7 +8485,7 @@ fn draw_section_cut_caps_and_edges(
                 &scene.positions,
                 &scene.vertex_instance,
                 &scene.instance_transforms,
-                &scene.instance_fea_profiles,
+                ctx.fea_field,
                 ctx.analysis_overlay,
             ) else {
                 continue;
@@ -8139,7 +8495,7 @@ fn draw_section_cut_caps_and_edges(
                 &scene.positions,
                 &scene.vertex_instance,
                 &scene.instance_transforms,
-                &scene.instance_fea_profiles,
+                ctx.fea_field,
                 ctx.analysis_overlay,
             ) else {
                 continue;
@@ -9209,75 +9565,6 @@ mod tests {
     }
 
     #[test]
-    fn fea_displacement_physics_distinguishes_columns_shear_wall_and_beam_b201_midspan()
-    -> Result<(), AppError> {
-        let state = AppState::with_demo_scene()?;
-        let snap = ViewportSnapshot::from_state(&state);
-        let scene = super::CachedCpuScene::build(&snap)
-            .ok_or_else(|| AppError::InvalidInput("fea scene build failed".to_owned()))?;
-
-        let col_profile = scene
-            .instance_nodes
-            .iter()
-            .zip(scene.instance_fea_profiles.iter())
-            .find(|&(nid, _)| {
-                snap.snapshot
-                    .nodes
-                    .get(nid)
-                    .is_some_and(|n| n.name == "Column C-304")
-            })
-            .map(|(_, p)| *p)
-            .ok_or_else(|| AppError::InvalidInput("missing Column C-304 profile".to_owned()))?;
-        let b201_profile = scene
-            .instance_nodes
-            .iter()
-            .zip(scene.instance_fea_profiles.iter())
-            .find(|&(nid, _)| {
-                snap.snapshot
-                    .nodes
-                    .get(nid)
-                    .is_some_and(|n| n.name == "Beam B-201")
-            })
-            .map(|(_, p)| *p)
-            .ok_or_else(|| AppError::InvalidInput("missing Beam B-201 profile".to_owned()))?;
-        let b204_profile = scene
-            .instance_nodes
-            .iter()
-            .zip(scene.instance_fea_profiles.iter())
-            .find(|&(nid, _)| {
-                snap.snapshot
-                    .nodes
-                    .get(nid)
-                    .is_some_and(|n| n.name == "Beam B-204")
-            })
-            .map(|(_, p)| *p)
-            .ok_or_else(|| AppError::InvalidInput("missing Beam B-204 profile".to_owned()))?;
-
-        let col_top_disp = super::continuous_displacement_mm([18.0, 0.0, 10.7], col_profile);
-        assert!(
-            col_top_disp < 0.85,
-            "column axial shortening must stay <= 0.8 mm, got {col_top_disp}"
-        );
-
-        let b201_left_support = super::continuous_displacement_mm([6.0, 0.0, 3.3], b201_profile);
-        let b201_right_support = super::continuous_displacement_mm([12.0, 0.0, 3.3], b201_profile);
-        let b201_midspan_disp = super::continuous_displacement_mm([9.0, 0.0, 3.3], b201_profile);
-        assert!(b201_left_support < 0.1);
-        assert!(b201_right_support < 0.1);
-        assert!(
-            (b201_midspan_disp - 4.20).abs() < 0.05,
-            "Beam B-201 (2A-3A) midspan displacement must match 4.2 mm, got {b201_midspan_disp}"
-        );
-
-        let b204_wall_disp = super::continuous_displacement_mm([0.0, 9.0, 3.3], b204_profile);
-        assert!(
-            b204_wall_disp <= 0.30,
-            "Beam B-204 over West shear wall must stay stiffened (<= 0.30 mm), got {b204_wall_disp}"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn concrete_bench_stair_and_gable_roof_tessellate_with_distinct_materials()
     -> Result<(), AppError> {
         let mut state = AppState::with_demo_scene()?;
@@ -10081,5 +10368,147 @@ mod tests {
         assert_eq!(physical_to_logical_size(904, 728, 0.0), (904, 728));
         assert_eq!(physical_to_logical_size(904, 728, -2.0), (904, 728));
         assert_eq!(physical_to_logical_size(904, 728, f64::NAN), (904, 728));
+    }
+
+    #[test]
+    fn fea_displacement_field_handles_empty_hermite_and_dynamic_color_scale() -> Result<(), AppError>
+    {
+        use super::{FeaDisplacementField, NEUTRAL_UNANALYSED_FEA_COLOR, displacement_color};
+        use aecr_pig::{
+            ActorId, Command, ContentHash, ElementGuid, NodalDisplacementRecord, NodeId, NodeKind,
+            NodePayload, PigNode,
+        };
+
+        let mut state = AppState::new_blank_project()?;
+        let beam_id = NodeId(501);
+        let slab_id = NodeId(502);
+        let _ = state.bus.apply(
+            ActorId::new("test"),
+            1,
+            Command::UpsertNode {
+                node: PigNode {
+                    id: beam_id,
+                    guid: ElementGuid::from_seed(b"fea-test-beam"),
+                    name: "Beam B-101".to_owned(),
+                    kind: NodeKind::SolidFeature,
+                    inputs: Vec::new(),
+                    anchors: Vec::new(),
+                    payload: NodePayload::BoxSolid {
+                        origin: [0.0, 0.0, 3.0],
+                        size: [8.0, 0.4, 0.6],
+                    },
+                    content_hash: ContentHash::ZERO,
+                },
+            },
+        )?;
+        let _ = state.bus.apply(
+            ActorId::new("test"),
+            2,
+            Command::UpsertNode {
+                node: PigNode {
+                    id: slab_id,
+                    guid: ElementGuid::from_seed(b"fea-test-slab"),
+                    name: "Suspended Slab L02".to_owned(),
+                    kind: NodeKind::SolidFeature,
+                    inputs: Vec::new(),
+                    anchors: Vec::new(),
+                    payload: NodePayload::BoxSolid {
+                        origin: [0.0, 0.0, 3.3],
+                        size: [8.0, 6.0, 0.2],
+                    },
+                    content_hash: ContentHash::ZERO,
+                },
+            },
+        )?;
+        let snapshot = state.bus.snapshot();
+        let instances = [beam_id, slab_id];
+
+        // 1. Unanalysed state: zero displacement, zero deformation, neutral color.
+        let empty_field =
+            FeaDisplacementField::from_records(&[], "ULS 01", &snapshot, &instances, [0.0; 3]);
+        assert!(!empty_field.has_data());
+        assert_eq!(
+            empty_field.evaluate_displacement_m([4.0, 0.2, 3.3], 0),
+            [0.0; 3]
+        );
+        assert_eq!(empty_field.deformed_offset_m([4.0, 0.2, 3.3], 0), [0.0; 3]);
+        assert_eq!(empty_field.displacement_mm([4.0, 0.2, 3.3], 0), 0.0);
+        assert_eq!(
+            empty_field.color_at([4.0, 0.2, 3.3], 0),
+            NEUTRAL_UNANALYSED_FEA_COLOR
+        );
+
+        // 2. Solved beam with nodal translations and opposite end rotations (sagging).
+        // Beam spans X in [0, 8] at Y = 0.2, Z = 3.3.
+        let theta = 0.002_f64; // 2 mrad end rotation -> midspan Hermite sag = -0.25 * L * theta = -4.0 mm
+        let records = vec![
+            NodalDisplacementRecord {
+                pig_id: NodeId(1001),
+                load_case: "ULS 01".to_owned(),
+                coords_m: [0.0, 0.2, 3.3],
+                translation_m: [0.0, 0.0, -0.001],
+                rotation_rad: [0.0, theta, 0.0],
+            },
+            NodalDisplacementRecord {
+                pig_id: NodeId(1002),
+                load_case: "ULS 01".to_owned(),
+                coords_m: [8.0, 0.2, 3.3],
+                translation_m: [0.0, 0.0, -0.001],
+                rotation_rad: [0.0, -theta, 0.0],
+            },
+            NodalDisplacementRecord {
+                pig_id: NodeId(1003),
+                load_case: "SLS 01".to_owned(),
+                coords_m: [0.0, 0.2, 3.3],
+                translation_m: [0.0, 0.0, -0.020],
+                rotation_rad: [0.0, 0.0, 0.0],
+            },
+        ];
+        let field =
+            FeaDisplacementField::from_records(&records, "ULS 01", &snapshot, &instances, [0.0; 3]);
+        assert!(field.has_data());
+
+        // Exact nodal displacement recovery at solved node coordinates (both beam and IDW slab).
+        let end_u = field.evaluate_displacement_m([0.0, 0.2, 3.3], 0);
+        assert!((end_u[2] - (-0.001_f32)).abs() < 1.0e-6);
+        let idw_end_u = field.evaluate_displacement_m([8.0, 0.2, 3.3], 1);
+        assert!((idw_end_u[2] - (-0.001_f32)).abs() < 1.0e-6);
+
+        // Non-zero Hermite midspan sag from end rotations: -1.0 mm nodal - 0.25 * 8 m * 0.002 = -5.0 mm.
+        let mid_u = field.evaluate_displacement_m([4.0, 0.2, 3.3], 0);
+        assert!(
+            (mid_u[2] - (-0.005_f32)).abs() < 1.0e-5,
+            "expected -5.0 mm Hermite midspan sag, got {} m",
+            mid_u[2]
+        );
+        assert!((field.max_disp_mm - 5.0_f32).abs() < 1.0e-3);
+        assert!(field.deformed_offset_m([4.0, 0.2, 3.3], 0)[2] < mid_u[2]);
+
+        // Load-case fallback selects the first solved load case when active label differs.
+        let fallback = FeaDisplacementField::from_records(
+            &records,
+            "MISSING_LC",
+            &snapshot,
+            &instances,
+            [0.0; 3],
+        );
+        assert!((fallback.max_disp_mm - 5.0_f32).abs() < 1.0e-3);
+
+        // 3. Dynamic color scale normalization against max_disp_mm (not hardcoded 5.0 mm).
+        let peak_20 = displacement_color(20.0, 20.0);
+        let peak_2 = displacement_color(2.0, 2.0);
+        let mid_20 = displacement_color(10.0, 20.0);
+        let mid_2 = displacement_color(1.0, 2.0);
+        let zero_col = displacement_color(0.0, 20.0);
+        for c in 0..3 {
+            assert!((peak_20[c] - peak_2[c]).abs() < 1.0e-6);
+            assert!((mid_20[c] - mid_2[c]).abs() < 1.0e-6);
+        }
+        assert_ne!(zero_col, peak_20);
+        assert_ne!(mid_20, peak_20);
+        // Zero max_disp_mm safely clamps to floor without NaN.
+        let safe = displacement_color(0.0, 0.0);
+        assert!(safe.iter().all(|v| v.is_finite()));
+        Ok(())
     }
 }
