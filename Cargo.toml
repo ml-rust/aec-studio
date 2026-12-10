@@ -21,16 +21,16 @@ default = []
 video = ["dep:vidr"]
 
 [dependencies]
-aecr = { version = "0.28", features = ["wgpu", "store", "bcf-rest"] }
-aecr-ai = "0.28"
-aecr-arch = "0.28"
-aecr-axp = "0.28"
-aecr-civil = "0.28"
-aecr-cost = "0.28"
-aecr-draw = "0.28"
-aecr-pig = { version = "0.28", default-features = false, features = ["store"] }
-aecr-sync = { version = "0.28", features = ["client"] }
-aecr-view = { version = "0.28", features = ["wgpu"] }
+aecr = { version = "0.29", features = ["wgpu", "store", "bcf-rest"] }
+aecr-ai = "0.29"
+aecr-arch = "0.29"
+aecr-axp = "0.29"
+aecr-civil = "0.29"
+aecr-cost = "0.29"
+aecr-draw = "0.29"
+aecr-pig = { version = "0.29", default-features = false, features = ["store"] }
+aecr-sync = { version = "0.29", features = ["client"] }
+aecr-view = { version = "0.29", features = ["wgpu"] }
 anyrender = "0.15"
 anyrender_vello_cpu = "0.19"
 anyrender_vello_gpu = "0.12"
@@ -41,12 +41,13 @@ blitz-paint = { version = "=0.3.0-beta.6", features = ["custom-widget"] }
 blitz-traits = "=0.3.0-beta.6"
 bytemuck = { version = "1.25", features = ["derive"] }
 bytes = "1"
-cadr = { version = "0.5.1", default-features = false }
+cadr = { version = "0.6.5", default-features = false }
 dioxus-native = { version = "0.8.0-alpha.4", features = ["prelude"] }
-electr = { version = "0.2", default-features = false }
+electr = { version = "0.2.1", default-features = false }
+femr = { version = "0.6", default-features = false }
 ifcr = { version = "0.6", default-features = false }
 kurbo = "0.13"
-mepr = { version = "0.3", default-features = false }
+mepr = { version = "0.3.1", default-features = false }
 numr = { version = "1.1", default-features = false, features = ["wgpu", "wgpu-raw-interop"] }
 parley = { version = "0.13", default-features = false, features = ["std"] }
 peniko = "0.6"
@@ -62,7 +63,7 @@ vidr = { version = "0.1.2", optional = true, features = ["mp4", "cpu-av1"] }
 wgpu_context = "0.11"
 
 [dev-dependencies]
-aecr-sync = { version = "0.28", features = ["server"] }
+aecr-sync = { version = "0.29", features = ["server"] }
 
 [lints.rust]
 unsafe_code = "forbid"

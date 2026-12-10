@@ -259,53 +259,63 @@ pub fn build_member_rebar_schedule(
     }))
 }
 
-/// Computes exact Eurocode 2 singly-reinforced design flexural resistance `M_Rd` (`kN·m`,
-/// EN 1992-1-1 §3.1.7 rectangular stress block for Concrete C30/37 and B500B steel).
-#[must_use]
-fn ec2_singly_reinforced_moment_knm(
+/// Evaluates the `femr` Eurocode RC beam resistance engine (`eurocode-generic` pack, C30/37,
+/// B500B) for one detailed section; inputs are in `mm`, the engine works in SI (`m`, `Pa`).
+///
+/// `bottom` / `top` are `(bar_count, bar_dia_mm)`. Returns `None` for non-finite or non-positive
+/// geometry and for any engine `femr::design::DesignError` (invalid pack or input, for example
+/// a width not exceeding `2 * (cover + link)`), so callers fall back to zero capacity.
+fn ec2_engine_capacity(
     width_mm: f64,
     depth_mm: f64,
     cover_mm: f64,
-    bar_count: u32,
-    bar_dia_mm: u16,
+    bottom: (u32, u16),
+    top: (u32, u16),
     link_dia_mm: u16,
-) -> f64 {
-    if !width_mm.is_finite()
-        || !depth_mm.is_finite()
+    link_spacing_mm: f64,
+) -> Option<femr::design::RcBeamCapacity> {
+    let finite_positive = |v: f64| v.is_finite() && v > 0.0;
+    if !finite_positive(width_mm)
+        || !finite_positive(depth_mm)
         || !cover_mm.is_finite()
-        || width_mm <= 0.0
-        || depth_mm <= 0.0
-        || bar_count == 0
+        || cover_mm < 0.0
+        || !finite_positive(link_spacing_mm)
     {
-        return 0.0;
+        return None;
     }
-
-    const F_CD_MPA: f64 = 0.85 * 30.0 / 1.5;
-    const F_YD_MPA: f64 = 500.0 / 1.15;
-
-    let d_bar_mm = f64::from(bar_dia_mm);
-    let d_link_mm = f64::from(link_dia_mm);
-    let eff_depth_mm = depth_mm - cover_mm - d_link_mm - 0.5 * d_bar_mm;
-    if eff_depth_mm <= 0.0 {
-        return 0.0;
-    }
-
-    let a_s_mm2 = f64::from(bar_count) * std::f64::consts::FRAC_PI_4 * d_bar_mm * d_bar_mm;
-    let stress_block_depth_mm = (a_s_mm2 * F_YD_MPA) / (F_CD_MPA * width_mm);
-    let s_eff_mm = stress_block_depth_mm.min(0.36 * eff_depth_mm);
-    let f_s_n = s_eff_mm * F_CD_MPA * width_mm;
-    let z_flex_mm = eff_depth_mm - 0.5 * s_eff_mm;
-    f_s_n * z_flex_mm * 1.0e-6
+    let pack = femr::design::DesignCodePack::builtin("eurocode-generic").ok()?;
+    let input = femr::design::RcBeamCapacityInput {
+        section: femr::design::RcBeamSection {
+            width_m: width_mm * 1.0e-3,
+            depth_m: depth_mm * 1.0e-3,
+            cover_m: cover_mm * 1.0e-3,
+            link_dia_mm: f64::from(link_dia_mm),
+            link_spacing_m: link_spacing_mm * 1.0e-3,
+            link_legs: 2,
+        },
+        bottom: femr::design::RcBarLayer {
+            count: bottom.0,
+            dia_mm: f64::from(bottom.1),
+        },
+        top: femr::design::RcBarLayer {
+            count: top.0,
+            dia_mm: f64::from(top.1),
+        },
+        fck_pa: 30.0e6,
+        fyk_pa: 500.0e6,
+    };
+    femr::design::rc_beam_capacity(&input, &pack).ok()
 }
 
-/// Computes exact Eurocode 2 design flexural resistance `M_Rd` (`kN·m`, EN 1992-1-1 §3.1.7
-/// rectangular stress block for Concrete C30/37 and B500B steel) and support end-zone shear
-/// link resistance `V_Rd,s` (`kN`, EN 1992-1-1 §6.2.3 with `cot(theta) = 1.0`, two-leg links).
+/// Computes Eurocode 2 design flexural resistance `M_Rd` (`kN·m`) and support end-zone shear
+/// link resistance `V_Rd,s` (`kN`, `cot(theta) = 1.0`, two-leg links) through
+/// `femr::design::rc_beam_capacity` (Concrete C30/37, B500B, `eurocode-generic` pack).
 ///
-/// Returns `(m_rd_knm, v_rds_kn)` for a singly-reinforced rectangular beam section of width
-/// `width_mm`, depth `depth_mm`, nominal concrete cover `cover_mm`, `bottom_bar_count` bottom
-/// bars of diameter `bottom_bar_dia_mm`, and two-leg closed links of diameter `link_dia_mm`
-/// spaced at `link_spacing_end_mm` in the support end-zone.
+/// Returns `(m_rd_knm, v_rds_kn)` for a rectangular beam section of width `width_mm`, depth
+/// `depth_mm`, nominal concrete cover `cover_mm`, `bottom_bar_count` bottom bars of diameter
+/// `bottom_bar_dia_mm`, and two-leg closed links of diameter `link_dia_mm` spaced at
+/// `link_spacing_end_mm` in the support end-zone. No top bars are passed, so the sagging
+/// resistance carries no compression steel. Invalid input or an engine error yields `(0.0, 0.0)`.
 #[must_use]
 pub fn ec2_beam_capacity_knm_kn(
     width_mm: f64,
@@ -316,35 +326,32 @@ pub fn ec2_beam_capacity_knm_kn(
     link_dia_mm: u16,
     link_spacing_end_mm: f64,
 ) -> (f64, f64) {
-    if !link_spacing_end_mm.is_finite() || link_spacing_end_mm <= 0.0 {
+    if bottom_bar_count == 0 {
         return (0.0, 0.0);
     }
-
-    let m_rd_knm = ec2_singly_reinforced_moment_knm(
+    let Some(cap) = ec2_engine_capacity(
         width_mm,
         depth_mm,
         cover_mm,
-        bottom_bar_count,
-        bottom_bar_dia_mm,
+        (bottom_bar_count, bottom_bar_dia_mm),
+        (0, bottom_bar_dia_mm),
         link_dia_mm,
-    );
-    if m_rd_knm <= 0.0 {
+        link_spacing_end_mm,
+    ) else {
+        return (0.0, 0.0);
+    };
+    let m_rd_knm = cap.sagging.m_rd_nm * 1.0e-3;
+    if !m_rd_knm.is_finite() || m_rd_knm <= 0.0 {
         return (0.0, 0.0);
     }
-
-    const F_YD_MPA: f64 = 500.0 / 1.15;
-    let d_bot_mm = f64::from(bottom_bar_dia_mm);
-    let d_link_mm = f64::from(link_dia_mm);
-    let eff_depth_mm = depth_mm - cover_mm - d_link_mm - 0.5 * d_bot_mm;
-    let a_sw_mm2 = 2.0 * std::f64::consts::FRAC_PI_4 * d_link_mm * d_link_mm;
-    let z_shear_mm = 0.9 * eff_depth_mm;
-    let v_rds_kn = (a_sw_mm2 / link_spacing_end_mm) * z_shear_mm * F_YD_MPA * 1.0e-3;
-
-    (m_rd_knm, v_rds_kn)
+    (m_rd_knm, cap.v_rd_s_n * 1.0e-3)
 }
 
-/// Computes exact Eurocode 2 hogging design flexural resistance `M_Rd,neg` (`kN·m`, EN 1992-1-1
-/// §3.1.7) from the top tension reinforcement (`top_bar_count` bars of `top_bar_dia_mm`).
+/// Computes Eurocode 2 hogging design flexural resistance `M_Rd,neg` (`kN·m`) from the top
+/// tension reinforcement (`top_bar_count` bars of `top_bar_dia_mm`) through
+/// `femr::design::rc_beam_capacity`. No bottom bars are passed (no compression steel), and the
+/// shear link spacing is the scheduled end-zone spacing, which does not affect flexure. Invalid
+/// input or an engine error yields `0.0`.
 #[must_use]
 pub fn ec2_beam_hogging_capacity_knm(
     width_mm: f64,
@@ -354,14 +361,22 @@ pub fn ec2_beam_hogging_capacity_knm(
     top_bar_dia_mm: u16,
     link_dia_mm: u16,
 ) -> f64 {
-    ec2_singly_reinforced_moment_knm(
+    if top_bar_count == 0 {
+        return 0.0;
+    }
+    ec2_engine_capacity(
         width_mm,
         depth_mm,
         cover_mm,
-        top_bar_count,
-        top_bar_dia_mm,
+        (0, top_bar_dia_mm),
+        (top_bar_count, top_bar_dia_mm),
         link_dia_mm,
+        BEAM_LINK_END_SPACING_MM,
     )
+    .map_or(0.0, |cap| {
+        let m = cap.hogging.m_rd_nm * 1.0e-3;
+        if m.is_finite() { m.max(0.0) } else { 0.0 }
+    })
 }
 
 fn extract_beam_section_mm(payload: Option<&NodePayload>) -> (f64, f64) {
