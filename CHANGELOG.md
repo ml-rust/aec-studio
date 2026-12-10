@@ -7,6 +7,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-10
+
+### Changed
+
+- `rebar`: Beam bending and shear capacity in rebar schedules comes from `femr`'s Eurocode RC beam check. A beam with no room between its cover and links now shows zero capacity.
+- `engines`: Built on `aecr` 0.29, `cadr` 0.6.5, `femr` 0.6, `electr` 0.2.1 and `mepr` 0.3.1. Some flush-valve plumbing branches size differently, and a supply root that carries fixture units is rejected. Re-run plumbing sizing on flush-valve systems.
+
 ## [0.28.0] - 2026-12-09
 
 ### Added
