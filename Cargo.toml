@@ -1,6 +1,6 @@
 [package]
 name = "aec-studio"
-version = "0.29.0"
+version = "0.30.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -21,16 +21,16 @@ default = []
 video = ["dep:vidr"]
 
 [dependencies]
-aecr = { version = "0.29", features = ["wgpu", "store", "bcf-rest"] }
-aecr-ai = "0.29"
-aecr-arch = "0.29"
-aecr-axp = "0.29"
-aecr-civil = "0.29"
-aecr-cost = "0.29"
-aecr-draw = "0.29"
-aecr-pig = { version = "0.29", default-features = false, features = ["store"] }
-aecr-sync = { version = "0.29", features = ["client"] }
-aecr-view = { version = "0.29", features = ["wgpu"] }
+aecr = { version = "0.30", features = ["wgpu", "store", "bcf-rest"] }
+aecr-ai = "0.30"
+aecr-arch = "0.30"
+aecr-axp = "0.30"
+aecr-civil = "0.30"
+aecr-cost = "0.30"
+aecr-draw = "0.30"
+aecr-pig = { version = "0.30", default-features = false, features = ["store"] }
+aecr-sync = { version = "0.30", features = ["client"] }
+aecr-view = { version = "0.30", features = ["wgpu"] }
 anyrender = "0.15"
 anyrender_vello_cpu = "0.19"
 anyrender_vello_gpu = "0.12"
@@ -43,8 +43,8 @@ bytemuck = { version = "1.25", features = ["derive"] }
 bytes = "1"
 cadr = { version = "0.6.5", default-features = false }
 dioxus-native = { version = "0.8.0-alpha.4", features = ["prelude"] }
-electr = { version = "0.2.1", default-features = false }
-femr = { version = "0.6", default-features = false }
+electr = { version = "0.2.2", default-features = false }
+femr = { version = "0.6.1", default-features = false }
 ifcr = { version = "0.6", default-features = false }
 kurbo = "0.13"
 mepr = { version = "0.3.1", default-features = false }
@@ -63,7 +63,7 @@ vidr = { version = "0.1.2", optional = true, features = ["mp4", "cpu-av1"] }
 wgpu_context = "0.11"
 
 [dev-dependencies]
-aecr-sync = { version = "0.29", features = ["server"] }
+aecr-sync = { version = "0.30", features = ["server"] }
 
 [lints.rust]
 unsafe_code = "forbid"
