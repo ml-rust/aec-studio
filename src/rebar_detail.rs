@@ -4,6 +4,7 @@ use aecr::rebar_cage::{
     BarBendingSchedule, H10, H20, H25, RebarCage3D, RebarGrade, RebarSpec,
     STANDARD_BS8666_STOCK_LENGTH_M,
 };
+use aecr_pig::physics::{MemberForceRecord, Tier2Report};
 use aecr_pig::{NodeId, NodePayload, PigNode};
 
 use crate::error::AppError;
@@ -35,12 +36,54 @@ pub const BEAM_LINK_DIA_MM: u16 = H10;
 /// Beam end-zone transverse link spacing in millimeters (`200 mm`).
 pub const BEAM_LINK_END_SPACING_MM: f64 = BEAM_LINK_END_SPACING_M * 1_000.0;
 
-/// Governing Meridian ULS sagging bending moment `M_Ed,pos` for Beam B-201 (`2A–3A`, `kN·m`).
-pub const BEAM_GOVERNING_M_ED_POS_KNM: f64 = 74.7;
-/// Governing Meridian ULS hogging bending moment `M_Ed,neg` for Beam B-201 (`kN·m`).
-pub const BEAM_GOVERNING_M_ED_NEG_KNM: f64 = -64.2;
-/// Governing Meridian ULS support shear force `V_Ed` for Beam B-201 (`kN`).
-pub const BEAM_GOVERNING_V_ED_KN: f64 = 92.6;
+/// Resolved member design forces in engineering units (`kN·m` and `kN`) from a [`Tier2Report`].
+#[derive(Debug, Clone)]
+pub struct ResolvedMemberForces {
+    /// Source solver record (including station curves and SI values).
+    pub record: MemberForceRecord,
+    /// Sagging bending moment `M_Ed,pos` in `kN·m`.
+    pub m_ed_pos_knm: f64,
+    /// Hogging bending moment `M_Ed,neg` in `kN·m`.
+    pub m_ed_neg_knm: f64,
+    /// Governing shear force `V_Ed` in `kN` (`max(V_Ed,z, V_Ed,y)`).
+    pub v_ed_kn: f64,
+}
+
+/// Resolves the [`MemberForceRecord`] for `selected_node_id` and `active_load_case` from `report`.
+///
+/// Matches `rec.pig_id == node_id && rec.load_case == active_load_case` first; if `active_load_case`
+/// does not literally match a solver load case name, falls back to the governing record for
+/// `node_id` with maximum `m_ed_pos_nm.abs().max(m_ed_neg_nm.abs())`.
+#[must_use]
+pub fn resolve_member_forces(
+    report: Option<&Tier2Report>,
+    selected_node_id: Option<NodeId>,
+    active_load_case: &str,
+) -> Option<ResolvedMemberForces> {
+    let report = report?;
+    let node_id = selected_node_id?;
+    let rec = report
+        .member_forces
+        .iter()
+        .find(|r| r.pig_id == node_id && r.load_case == active_load_case)
+        .or_else(|| {
+            report
+                .member_forces
+                .iter()
+                .filter(|r| r.pig_id == node_id)
+                .max_by(|a, b| {
+                    let a_gov = a.m_ed_pos_nm.abs().max(a.m_ed_neg_nm.abs());
+                    let b_gov = b.m_ed_pos_nm.abs().max(b.m_ed_neg_nm.abs());
+                    a_gov.total_cmp(&b_gov)
+                })
+        })?;
+    Some(ResolvedMemberForces {
+        record: rec.clone(),
+        m_ed_pos_knm: rec.m_ed_pos_nm * 1.0e-3,
+        m_ed_neg_knm: rec.m_ed_neg_nm * 1.0e-3,
+        v_ed_kn: rec.v_ed_z_n.max(rec.v_ed_y_n) * 1.0e-3,
+    })
+}
 
 /// Single summarized bar mark row reconciled 1:1 from [`RebarCage3D`] and BS 8666:2020.
 #[derive(Debug, Clone, PartialEq)]
@@ -537,8 +580,11 @@ mod tests {
             "expected V_Rd,s ≈ 149.8 kN, got {v_rds_kn}"
         );
 
-        let m_dc = BEAM_GOVERNING_M_ED_POS_KNM / m_rd_knm;
-        let v_dc = BEAM_GOVERNING_V_ED_KN / v_rds_kn;
+        let test_m_ed_pos_knm = 74.7_f64;
+        let test_m_ed_neg_knm = -64.2_f64;
+        let test_v_ed_kn = 92.6_f64;
+        let m_dc = test_m_ed_pos_knm / m_rd_knm;
+        let v_dc = test_v_ed_kn / v_rds_kn;
         assert_eq!(format!("{m_rd_knm:.1}"), "271.9");
         assert_eq!(format!("{v_rds_kn:.1}"), "149.8");
         assert_eq!(format!("{m_dc:.2}"), "0.27");
@@ -560,7 +606,7 @@ mod tests {
             (b201_m_rd_neg - 184.327).abs() < 0.05,
             "expected hogging M_Rd,neg ≈ 184.3 kN·m, got {b201_m_rd_neg}"
         );
-        let m_neg_dc = BEAM_GOVERNING_M_ED_NEG_KNM.abs() / b201_m_rd_neg;
+        let m_neg_dc = test_m_ed_neg_knm.abs() / b201_m_rd_neg;
         assert_eq!(format!("{b201_m_rd_neg:.1}"), "184.3");
         assert_eq!(format!("{m_neg_dc:.2}"), "0.35");
         Ok(())

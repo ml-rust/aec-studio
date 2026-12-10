@@ -1,16 +1,15 @@
 //! Collapsible `210px` bottom workbench drawer with `Analysis Results` (native RSX `<svg>`
 //! BMD/SFD chart), `Clashes`, `AI Diff`, and `Command Log` tabs.
 
+use std::fmt::Write as _;
+
 use aecr::coordination::ClashStatus;
 use aecr_ai::DiffReviewStatus;
 use aecr_pig::NodePayload;
 use dioxus_native::prelude::*;
 
 use crate::electrical_detail::meridian_electrical_system;
-use crate::rebar_detail::{
-    BEAM_GOVERNING_M_ED_NEG_KNM, BEAM_GOVERNING_M_ED_POS_KNM, BEAM_GOVERNING_V_ED_KN,
-    beam_ec2_capacities_for_payload,
-};
+use crate::rebar_detail::{beam_ec2_capacities_for_payload, resolve_member_forces};
 use crate::state::{AppState, BottomDrawerTab, StudioView, ThemeMode};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -26,6 +25,7 @@ pub fn BottomDrawer(#[props(default = false)] initial_panel_schedule: bool) -> E
         load_case,
         selected_name,
         selected_beam_payload,
+        member_forces,
         clashes,
         pending_diffs,
         diff_groups,
@@ -42,6 +42,11 @@ pub fn BottomDrawer(#[props(default = false)] initial_panel_schedule: bool) -> E
         let beam_payload: Option<NodePayload> = selected_node
             .filter(|n| n.name.to_ascii_lowercase().contains("beam"))
             .map(|n| n.payload.clone());
+        let forces = resolve_member_forces(
+            app.last_tier2_report.as_ref(),
+            app.primary_selected(),
+            &app.active_load_case,
+        );
         let diffs = app
             .diff_session
             .groups()
@@ -53,6 +58,7 @@ pub fn BottomDrawer(#[props(default = false)] initial_panel_schedule: bool) -> E
             app.active_load_case.clone(),
             sel_name,
             beam_payload,
+            forces,
             app.clash_session.clashes().to_vec(),
             diffs,
             app.diff_session.groups().to_vec(),
@@ -63,54 +69,151 @@ pub fn BottomDrawer(#[props(default = false)] initial_panel_schedule: bool) -> E
 
     let (m_rd_pos_knm, m_rd_neg_knm, v_rds_kn) =
         beam_ec2_capacities_for_payload(selected_beam_payload.as_ref());
-    let m_pos_dc = if m_rd_pos_knm > 0.0 {
-        BEAM_GOVERNING_M_ED_POS_KNM / m_rd_pos_knm
-    } else {
-        0.0
-    };
-    let m_neg_dc = if m_rd_neg_knm > 0.0 {
-        BEAM_GOVERNING_M_ED_NEG_KNM.abs() / m_rd_neg_knm
-    } else {
-        0.0
-    };
-    let m_dc = m_pos_dc.max(m_neg_dc);
-    let v_dc = if v_rds_kn > 0.0 {
-        BEAM_GOVERNING_V_ED_KN / v_rds_kn
-    } else {
-        0.0
-    };
-    let m_badge_cls = if m_dc <= 1.0 {
-        "pill-badge badge-success"
-    } else {
-        "pill-badge badge-danger"
-    };
-    let m_badge_txt = format!(
-        "M D/C {m_dc:.2} {}",
-        if m_dc <= 1.0 { "PASS" } else { "FAIL" }
-    );
-    let v_badge_cls = if v_dc <= 1.0 {
-        "pill-badge badge-success"
-    } else {
-        "pill-badge badge-danger"
-    };
-    let v_badge_txt = format!(
-        "V D/C {v_dc:.2} {}",
-        if v_dc <= 1.0 { "PASS" } else { "FAIL" }
-    );
-    let m_neg_label = format!("M_Ed,neg = {BEAM_GOVERNING_M_ED_NEG_KNM:.1} kN·m");
-    let m_pos_label = format!("M_Ed,pos = +{BEAM_GOVERNING_M_ED_POS_KNM:.1} kN·m");
-    let v_max_label = format!("V_Ed,max = +{BEAM_GOVERNING_V_ED_KN:.1} kN");
-    let v_min_label = format!("V_Ed,min = -{BEAM_GOVERNING_V_ED_KN:.1} kN");
-    let v_rds_label = format!("±V_Rd,s = ±{v_rds_kn:.1} kN");
-    let sfd_scale_max = (v_rds_kn.max(BEAM_GOVERNING_V_ED_KN) * 1.12).max(1.0);
     let sfd_half_h = 37.0_f64;
     let sfd_y_zero = 46.0_f64;
+    let bmd_half_h = 34.0_f64;
+    let bmd_y_zero = 46.0_f64;
+
+    let (
+        m_badge_cls,
+        m_badge_txt,
+        v_badge_cls,
+        v_badge_txt,
+        m_neg_label,
+        m_pos_label,
+        bmd_span_label,
+        v_max_label,
+        v_min_label,
+        tick_0,
+        tick_mid,
+        tick_end,
+        bmd_poly_d,
+        sfd_poly_d,
+        sfd_scale_max,
+    ) = if let Some(mf) = &member_forces {
+        let m_pos_dc = if m_rd_pos_knm > 0.0 {
+            mf.m_ed_pos_knm.abs() / m_rd_pos_knm
+        } else {
+            0.0
+        };
+        let m_neg_dc = if m_rd_neg_knm > 0.0 {
+            mf.m_ed_neg_knm.abs() / m_rd_neg_knm
+        } else {
+            0.0
+        };
+        let m_dc = m_pos_dc.max(m_neg_dc);
+        let v_dc = if v_rds_kn > 0.0 {
+            mf.v_ed_kn.abs() / v_rds_kn
+        } else {
+            0.0
+        };
+        let m_cls = if m_dc <= 1.0 {
+            "pill-badge badge-success"
+        } else {
+            "pill-badge badge-danger"
+        };
+        let m_txt = format!(
+            "M D/C {m_dc:.2} {}",
+            if m_dc <= 1.0 { "PASS" } else { "FAIL" }
+        );
+        let v_cls = if v_dc <= 1.0 {
+            "pill-badge badge-success"
+        } else {
+            "pill-badge badge-danger"
+        };
+        let v_txt = format!(
+            "V D/C {v_dc:.2} {}",
+            if v_dc <= 1.0 { "PASS" } else { "FAIL" }
+        );
+
+        let len = mf.record.length_m.max(1.0e-6);
+        let stations = &mf.record.stations;
+        let (v_sta_max, v_sta_min) = if stations.is_empty() {
+            (mf.v_ed_kn, -mf.v_ed_kn)
+        } else {
+            let mut vmax = f64::NEG_INFINITY;
+            let mut vmin = f64::INFINITY;
+            for s in stations {
+                let v = s.shear_z_n * 1.0e-3;
+                vmax = vmax.max(v);
+                vmin = vmin.min(v);
+            }
+            (vmax, vmin)
+        };
+        let bmd_abs_max = stations
+            .iter()
+            .map(|s| (s.moment_y_nm * 1.0e-3).abs())
+            .fold(mf.m_ed_pos_knm.abs().max(mf.m_ed_neg_knm.abs()), f64::max);
+        let bmd_scale = (bmd_abs_max * 1.12).max(1.0);
+        let bmd_d = if stations.is_empty() {
+            String::new()
+        } else {
+            let mut d = format!("M 28 {bmd_y_zero:.1}");
+            for s in stations {
+                let x = 28.0 + 316.0 * (s.x_m / len).clamp(0.0, 1.0);
+                let m_knm = s.moment_y_nm * 1.0e-3;
+                let y = bmd_y_zero + bmd_half_h * (m_knm / bmd_scale);
+                let _ = write!(d, " L {x:.1} {y:.1}");
+            }
+            let _ = write!(d, " L 344 {bmd_y_zero:.1} Z");
+            d
+        };
+        let sfd_abs_max = v_sta_max.abs().max(v_sta_min.abs()).max(mf.v_ed_kn.abs());
+        let sfd_scale = (v_rds_kn.max(sfd_abs_max) * 1.12).max(1.0);
+        let sfd_d = if stations.is_empty() {
+            let y_pos = sfd_y_zero - sfd_half_h * (mf.v_ed_kn / sfd_scale);
+            let y_neg = sfd_y_zero + sfd_half_h * (mf.v_ed_kn / sfd_scale);
+            format!("M 28 46 L 28 {y_pos:.1} L 186 46 L 344 {y_neg:.1} L 344 46 Z")
+        } else {
+            let mut d = format!("M 28 {sfd_y_zero:.1}");
+            for s in stations {
+                let x = 28.0 + 316.0 * (s.x_m / len).clamp(0.0, 1.0);
+                let v_kn = s.shear_z_n * 1.0e-3;
+                let y = sfd_y_zero - sfd_half_h * (v_kn / sfd_scale);
+                let _ = write!(d, " L {x:.1} {y:.1}");
+            }
+            let _ = write!(d, " L 344 {sfd_y_zero:.1} Z");
+            d
+        };
+        (
+            m_cls,
+            m_txt,
+            v_cls,
+            v_txt,
+            format!("M_Ed,neg = {:.1} kN·m", mf.m_ed_neg_knm),
+            format!("M_Ed,pos = {:+.1} kN·m", mf.m_ed_pos_knm),
+            format!("L = {:.2} m", mf.record.length_m),
+            format!("V_Ed,max = {:+.1} kN", v_sta_max),
+            format!("V_Ed,min = {:+.1} kN", v_sta_min),
+            "0 m".to_owned(),
+            format!("{:.1} m", mf.record.length_m * 0.5),
+            format!("{:.1} m", mf.record.length_m),
+            bmd_d,
+            sfd_d,
+            sfd_scale,
+        )
+    } else {
+        (
+            "pill-badge",
+            "Not analysed".to_owned(),
+            "pill-badge",
+            "Not analysed".to_owned(),
+            "M_Ed,neg = —".to_owned(),
+            "M_Ed,pos = —".to_owned(),
+            "Not analysed".to_owned(),
+            "V_Ed,max = —".to_owned(),
+            "V_Ed,min = —".to_owned(),
+            "—".to_owned(),
+            "—".to_owned(),
+            "—".to_owned(),
+            String::new(),
+            String::new(),
+            (v_rds_kn * 1.12).max(1.0),
+        )
+    };
+    let v_rds_label = format!("±V_Rd,s = ±{v_rds_kn:.1} kN");
     let sfd_y_cap_pos = sfd_y_zero - sfd_half_h * (v_rds_kn / sfd_scale_max);
     let sfd_y_cap_neg = sfd_y_zero + sfd_half_h * (v_rds_kn / sfd_scale_max);
-    let sfd_y_ed_pos = sfd_y_zero - sfd_half_h * (BEAM_GOVERNING_V_ED_KN / sfd_scale_max);
-    let sfd_y_ed_neg = sfd_y_zero + sfd_half_h * (BEAM_GOVERNING_V_ED_KN / sfd_scale_max);
-    let sfd_poly_d =
-        format!("M 28 46 L 28 {sfd_y_ed_pos:.1} L 186 46 L 344 {sfd_y_ed_neg:.1} L 344 46 Z");
     let sfd_cap_pos_lbl = format!("+V_Rd,s +{v_rds_kn:.1}");
     let sfd_cap_neg_lbl = format!("-V_Rd,s -{v_rds_kn:.1}");
     let sfd_cap_stroke = match theme {
@@ -215,28 +318,26 @@ pub fn BottomDrawer(#[props(default = false)] initial_panel_schedule: bool) -> E
                                         line { x1: "28", y1: "12", x2: "28", y2: "86", stroke: "#475569", stroke_width: "1" }
                                         line { x1: "186", y1: "42", x2: "186", y2: "86", stroke: "#475569", stroke_width: "0.8", stroke_dasharray: "2 2" }
                                         line { x1: "344", y1: "12", x2: "344", y2: "86", stroke: "#475569", stroke_width: "1" }
-                                        // Exact equilibrium parabola: M_Ed,neg = -64.2 kN·m, M_Ed,pos = +74.7 kN·m (sum = 138.9 = wL²/8)
-                                        path {
-                                            d: "M 28 20 Q 186 132 344 20 L 344 46 L 28 46 Z",
-                                            fill: "rgba(59, 130, 246, 0.22)",
-                                            stroke: "#3b82f6",
-                                            stroke_width: "2",
+                                        if !bmd_poly_d.is_empty() {
+                                            path {
+                                                d: "{bmd_poly_d}",
+                                                fill: "rgba(59, 130, 246, 0.22)",
+                                                stroke: "#3b82f6",
+                                                stroke_width: "2",
+                                            }
                                         }
-                                        circle { cx: "186", cy: "76", r: "3.5", fill: "#3b82f6" }
-                                        circle { cx: "28", cy: "20", r: "3", fill: "#f59e0b" }
-                                        circle { cx: "344", cy: "20", r: "3", fill: "#f59e0b" }
                                     }
                                     span { class: "drawer-axis-zero tabular-nums", "0" }
                                 }
                                 div { class: "drawer-station-ticks tabular-nums",
-                                    span { "0 m" }
-                                    span { "3 m" }
-                                    span { "6 m" }
+                                    span { "{tick_0}" }
+                                    span { "{tick_mid}" }
+                                    span { "{tick_end}" }
                                 }
                                 div { class: "drawer-chart-metrics tabular-nums",
                                     span { "{m_neg_label}" }
                                     span { "{m_pos_label}" }
-                                    span { "SLS 01: δ = 4.2 mm" }
+                                    span { "{bmd_span_label}" }
                                 }
                             }
                             div { class: "drawer-fea-chart-card",
@@ -277,24 +378,23 @@ pub fn BottomDrawer(#[props(default = false)] initial_panel_schedule: bool) -> E
                                             stroke_dasharray: "5 3",
                                             opacity: "0.9",
                                         }
-                                        // Linear shear force diagram (+92.6 kN left, -92.6 kN right)
-                                        path {
-                                            d: "{sfd_poly_d}",
-                                            fill: "rgba(16, 185, 129, 0.20)",
-                                            stroke: "#10b981",
-                                            stroke_width: "2",
+                                        if !sfd_poly_d.is_empty() {
+                                            path {
+                                                d: "{sfd_poly_d}",
+                                                fill: "rgba(16, 185, 129, 0.20)",
+                                                stroke: "#10b981",
+                                                stroke_width: "2",
+                                            }
                                         }
-                                        circle { cx: "28", cy: "{sfd_y_ed_pos:.1}", r: "3.5", fill: "#10b981" }
-                                        circle { cx: "344", cy: "{sfd_y_ed_neg:.1}", r: "3.5", fill: "#10b981" }
                                     }
                                     span { class: "drawer-axis-zero tabular-nums", "0" }
                                     span { class: "drawer-sfd-cap-pos tabular-nums", "{sfd_cap_pos_lbl}" }
                                     span { class: "drawer-sfd-cap-neg tabular-nums", "{sfd_cap_neg_lbl}" }
                                 }
                                 div { class: "drawer-station-ticks tabular-nums",
-                                    span { "0 m" }
-                                    span { "3 m" }
-                                    span { "6 m" }
+                                    span { "{tick_0}" }
+                                    span { "{tick_mid}" }
+                                    span { "{tick_end}" }
                                 }
                                 div { class: "drawer-chart-metrics tabular-nums",
                                     span { "{v_max_label}" }

@@ -24,8 +24,7 @@ use crate::error::AppError;
 use crate::io::{export_member_rebar_ifc43, export_with_dialog_status};
 use crate::mep_detail::{MepElementKind, meridian_mep_system};
 use crate::rebar_detail::{
-    BEAM_GOVERNING_M_ED_NEG_KNM, BEAM_GOVERNING_M_ED_POS_KNM, BEAM_GOVERNING_V_ED_KN,
-    beam_ec2_capacities_for_payload, build_member_rebar_schedule,
+    beam_ec2_capacities_for_payload, build_member_rebar_schedule, resolve_member_forces,
 };
 use crate::state::{AppState, InspectorTab};
 use crate::thermal_detail::{ThermalOrientation, meridian_thermal_envelope};
@@ -832,53 +831,121 @@ pub fn Inspector() -> Element {
                         let (m_rd_pos_knm, m_rd_neg_knm, v_rds_kn) = beam_ec2_capacities_for_payload(
                             selected_node
                                 .as_ref()
-                                .filter(|n| n.name.to_ascii_lowercase().contains("beam"))
+                                .filter(|_| is_beam)
                                 .map(|n| &n.payload),
                         );
-                        let m_pos_dc = if m_rd_pos_knm > 0.0 {
-                            BEAM_GOVERNING_M_ED_POS_KNM / m_rd_pos_knm
-                        } else {
-                            0.0
+                        let (member_forces, mp_structural) = {
+                            let app = state.read();
+                            let mf = resolve_member_forces(
+                                app.last_tier2_report.as_ref(),
+                                selected_node.as_ref().map(|n| n.id),
+                                &load_case,
+                            );
+                            let mp = app
+                                .last_tier2_report
+                                .as_ref()
+                                .and_then(|r| r.structural_summary)
+                                .filter(|s| {
+                                    s.seismic_base_shear_kn.is_some() || s.foundations_checked > 0
+                                });
+                            (mf, mp)
                         };
-                        let m_neg_abs = BEAM_GOVERNING_M_ED_NEG_KNM.abs();
-                        let m_neg_dc = if m_rd_neg_knm > 0.0 {
-                            m_neg_abs / m_rd_neg_knm
+                        let (
+                            dc_value_txt,
+                            badge_cls,
+                            badge_lbl,
+                            span_txt,
+                            m_pos_summary,
+                            m_neg_summary,
+                            v_summary,
+                            n_ed_txt,
+                            m_ed_y_txt,
+                            m_ed_z_txt,
+                            v_ed_y_txt,
+                            v_ed_z_txt,
+                        ) = if let Some(mf) = &member_forces {
+                            let m_pos_dc = if m_rd_pos_knm > 0.0 {
+                                mf.m_ed_pos_knm.abs() / m_rd_pos_knm
+                            } else {
+                                0.0
+                            };
+                            let m_neg_abs = mf.m_ed_neg_knm.abs();
+                            let m_neg_dc = if m_rd_neg_knm > 0.0 {
+                                m_neg_abs / m_rd_neg_knm
+                            } else {
+                                0.0
+                            };
+                            let m_dc = m_pos_dc.max(m_neg_dc);
+                            let v_dc = if v_rds_kn > 0.0 {
+                                mf.v_ed_kn.abs() / v_rds_kn
+                            } else {
+                                0.0
+                            };
+                            let (dc_txt, b_cls, b_lbl) = if is_beam {
+                                let gov_dc = m_dc.max(v_dc);
+                                let (cls, lbl) = if gov_dc <= 1.0 {
+                                    ("pill-badge badge-success", "PASS")
+                                } else {
+                                    ("pill-badge badge-danger", "FAIL")
+                                };
+                                (format!("D/C = {gov_dc:.2}"), cls, lbl)
+                            } else {
+                                ("Analysed".to_owned(), "pill-badge badge-accent", "OK")
+                            };
+                            let n_ed_kn = mf.record.n_ed_n * 1.0e-3;
+                            let m_ed_y_knm = mf
+                                .record
+                                .m_ed_pos_nm
+                                .abs()
+                                .max(mf.record.m_ed_neg_nm.abs())
+                                * 1.0e-3;
+                            let m_ed_z_knm = mf
+                                .record
+                                .m_ed_z_pos_nm
+                                .abs()
+                                .max(mf.record.m_ed_z_neg_nm.abs())
+                                * 1.0e-3;
+                            let v_ed_y_kn = mf.record.v_ed_y_n * 1.0e-3;
+                            let v_ed_z_kn = mf.record.v_ed_z_n * 1.0e-3;
+                            (
+                                dc_txt,
+                                b_cls,
+                                b_lbl,
+                                format!("{:.0} mm", mf.record.length_m * 1_000.0),
+                                format!(
+                                    "{:.1} / {m_rd_pos_knm:.1} kN·m ({m_pos_dc:.2})",
+                                    mf.m_ed_pos_knm
+                                ),
+                                format!("{m_neg_abs:.1} / {m_rd_neg_knm:.1} kN·m ({m_neg_dc:.2})"),
+                                format!("{:.1} / {v_rds_kn:.1} kN ({v_dc:.2})", mf.v_ed_kn),
+                                format!("{n_ed_kn:.1} kN"),
+                                format!("{m_ed_y_knm:.1} kN·m"),
+                                format!("{m_ed_z_knm:.1} kN·m"),
+                                format!("{v_ed_y_kn:.1} kN"),
+                                format!("{v_ed_z_kn:.1} kN"),
+                            )
                         } else {
-                            0.0
+                            (
+                                "—".to_owned(),
+                                "pill-badge",
+                                "Run structural analysis",
+                                "—".to_owned(),
+                                "—".to_owned(),
+                                "—".to_owned(),
+                                "—".to_owned(),
+                                "—".to_owned(),
+                                "—".to_owned(),
+                                "—".to_owned(),
+                                "—".to_owned(),
+                                "—".to_owned(),
+                            )
                         };
-                        let m_dc = m_pos_dc.max(m_neg_dc);
-                        let v_dc = if v_rds_kn > 0.0 {
-                            BEAM_GOVERNING_V_ED_KN / v_rds_kn
-                        } else {
-                            0.0
-                        };
-                        let gov_dc = if is_beam { m_dc.max(v_dc) } else { 0.84 };
-                        let (badge_cls, badge_lbl) = if gov_dc <= 1.0 {
-                            ("pill-badge badge-success", "PASS")
-                        } else {
-                            ("pill-badge badge-danger", "FAIL")
-                        };
-                        let m_pos_summary = format!(
-                            "{BEAM_GOVERNING_M_ED_POS_KNM:.1} / {m_rd_pos_knm:.1} kN·m ({m_pos_dc:.2})"
-                        );
-                        let m_neg_summary =
-                            format!("{m_neg_abs:.1} / {m_rd_neg_knm:.1} kN·m ({m_neg_dc:.2})");
-                        let v_summary =
-                            format!("{BEAM_GOVERNING_V_ED_KN:.1} / {v_rds_kn:.1} kN ({v_dc:.2})");
-                        let mp_structural = state
-                            .read()
-                            .last_tier2_report
-                            .as_ref()
-                            .and_then(|r| r.structural_summary)
-                            .filter(|s| {
-                                s.seismic_base_shear_kn.is_some() || s.foundations_checked > 0
-                            });
                         rsx! {
                             div { class: "section-subtitle", "Eurocode 2 Design Check" }
                             div { class: "dc-ratio-banner",
                                 div { class: "dc-ratio-main",
                                     span { class: "field-label", "Utilization Ratio" }
-                                    span { class: "dc-ratio-value tabular-nums", "D/C = {gov_dc:.2}" }
+                                    span { class: "dc-ratio-value tabular-nums", "{dc_value_txt}" }
                                 }
                                 span { class: "{badge_cls}", "{badge_lbl}" }
                             }
@@ -886,8 +953,8 @@ pub fn Inspector() -> Element {
                                 div { class: "form-grid form-grid-ec2",
                                     span { class: "field-label", "Load Case" }
                                     span { class: "field-value-mono", "{load_case}" }
-                                    span { class: "field-label", "Governing Bay" }
-                                    span { class: "field-value-mono tabular-nums", "2A–3A (6,000 mm)" }
+                                    span { class: "field-label", "Span Length" }
+                                    span { class: "field-value-mono tabular-nums", "{span_txt}" }
                                     span { class: "field-label", "M_Ed+ / M_Rd+" }
                                     span { class: "field-value-mono tabular-nums", "{m_pos_summary}" }
                                     span { class: "field-label", "M_Ed- / M_Rd-" }
@@ -900,29 +967,29 @@ pub fn Inspector() -> Element {
                                     span { class: "field-label", "Load Case" }
                                     span { class: "field-value-mono", "SLS 01" }
                                     span { class: "field-label", "δ_SLS" }
-                                    span { class: "field-value-mono tabular-nums", "4.2 mm ≤ L/250 (24.0 mm)" }
+                                    span { class: "field-value-mono tabular-nums", "—" }
                                 }
                             } else {
                                 div { class: "form-grid",
                                     span { class: "field-label", "Load Case" }
                                     span { class: "field-value-mono", "{load_case}" }
                                     span { class: "field-label", "N_Ed" }
-                                    span { class: "field-value-mono tabular-nums", "-1,420.0 kN" }
+                                    span { class: "field-value-mono tabular-nums", "{n_ed_txt}" }
                                     span { class: "field-label", "M_Ed,y" }
-                                    span { class: "field-value-mono tabular-nums", "68.5 kN·m" }
+                                    span { class: "field-value-mono tabular-nums", "{m_ed_y_txt}" }
                                     span { class: "field-label", "M_Ed,z" }
-                                    span { class: "field-value-mono tabular-nums", "42.6 kN·m" }
+                                    span { class: "field-value-mono tabular-nums", "{m_ed_z_txt}" }
                                     span { class: "field-label", "V_Ed,y" }
-                                    span { class: "field-value-mono tabular-nums", "48.2 kN" }
+                                    span { class: "field-value-mono tabular-nums", "{v_ed_y_txt}" }
                                     span { class: "field-label", "V_Ed,z" }
-                                    span { class: "field-value-mono tabular-nums", "31.2 kN" }
+                                    span { class: "field-value-mono tabular-nums", "{v_ed_z_txt}" }
                                 }
                                 div { class: "section-subtitle", "Serviceability (SLS 01)" }
                                 div { class: "form-grid",
                                     span { class: "field-label", "Load Case" }
                                     span { class: "field-value-mono", "SLS 01" }
                                     span { class: "field-label", "δ_SLS" }
-                                    span { class: "field-value-mono tabular-nums", "1.8 mm (H/2000)" }
+                                    span { class: "field-value-mono tabular-nums", "—" }
                                 }
                             }
                             if let Some(s) = mp_structural {
